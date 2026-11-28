@@ -733,6 +733,48 @@ mod tests {
         assert_eq!(parse_update(&json, Preset::MINIMAL, UpdateKind::Full), Ok(update.clone()));
     }
 
+    /// A full update needs each part a finality or optimistic update leaves out, and each branch
+    /// must have its gindex's depth.
+    #[test]
+    fn a_full_update_refuses_a_missing_part_or_a_short_branch() {
+        let (_, _, _, updates) = capella_case();
+        let value = update_json(&updates[0].0, BeaconFork::Capella, UpdateKind::Full).unwrap();
+        let parts = ["next_sync_committee", "next_sync_committee_branch", "finalized_header"];
+        for key in parts.into_iter().chain(["finality_branch"]) {
+            let mut missing = value.clone();
+            missing["data"].as_object_mut().unwrap().remove(key).unwrap();
+            assert_eq!(
+                parse_update(missing.to_string().as_bytes(), Preset::MINIMAL, UpdateKind::Full),
+                Err(JsonError::Malformed),
+                "without {key}"
+            );
+        }
+        for key in ["next_sync_committee_branch", "finality_branch"] {
+            let mut short = value.clone();
+            short["data"][key].as_array_mut().unwrap().pop().unwrap();
+            assert_eq!(
+                parse_update(short.to_string().as_bytes(), Preset::MINIMAL, UpdateKind::Full),
+                Err(JsonError::Malformed),
+                "short {key}"
+            );
+        }
+    }
+
+    /// Each fork with light-client types has a version name that reads back to the fork.
+    #[test]
+    fn fork_names_round_trip() {
+        for (fork, name) in [
+            (BeaconFork::Altair, "altair"),
+            (BeaconFork::Bellatrix, "bellatrix"),
+            (BeaconFork::Capella, "capella"),
+        ] {
+            assert_eq!(name_of_fork(fork), Ok(name));
+            assert_eq!(fork_of_name(name), Ok(fork));
+        }
+        assert_eq!(name_of_fork(BeaconFork::Phase0), Err(JsonError::UnsupportedFork));
+        assert_eq!(fork_of_name("phase0"), Err(JsonError::UnsupportedFork));
+    }
+
     #[test]
     fn phase0_has_no_json_form() {
         let (_, _, bootstrap, updates) = capella_case();

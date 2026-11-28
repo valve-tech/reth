@@ -632,6 +632,15 @@ mod tests {
         chain_with(24)
     }
 
+    /// A checked state keeps the block whose post-state it is, and prints only that block's slot.
+    #[test]
+    fn a_checked_state_names_its_block() {
+        let chain = chain();
+        let state_f = chain.state_f();
+        assert_eq!(state_f.block(), &chain.f);
+        assert_eq!(format!("{state_f:?}"), "CheckedState { slot: 96, .. }");
+    }
+
     /// The state checks a block's aggregate over the state's block with its committee of the
     /// block's period: the current one in the state's period and the next one in the period
     /// after. Other keys, another signed root and a later period are refused.

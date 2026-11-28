@@ -2717,4 +2717,42 @@ mod tests {
         let bellatrix = compute_domain(DOMAIN_SYNC_COMMITTEE, 0x0000_036b_u32.to_be_bytes(), gvr);
         assert_eq!(real.verify(&real.aggregate, parent, bellatrix), verify_fail);
     }
+
+    /// A header is a fixed 112 bytes. The decoder refuses each shorter prefix at the first field
+    /// that does not fit, before it reads any field.
+    #[test]
+    fn a_truncated_fixed_part_is_refused() {
+        assert!(<BeaconBlockHeader as Encode>::is_ssz_fixed_len());
+        assert_eq!(<BeaconBlockHeader as Encode>::ssz_fixed_len(), 112);
+        let header =
+            include_bytes!("../testdata/sync_committee/ssz_static_BeaconBlockHeader_case_0.ssz");
+        // The ends of the slot, proposer index, parent root, state root and body root.
+        let ends = [8, 16, 48, 80, 112];
+        for len in 0..header.len() {
+            let expected = ends.into_iter().find(|&end| end > len).unwrap();
+            assert_eq!(
+                BeaconBlockHeader::from_ssz_bytes(&header[..len]),
+                Err(DecodeError::InvalidByteLength { len, expected }),
+                "{len} bytes"
+            );
+        }
+        let execution = ExecutionPayloadHeader::from_ssz_bytes(EXECUTION_HEADER).unwrap();
+        let fixed = EXECUTION_HEADER.len() - execution.extra_data.len();
+        for len in 0..fixed {
+            let got = ExecutionPayloadHeader::from_ssz_bytes(&EXECUTION_HEADER[..len]);
+            // The `extra_data` offset is bytes 436..440. A cut before it ends a fixed field, a
+            // cut through it ends the offset, and a cut after it leaves the offset, 568, past
+            // the end.
+            let want = match len {
+                0..436 => {
+                    matches!(got, Err(DecodeError::InvalidByteLength { len: l, .. }) if l == len)
+                }
+                436..440 => {
+                    got == Err(DecodeError::InvalidLengthPrefix { len: len - 436, expected: 4 })
+                }
+                _ => got == Err(DecodeError::OffsetOutOfBounds(568)),
+            };
+            assert!(want, "{len}: {got:?}");
+        }
+    }
 }

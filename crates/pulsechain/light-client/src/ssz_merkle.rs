@@ -490,6 +490,14 @@ mod tests {
         }
     }
 
+    /// A vector of booleans packs one byte per item, and each byte must be 0 or 1.
+    #[test]
+    fn boolean_vectors_pack_and_refuse_other_bytes() {
+        let ty = vector(SszType::Boolean, 3);
+        assert_eq!(ty.hash_tree_root(&[1, 0, 1]), Ok(merkle_root(&[1, 0, 1], 0)));
+        assert_eq!(ty.hash_tree_root(&[1, 2, 1]), Err(SszError::InvalidBoolean(2)));
+    }
+
     #[test]
     fn lists_mix_in_their_length_and_pad_to_their_limit() {
         // List[uint64, 8]: 2 chunks of room, 1 used.
