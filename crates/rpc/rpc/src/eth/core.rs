@@ -1494,6 +1494,21 @@ mod tests {
         );
     }
 
+    /// A block in the window that the node does not hold fails the suggestion with its hash.
+    #[tokio::test]
+    async fn pulsechain_mode_fails_on_a_missing_block() {
+        use reth_rpc_eth_api::helpers::LoadFee;
+        let provider = chain_369_provider();
+        let missing = B256::repeat_byte(9);
+        extend_tip_chain(&provider, missing, 5, &[Some(2_000 * GWEI); 3]);
+        let api = build_369_eth_api(provider, GasPriceOracleConfig::pulsechain());
+        let err = api.gas_oracle().suggest_tip_cap().await.unwrap_err();
+        assert!(
+            matches!(err, EthApiError::HeaderNotFound(BlockId::Hash(h)) if h.block_hash == missing),
+            "{err:?}"
+        );
+    }
+
     /// The suggestion is capped at 1 PLS.
     #[tokio::test]
     async fn pulsechain_mode_caps_at_1_pls() {

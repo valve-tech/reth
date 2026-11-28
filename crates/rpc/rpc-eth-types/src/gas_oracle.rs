@@ -883,6 +883,7 @@ mod tests {
     fn pulsechain_sample_mode_names() {
         for mode in [GasPriceSampleMode::Reth, GasPriceSampleMode::Pulsechain] {
             assert_eq!(mode.as_str().parse::<GasPriceSampleMode>(), Ok(mode));
+            assert_eq!(mode.to_string(), mode.as_str());
             assert_eq!(serde_json::to_value(mode).unwrap(), mode.as_str());
         }
         assert!("erigon".parse::<GasPriceSampleMode>().is_err());
