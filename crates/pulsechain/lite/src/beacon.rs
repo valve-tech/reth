@@ -7342,6 +7342,18 @@ mod tests {
         assert_eq!(label("http://localhost:5052"), "http://localhost");
         assert_eq!(label("http://10.0.0.7:5052"), "http://10.0.0.7");
         assert_eq!(label("http://[::1]:5052"), "http://[::1]");
+        assert_eq!(label("file:///key"), "file://unknown");
+    }
+
+    /// The debug forms name the config by host labels, and leave the stream's buffers out.
+    #[test]
+    fn the_debug_forms_hide_urls_and_buffers() {
+        let cfg = FollowConfig::from(&crate::config::LiteConfig::default());
+        let shown = format!("{cfg:?}");
+        let follower = Follower::new(cfg, Arc::new(HeaderChain::default()), LiteMetrics::new());
+        assert_eq!(format!("{follower:?}"), format!("Follower {{ cfg: {shown}, .. }}"));
+        let (events, _) = stream_of(Vec::new());
+        assert_eq!(format!("{events:?}"), "EventStream { .. }");
     }
 
     #[test]

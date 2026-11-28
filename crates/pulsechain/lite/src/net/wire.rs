@@ -1514,6 +1514,24 @@ mod tests {
         assert_eq!(a.peers(), vec![b_id], "a static peer was dropped");
     }
 
+    /// A static peer is asked for its header at a number, and one that holds no block answers
+    /// with none. Peers are named by id in the static order, and an index past them by number.
+    /// The debug form shows only the count of snap peers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_static_peer_without_the_block_confirms_no_header() {
+        let rt = reth_tasks::Runtime::test();
+        let b = LiteNetwork::start_with(test_opts(369, vec![]), rt.clone()).await.unwrap();
+        let (b_id, b_rec) = (b.local_record().id, loopback(&b));
+        let opts = NetOptions { statics: vec![b_rec], discovery: false, ..test_opts(369, vec![]) };
+        let a = LiteNetwork::start_with(opts, rt).await.unwrap();
+        wait_for("A to connect to B", || a.connected_peers() == 1).await;
+        assert_eq!(HeadConfirm::headers_at(&a, 5).await, [None]);
+        assert_eq!(a.peer_name(0), format!("{b_id}"));
+        assert_eq!(a.peer_name(1), "#1");
+        wait_for("B to be a snap peer", || a.peers() == vec![b_id]).await;
+        assert_eq!(format!("{a:?}"), "LiteNetwork { snap: Snap1Client { peers: 1 }, .. }");
+    }
+
     fn test_opts(chain_id: u64, boot: Vec<NodeRecord>) -> NetOptions {
         NetOptions {
             chain_id,

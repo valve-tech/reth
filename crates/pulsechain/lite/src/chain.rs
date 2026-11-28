@@ -813,6 +813,15 @@ mod tests {
     }
 
     /// A budget sized to a small box holds that much and no more.
+    /// A chain is seeded once it holds a head.
+    #[test]
+    fn a_chain_is_seeded_by_its_first_block() {
+        let c = HeaderChain::new();
+        assert!(!c.is_seeded());
+        c.seed(test_block(999, B256::ZERO, 0));
+        assert!(c.is_seeded());
+    }
+
     #[test]
     fn the_body_budget_is_the_one_given() {
         let budget = 32 << 20;

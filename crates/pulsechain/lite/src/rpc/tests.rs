@@ -5729,3 +5729,32 @@ fn a_host_header_that_names_no_authority_is_not_local() {
         assert!(!local_host(&headers(host)), "{}", String::from_utf8_lossy(host));
     }
 }
+
+/// The debug forms name only the chain, never the config's URLs.
+#[test]
+fn the_debug_forms_name_only_the_chain() {
+    let r = rig(OnMiss::Fetch, false);
+    assert_eq!(format!("{:?}", r.api), "Api { chain_id: 943, .. }");
+    let parts = ApiParts {
+        cfg: LiteConfig::default(),
+        chain: r.chain.clone(),
+        store: r.api.store.clone(),
+        fetcher: r.honest.clone(),
+        receipts: Arc::new(Receipts(Vec::new())),
+        metrics: r.metrics.clone(),
+        hot: Arc::new(HotSet::new(0)),
+        net: Arc::new(NoPeers),
+        trust_label: String::new(),
+    };
+    assert_eq!(format!("{parts:?}"), "ApiParts { .. }");
+}
+
+/// A rendered result holds its compact JSON text, and a reply is never empty.
+#[test]
+fn a_rendered_result_holds_its_text() {
+    let rendered = Rendered::of(&json!({"a": [1, "b"]})).unwrap();
+    assert_eq!(rendered.as_bytes(), br#"{"a":[1,"b"]}"#);
+    let reply = ReplyBody::one(Answer::new(&json!(1), Ok(rendered)));
+    assert!(!reply.is_empty());
+    assert_eq!(reply.to_vec(), br#"{"id":1,"jsonrpc":"2.0","result":{"a":[1,"b"]}}"#);
+}

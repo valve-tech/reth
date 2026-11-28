@@ -301,6 +301,20 @@ mod tests {
         Fx { root: t.root, nodes, storage_root: st.root }
     }
 
+    /// The debug forms show the root and the miss count, never the held nodes; the state hands
+    /// out the store it reads.
+    #[test]
+    fn the_debug_forms_show_the_root_and_misses() {
+        let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 20));
+        let root = B256::repeat_byte(7);
+        let st = PartialState::new(store.clone(), root);
+        assert!(Arc::ptr_eq(st.store(), &store));
+        let shown = format!("PartialState {{ root: {root:?}, .. }}");
+        assert_eq!(format!("{st:?}"), shown);
+        let db = MissingDb::new(st, Arc::new(|_| None));
+        assert_eq!(format!("{db:?}"), format!("MissingDb {{ state: {shown}, misses: 0, .. }}"));
+    }
+
     #[test]
     fn miss_then_hit_after_the_nodes_arrive() {
         let f = fx();

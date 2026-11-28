@@ -757,6 +757,57 @@ mod tests {
         std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
 
+    /// With no network there is nobody to ask: no peers, and every request is refused.
+    #[tokio::test]
+    async fn no_network_has_no_peers_and_refuses_requests() {
+        let net = AnyNet::None(NoNetwork);
+        let peer = PeerId::repeat_byte(1);
+        assert_eq!(Transport::peers(&net), Vec::<PeerId>::new());
+        assert!(!net.is_static(&peer));
+        net.ban(peer);
+        net.drop_peer(peer);
+        let msg = Snap1Message::GetTrieNodes(reth_pulsechain_snap::GetTrieNodesMessage {
+            request_id: 1,
+            root_hash: B256::ZERO,
+            paths: Vec::new(),
+            response_bytes: 1,
+        });
+        assert_eq!(net.snap(peer, msg).await, Err(TransportError::Disconnected));
+        assert_eq!(net.receipts(peer, B256::ZERO).await, Err(TransportError::Disconnected));
+        assert_eq!(crate::rpc::PeerNetwork::peer_count(&net), 0);
+        assert_eq!(crate::rpc::PeerNetwork::state_peers(&net), 0);
+        assert_eq!(crate::rpc::PeerNetwork::broadcast_transaction(&net, &[1]).await.unwrap(), 0);
+        assert_eq!(net.counts(), (0, 0));
+    }
+
+    /// The real network passes each call through: a configured peer is static, and one that
+    /// never connects is not a usable peer.
+    #[tokio::test]
+    async fn the_real_network_passes_calls_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let peer = "enode://6f8a80d14311c39f35f516fa664deaaaa13e85b2f7493f37f6144d86991ec012937307647bd3b9a82abe2974e1407241d54947bbb39763a4cac9f77166ad92a0@127.0.0.1:1";
+        let peer: reth_network_peers::NodeRecord = peer.parse().unwrap();
+        let id = peer.id;
+        let cfg = LiteConfig { peers: vec![peer], ..offline_cfg(dir.path(), 0) };
+        let net = AnyNet::Real(LiteNetwork::start(&cfg, network_runtime().unwrap()).await.unwrap());
+        assert!(net.is_static(&id));
+        assert!(!net.is_static(&PeerId::repeat_byte(2)));
+        assert_eq!(Transport::peers(&net), Vec::<PeerId>::new());
+        assert_eq!(crate::rpc::PeerNetwork::peer_count(&net), 0);
+        assert_eq!(crate::rpc::PeerNetwork::state_peers(&net), 0);
+        assert_eq!(net.counts(), (0, 0));
+        net.ban(id);
+        net.drop_peer(id);
+        let msg = Snap1Message::GetTrieNodes(reth_pulsechain_snap::GetTrieNodesMessage {
+            request_id: 1,
+            root_hash: B256::ZERO,
+            paths: Vec::new(),
+            response_bytes: 1,
+        });
+        assert_eq!(net.snap(id, msg).await, Err(TransportError::Disconnected));
+        assert_eq!(net.receipts(id, B256::ZERO).await, Err(TransportError::Disconnected));
+    }
+
     #[tokio::test]
     async fn the_network_runtime_has_one_thread_rayon_pools() {
         let rt = network_runtime().unwrap();
@@ -1018,6 +1069,24 @@ mod tests {
             (real.max_connections, real.idle_timeout, real.lifetime),
             (LIMITS.max, LIMITS.idle, LIMITS.life)
         );
+    }
+
+    /// The metrics server answers GET and HEAD only.
+    #[tokio::test]
+    async fn the_metrics_server_refuses_a_post() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let addr = metrics_server(LIMITS).await;
+        let mut conn = connect(addr).await;
+        let req = "POST /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        conn.write_all(req.as_bytes()).await.unwrap();
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), conn.read_to_end(&mut out))
+            .await
+            .unwrap()
+            .unwrap();
+        let out = String::from_utf8_lossy(&out);
+        assert!(out.starts_with("HTTP/1.1 405"), "{out}");
+        assert!(out.ends_with("GET only\n"), "{out}");
     }
 
     /// A DNS-rebound page sends its own host name, as for the RPC.
