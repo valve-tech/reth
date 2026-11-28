@@ -42,6 +42,9 @@ const MAX_FINALIZED: usize = 8;
 const CLOCK_TOLERANCE: Duration = Duration::from_millis(500);
 /// The least time between two writes of the store file.
 const SAVE_EVERY: Duration = Duration::from_secs(10 * 60);
+
+/// The least time between two warnings of an update with too few signers.
+const TOO_FEW_WARN_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The longest wait between two reads of an unchecked source's pinned chain values.
 const MAX_PIN_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The most times the wait before an event stream reopens doubles, after streams in a row that
@@ -128,9 +131,10 @@ struct Inner {
     finalized: VecDeque<Verified>,
     /// The store period in which the node last logged that it cannot verify a head signed now.
     unverifiable_logged: Option<u64>,
-    /// The store period in which the node last warned of an update with too few signers.
-    /// Cleared by an accepted update.
-    too_few_logged: Option<u64>,
+    /// When the node last warned of an update with too few signers.
+    too_few_warned: Option<Instant>,
+    /// The optimistic slot at that warning, until an update moves the optimistic header past it.
+    too_few_at: Option<u64>,
     /// When the store file was last written.
     last_save: Option<Instant>,
     /// Whether the store changed since that write.
@@ -166,7 +170,8 @@ impl SyncFollow {
             heads: VecDeque::new(),
             finalized: VecDeque::new(),
             unverifiable_logged: None,
-            too_few_logged: None,
+            too_few_warned: None,
+            too_few_at: None,
             last_save: None,
             unsaved: false,
         };
@@ -204,23 +209,28 @@ impl SyncFollow {
         g.heads.clear();
         g.finalized.clear();
         g.unverifiable_logged = None;
-        g.too_few_logged = None;
+        g.too_few_at = None;
     }
 
-    /// Notes an update refused for too few signers. Returns whether to warn: the first refusal
-    /// since the last accepted update, then once per store period while they go on.
-    fn note_too_few(&self) -> bool {
+    /// Notes an update refused at `now` for too few signers. Returns whether to warn: at most
+    /// once per [`TOO_FEW_WARN_EVERY`], whatever updates come between, because the count is a
+    /// source's claim.
+    fn note_too_few(&self, now: Instant) -> bool {
         let mut g = self.inner.lock();
-        let period = g.store.period();
-        let warn = g.too_few_logged != Some(period);
-        g.too_few_logged = Some(period);
-        warn
+        if g.too_few_warned.is_some_and(|at| now.duration_since(at) < TOO_FEW_WARN_EVERY) {
+            return false;
+        }
+        g.too_few_warned = Some(now);
+        g.too_few_at = Some(g.store.optimistic_header().beacon.slot);
+        true
     }
 
-    /// Notes an accepted update. Returns whether updates were refused for too few signers
-    /// before it.
+    /// Returns whether an accepted update moved the optimistic header past the slot of the last
+    /// warning. True once per warning, so the recovery log is as rare as the warning.
     fn note_enough_signers(&self) -> bool {
-        self.inner.lock().too_few_logged.take().is_some()
+        let mut g = self.inner.lock();
+        let slot = g.store.optimistic_header().beacon.slot;
+        g.too_few_at.take_if(|at| slot > *at).is_some()
     }
 
     /// Whether the chain seeds from the store's verified finality, not from the anchor: the
@@ -600,16 +610,15 @@ impl Follower {
                 self.metrics.sync_checked_participation.set(participants as f64);
                 let (signature_slot, attested_slot) =
                     (update.signature_slot, update.attested_header.beacon.slot);
-                if sync.note_too_few() {
+                if sync.note_too_few(Instant::now()) {
                     tracing::warn!(
                         source = host,
                         participants,
                         size,
                         signature_slot,
                         attested_slot,
-                        "light-client update refused: fewer than two thirds of the sync \
-                         committee signed; the head does not advance until an update has two \
-                         thirds"
+                        "light-client update refused: the source claims fewer than two thirds of \
+                         the sync committee signed; the head does not follow it"
                     );
                 } else {
                     tracing::debug!(
@@ -1526,6 +1535,43 @@ mod tests {
         assert_eq!(value("lite_sync_checked_participation"), 342.0);
         assert_eq!(value("lite_sync_participation"), 342.0);
         assert_eq!(logs.text().matches("two thirds of the sync committee again").count(), 1);
+
+        // A source that alternates refused and accepted updates adds no more log lines.
+        for _ in 0..3 {
+            let next = r.signed.push();
+            r.serve(0, &next);
+            let refused = value("lite_sync_too_few_signers_total");
+            let few = r.signed.update_signed(&next, UpdateKind::Optimistic, 0, 341);
+            r.send(0, &few, UpdateKind::Optimistic);
+            r.wait("a refusal", || value("lite_sync_too_few_signers_total") > refused).await;
+            r.send(0, &r.signed.update(&next, UpdateKind::Optimistic), UpdateKind::Optimistic);
+            r.wait_head(&next).await;
+        }
+        let text = logs.text();
+        assert_eq!(text.matches("fewer than two thirds").count(), 1, "{text}");
+        assert_eq!(text.matches("two thirds of the sync committee again").count(), 1, "{text}");
+    }
+
+    #[tokio::test]
+    async fn the_too_few_signers_logs_need_time_and_an_advance() {
+        let mut r = Rig::start(Setup::default()).await;
+        r.wait_head(&r.signed.anchor().clone()).await;
+        let follower = r.follower.clone();
+        let sync = follower.sync.as_ref().unwrap();
+        let t0 = Instant::now();
+        assert!(!sync.note_enough_signers(), "no warning yet");
+        assert!(sync.note_too_few(t0));
+        assert!(!sync.note_enough_signers(), "the optimistic header has not moved");
+        assert!(!sync.note_too_few(t0 + TOO_FEW_WARN_EVERY - Duration::from_millis(1)));
+
+        let b1 = r.signed.push();
+        r.serve(0, &b1);
+        r.send(0, &r.signed.update(&b1, UpdateKind::Optimistic), UpdateKind::Optimistic);
+        r.wait_head(&b1).await;
+        // The advance itself consumed the recovery; it does not make a warning due sooner.
+        assert!(!sync.note_enough_signers());
+        assert!(!sync.note_too_few(t0 + TOO_FEW_WARN_EVERY - Duration::from_millis(1)));
+        assert!(sync.note_too_few(t0 + TOO_FEW_WARN_EVERY));
     }
 
     #[tokio::test]
