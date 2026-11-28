@@ -1063,6 +1063,10 @@ mod tests {
         list_starts: Mutex<Vec<Instant>>,
         /// Whether `retained_roots` fails.
         listing_fails: AtomicBool,
+        /// Whether `retained_roots` panics.
+        listing_panics: AtomicBool,
+        /// Whether `state_range_provider` fails.
+        resolve_fails: AtomicBool,
     }
 
     struct ProbeView {
@@ -1120,6 +1124,9 @@ mod tests {
         fn state_range_provider(&self, root: B256) -> ProviderResult<Option<StateRangeView>> {
             self.probe.resolutions.fetch_add(1, Ordering::SeqCst);
             std::thread::sleep(self.probe.resolve_delay);
+            if self.probe.resolve_fails.load(Ordering::SeqCst) {
+                return Err(reth_storage_api::errors::provider::ProviderError::UnsupportedProvider)
+            }
             Ok(self.ranges.state_range_provider(root)?.map(|inner| {
                 Box::new(ProbeView { inner, probe: self.probe.clone() }) as StateRangeView
             }))
@@ -1140,6 +1147,7 @@ mod tests {
         fn retained_roots(&self) -> Option<Vec<crate::RetainedRoot>> {
             self.probe.retained_calls.fetch_add(1, Ordering::SeqCst);
             lock(&self.probe.list_starts).push(Instant::now());
+            assert!(!self.probe.listing_panics.load(Ordering::SeqCst), "the listing panics");
             // Like a real listing, it reads the chain first and returns later.
             let lists = self.lists_roots && !self.probe.listing_fails.load(Ordering::SeqCst);
             let roots = lists.then(|| {
@@ -1762,6 +1770,60 @@ mod tests {
         );
     }
 
+    /// A request whose view fails to resolve is answered empty, on either lane.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_view_is_answered_empty() {
+        for lane in [Lane::Hot, Lane::Cold] {
+            let (backend, root, state) = test_backend(lane, Probe::default());
+            backend.probe.resolve_fails.store(true, Ordering::SeqCst);
+            let server = Snap1Server::new(Arc::new(backend), Snap1Config::default());
+            let key = *state.accounts.keys().next().unwrap();
+            let got = accounts(server.handle(peer(1), one_key(root, key)).await);
+            assert_eq!(
+                got,
+                AccountRangeMessage { request_id: 1, accounts: Vec::new(), proof: Vec::new() },
+                "{lane:?}"
+            );
+        }
+    }
+
+    /// On the cold lane a storage ranges request reads the shared cached view, and is answered
+    /// as the range server answers it, with the proof of a range that starts past the first slot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_ranges_are_served_from_a_cold_view() {
+        let (mut backend, _, _) = test_backend(Lane::Cold, Probe::default());
+        let state = FakeState::generated(40, 30);
+        let mut ranges = FakeFactory::default();
+        let root = ranges.add(state.clone());
+        backend.ranges = ranges;
+        backend.lanes = HashMap::from([(root, Lane::Cold)]);
+        let server = Snap1Server::new(Arc::new(backend), Snap1Config::default());
+        let owner = *state.accounts.iter().find(|(_, a)| !a.storage.is_empty()).unwrap().0;
+        let req = |start: B256| reth_eth_wire_types::snap::GetStorageRangesMessage {
+            request_id: 9,
+            root_hash: root,
+            account_hashes: vec![owner],
+            starting_hash: start.into(),
+            limit_hash: B256::repeat_byte(0xff).into(),
+            response_bytes: 1 << 20,
+        };
+        for start in [B256::ZERO, B256::repeat_byte(0x40)] {
+            let want = crate::serve_storage_ranges(&server.backend.ranges, &req(start)).unwrap();
+            let got = server
+                .handle(
+                    peer(1),
+                    Snap1Message::Shared(SnapProtocolMessage::GetStorageRanges(req(start))),
+                )
+                .await;
+            assert_eq!(
+                got,
+                Some(Snap1Message::Shared(SnapProtocolMessage::StorageRanges(want.clone()))),
+                "{start}"
+            );
+            assert_eq!(want.proof.is_empty(), start.is_zero(), "{start}");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cancelled_requests_keep_their_slots_until_the_job_ends() {
         let (backend, root, state) = backend(Lane::Hot, Duration::from_millis(400));
@@ -2030,6 +2092,16 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_listing_falls_back_to_the_last_list_for_one_more_ttl() {
+        failed_listing_falls_back(false).await;
+    }
+
+    /// A listing that panics fails as one that returns nothing does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_panicked_listing_falls_back_to_the_last_list_for_one_more_ttl() {
+        failed_listing_falls_back(true).await;
+    }
+
+    async fn failed_listing_falls_back(panics: bool) {
         let (mut backend, root, state) = test_backend(Lane::Hot, Probe::default());
         // Like `ProviderBackend`, the backend places no root without a listing.
         backend.lanes.clear();
@@ -2051,7 +2123,9 @@ mod tests {
         assert_eq!(accounts(server.handle(peer(1), request.clone()).await).accounts.len(), 1);
 
         // The list is past its TTL and the next listing fails.
-        backend.probe.listing_fails.store(true, Ordering::SeqCst);
+        let fails =
+            if panics { &backend.probe.listing_panics } else { &backend.probe.listing_fails };
+        fails.store(true, Ordering::SeqCst);
         tokio::time::sleep(ttl + Duration::from_millis(20)).await;
         assert_eq!(
             accounts(server.handle(peer(1), request.clone()).await).accounts.len(),

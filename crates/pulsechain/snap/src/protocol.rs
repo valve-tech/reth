@@ -1092,4 +1092,21 @@ mod tests {
             OnNotSupported::KeepAlive
         );
     }
+
+    /// The debug forms show the peer and the counts, and the server only by its config.
+    #[test]
+    fn the_debug_forms_show_the_counts() {
+        let (server, _) = server();
+        let cfg = format!("{:?}", Snap1Config::default());
+        assert_eq!(format!("{server:?}"), format!("Snap1Server {{ cfg: {cfg}, .. }}"));
+        assert_eq!(format!("{:?}", Snap1Handler::new(server)), "Snap1Handler { .. }");
+        let (_tx, conn, _) = connection();
+        assert_eq!(
+            format!("{conn:?}"),
+            format!(
+                "Snap1Connection {{ peer: {:?}, pending: 0, reserved: 0, queued: 0, .. }}",
+                PeerId::repeat_byte(1)
+            )
+        );
+    }
 }

@@ -8,10 +8,11 @@ use crate::{
     serve_account_range, serve_storage_ranges, serve_trie_nodes,
     server::{Lane, Snap1Config, Snap1Server},
     test_utils::{all_nodes, path_nodes, verify_key},
-    GetTrieNodesMessage, ProviderBackend, RetainedRoot, RootLanes, Snap1Message,
+    ByteCodesMessage, GetByteCodesMessage, GetTrieNodesMessage, ProviderBackend, RetainedRoot,
+    RootLanes, Snap1Backend, Snap1Message, StateRangeProviderFactory,
 };
 use alloy_consensus::constants::EMPTY_ROOT_HASH;
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use alloy_rlp::Decodable;
 use alloy_trie::nodes::TrieNode;
 use reth_chain_state::{ExecutedBlock, NewCanonicalChain};
@@ -725,4 +726,30 @@ async fn the_server_serves_memory_and_persisted_roots_from_a_real_provider() {
         panic!("unexpected {reply:?}")
     };
     assert!(resp.accounts.is_empty() && resp.proof.is_empty());
+}
+
+/// Both backends answer `GetByteCodes` from the latest state and hand out the views of the
+/// provider. The empty code hash gives empty code, and an unknown hash is left out. With only
+/// the genesis persisted, the one retained root is hot.
+#[test]
+fn both_backends_serve_byte_codes_and_views() {
+    let world = world().unwrap();
+    let provider = BlockchainProvider::new(world.factory.clone()).unwrap();
+    let generic = ProviderBackend::new(provider.clone());
+    let req = GetByteCodesMessage {
+        request_id: 7,
+        hashes: vec![KECCAK256_EMPTY, B256::repeat_byte(9)],
+        response_bytes: 1 << 20,
+    };
+    let want = ByteCodesMessage { request_id: 7, codes: vec![Bytes::new()] };
+    assert_eq!(Snap1Backend::byte_codes(&provider, &req).unwrap(), want);
+    assert_eq!(Snap1Backend::byte_codes(&generic, &req).unwrap(), want);
+
+    let genesis_root = world.factory.sealed_header(0).unwrap().unwrap().state_root;
+    let roots = generic.retained_roots().unwrap();
+    assert_eq!(roots, [RetainedRoot { root: genesis_root, lane: Lane::Hot, depth: 0 }]);
+
+    let generic = ProviderBackend::new(persisted_chain(&world, 1, 1).unwrap());
+    assert!(generic.state_range_provider(world.root).unwrap().is_some());
+    assert!(generic.state_range_provider(B256::repeat_byte(9)).unwrap().is_none());
 }
