@@ -268,7 +268,11 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   `lite_anchor_mismatch`, `lite_anchor_ahead`, `lite_anchor_unreachable_total`, `lite_warm_queue`,
   `lite_beacon_optimistic_total{source}`, `lite_head_verify{mode}`, `lite_unconfirmed_start` (1
   when nothing but the anchor confirms the block the node starts from: alert on it), and with
-  `--head.verify=sync-committee` `lite_sync_committee_period`, `lite_sync_participation` and
+  `--head.verify=sync-committee` `lite_sync_committee_period`, `lite_sync_participation` (the
+  signers of the last accepted update), `lite_sync_checked_participation` (the signers of the
+  last update the node accepted or refused for too few signers, out of 512; a refused count is
+  the source's claim, not signature-checked), `lite_sync_too_few_signers_total` (updates refused
+  because fewer than 342 of the 512 members signed) and
   `lite_anchor_disagreements_total` (anchor checks that disagreed with the verified chain). A
   beacon block marked `execution_optimistic` is refused
   but counts as unavailable, not as a proof failure. `lite_answers_total{verified="true"}` counts
@@ -366,10 +370,12 @@ block itself: it learns the head from the beacon URLs. Here is what each source 
 * **`--head.verify=sync-committee`** replaces the beacon quorum for heads and finality. The node
   checks the sync committee's BLS signature over each head (at least 2/3 of the 512 members) and
   proves the execution block hash into the signed beacon header. One hostile beacon URL can then
-  delay the head, but it cannot forge one. The trust root is the first committee. On the first
-  start it comes from a light-client bootstrap at a trusted checkpoint root: `--checkpoint`, or
-  else the root pinned for the chain in the binary (369 has one; see "Refreshing the checkpoint
-  pin"). The bootstrap at a pin ships in the binary, so no source must serve it. A
+  delay the head, but it cannot forge one. Below 2/3 participation the node stops advancing, and
+  `lite_sync_too_few_signers_total` and `lite_sync_checked_participation` show it. The trust root
+  is the first committee. On the first start it comes from a light-client bootstrap at a trusted
+  checkpoint root: `--checkpoint`, or else the root pinned for the chain in the binary (369 has
+  one; see "Refreshing the checkpoint pin"). The bootstrap at a pin ships in the binary, so no
+  source must serve it. A
   `--checkpoint` root needs a beacon source that serves `light_client/bootstrap` at that root.
   lighthouse-pulse builds a bootstrap from the block's state, and a node without
   `--reconstruct-historic-states` deletes that state about one epoch after the block is

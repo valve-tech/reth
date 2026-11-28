@@ -4,8 +4,9 @@
 //! each `source` series of the failure counters at zero, so they are present from the start and
 //! `increase()` sees the first failure; `lite_requests_total` series appear after the first
 //! request. `lite_head_lag_seconds` starts at `+Inf` instead: a node with no verified
-//! head yet serves nothing, and a lag of 0 would read as a perfect head. The two
-//! `lite_sync_*` gauges stay 0 without `--head.verify=sync-committee`, and both
+//! head yet serves nothing, and a lag of 0 would read as a perfect head. The three
+//! `lite_sync_*` gauges and `lite_sync_too_few_signers_total` stay 0 without
+//! `--head.verify=sync-committee`, and both
 //! `lite_head_verify{mode}` series read 0 until the node sets its mode. The two `lite_rounds_*`
 //! counters start at zero for each method in [`ROUND_METHODS`]; `lite_rounds` has buckets only
 //! with a recorder from [`prometheus_builder`].
@@ -167,6 +168,10 @@ pub struct LiteMetrics {
     pub sync_committee_period: Gauge,
     /// `lite_sync_participation`
     pub sync_participation: Gauge,
+    /// `lite_sync_checked_participation`
+    pub sync_checked_participation: Gauge,
+    /// `lite_sync_too_few_signers_total`
+    pub sync_too_few_signers: Counter,
     /// `lite_unconfirmed_start`
     pub unconfirmed_start: Gauge,
     head_verify_quorum: Gauge,
@@ -227,6 +232,16 @@ impl LiteMetrics {
             "lite_sync_participation",
             "Sync-committee members that signed the last light-client update the node accepted"
         );
+        describe_gauge!(
+            "lite_sync_checked_participation",
+            "Sync-committee members marked as signers in the last light-client update the node \
+             accepted or refused for too few signers; a refused count is not signature-checked"
+        );
+        describe_counter!(
+            "lite_sync_too_few_signers_total",
+            "Light-client updates refused because fewer than two thirds of the sync committee \
+             signed"
+        );
         describe_gauge!("lite_head_verify", "1 for the head verification mode in use, by mode");
         describe_gauge!(
             "lite_unconfirmed_start",
@@ -246,6 +261,8 @@ impl LiteMetrics {
             warm_queue: gauge!("lite_warm_queue"),
             sync_committee_period: gauge!("lite_sync_committee_period"),
             sync_participation: gauge!("lite_sync_participation"),
+            sync_checked_participation: gauge!("lite_sync_checked_participation"),
+            sync_too_few_signers: counter!("lite_sync_too_few_signers_total"),
             unconfirmed_start: gauge!("lite_unconfirmed_start"),
             head_verify_quorum: gauge!("lite_head_verify", "mode" => "quorum"),
             head_verify_sync_committee: gauge!("lite_head_verify", "mode" => "sync-committee"),
@@ -272,6 +289,7 @@ impl LiteMetrics {
         m.answers_verified.increment(0);
         m.answers_unverified.increment(0);
         m.anchor_disagreements.increment(0);
+        m.sync_too_few_signers.increment(0);
         for r in &m.rounds {
             r.fetched_keys.increment(0);
             r.exhausted.increment(0);
@@ -407,6 +425,8 @@ mod tests {
         for line in [
             "lite_sync_committee_period 0",
             "lite_sync_participation 0",
+            "lite_sync_checked_participation 0",
+            "lite_sync_too_few_signers_total 0",
             "lite_head_verify{mode=\"quorum\"} 0",
             "lite_head_verify{mode=\"sync-committee\"} 0",
         ] {

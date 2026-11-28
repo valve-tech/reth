@@ -128,6 +128,9 @@ struct Inner {
     finalized: VecDeque<Verified>,
     /// The store period in which the node last logged that it cannot verify a head signed now.
     unverifiable_logged: Option<u64>,
+    /// The store period in which the node last warned of an update with too few signers.
+    /// Cleared by an accepted update.
+    too_few_logged: Option<u64>,
     /// When the store file was last written.
     last_save: Option<Instant>,
     /// Whether the store changed since that write.
@@ -163,6 +166,7 @@ impl SyncFollow {
             heads: VecDeque::new(),
             finalized: VecDeque::new(),
             unverifiable_logged: None,
+            too_few_logged: None,
             last_save: None,
             unsaved: false,
         };
@@ -200,6 +204,23 @@ impl SyncFollow {
         g.heads.clear();
         g.finalized.clear();
         g.unverifiable_logged = None;
+        g.too_few_logged = None;
+    }
+
+    /// Notes an update refused for too few signers. Returns whether to warn: the first refusal
+    /// since the last accepted update, then once per store period while they go on.
+    fn note_too_few(&self) -> bool {
+        let mut g = self.inner.lock();
+        let period = g.store.period();
+        let warn = g.too_few_logged != Some(period);
+        g.too_few_logged = Some(period);
+        warn
+    }
+
+    /// Notes an accepted update. Returns whether updates were refused for too few signers
+    /// before it.
+    fn note_enough_signers(&self) -> bool {
+        self.inner.lock().too_few_logged.take().is_some()
     }
 
     /// Whether the chain seeds from the store's verified finality, not from the anchor: the
@@ -543,7 +564,18 @@ impl Follower {
                 if let Some(bytes) = accepted.save.take() {
                     self.save_store(bytes);
                 }
-                self.metrics.sync_participation.set(update.sync_aggregate.participants() as f64);
+                let participants = update.sync_aggregate.participants() as f64;
+                self.metrics.sync_participation.set(participants);
+                self.metrics.sync_checked_participation.set(participants);
+                if sync.note_enough_signers() {
+                    tracing::info!(
+                        source = host,
+                        participants,
+                        signature_slot = update.signature_slot,
+                        "light-client updates have two thirds of the sync committee again; the \
+                         head advances"
+                    );
+                }
                 self.metrics.sync_committee_period.set(sync.period() as f64);
                 if accepted.finalized.is_some() {
                     self.apply_verified_finality();
@@ -561,6 +593,35 @@ impl Follower {
                     tracing::debug!(source = host, error = %e, "light-client update rejected");
                 }
                 Err(Refused::Bad)
+            }
+            Err(SyncCommitteeError::TooFewParticipants { participants, size }) => {
+                // The store checks the count before the signature, so it is the source's claim.
+                self.metrics.sync_too_few_signers.increment(1);
+                self.metrics.sync_checked_participation.set(participants as f64);
+                let (signature_slot, attested_slot) =
+                    (update.signature_slot, update.attested_header.beacon.slot);
+                if sync.note_too_few() {
+                    tracing::warn!(
+                        source = host,
+                        participants,
+                        size,
+                        signature_slot,
+                        attested_slot,
+                        "light-client update refused: fewer than two thirds of the sync \
+                         committee signed; the head does not advance until an update has two \
+                         thirds"
+                    );
+                } else {
+                    tracing::debug!(
+                        source = host,
+                        participants,
+                        size,
+                        signature_slot,
+                        attested_slot,
+                        "light-client update refused for too few signers"
+                    );
+                }
+                Err(Refused::Unused)
             }
             Err(e) => {
                 tracing::debug!(source = host, error = %e, "light-client update not used");
@@ -1125,6 +1186,8 @@ mod tests {
         max_anchor_age: Duration,
         /// The sources whose pins the start could not read.
         unchecked: Vec<usize>,
+        /// The follower's metrics; none records nothing.
+        metrics: Option<LiteMetrics>,
     }
 
     impl Default for Setup {
@@ -1142,6 +1205,7 @@ mod tests {
                 quorum: 1,
                 max_anchor_age: TEST_ANCHOR_AGE,
                 unchecked: Vec::new(),
+                metrics: None,
             }
         }
     }
@@ -1216,7 +1280,8 @@ mod tests {
                 max_anchor_age: setup.max_anchor_age,
                 forks: forks(Fork::Shanghai),
             };
-            let mut f = Follower::new(cfg, chain.clone(), LiteMetrics::new())
+            let metrics = setup.metrics.unwrap_or_default();
+            let mut f = Follower::new(cfg, chain.clone(), metrics)
                 .with_sync_committee(store, origin, file)
                 .with_unchecked_pins(setup.unchecked);
             if let Some(peer) = setup.peer {
@@ -1414,6 +1479,53 @@ mod tests {
         let enough = r.signed.update_signed(&b1, UpdateKind::Optimistic, 0, 342);
         r.send(0, &enough, UpdateKind::Optimistic);
         r.wait_head(&b1).await;
+    }
+
+    /// A refusal for too few signers counts, shows its signers and warns once while the head
+    /// stalls; the next accepted update shows its signers in both gauges.
+    #[tokio::test]
+    async fn too_few_signers_are_counted_shown_and_logged_once() {
+        let logs = crate::testing::logs::capture(tracing::Level::INFO);
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let prometheus = recorder.handle();
+        let metrics = metrics::with_local_recorder(&recorder, LiteMetrics::new);
+        let value = |name: &str| {
+            let out = prometheus.render();
+            out.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' ')?.parse::<f64>().ok())
+                .unwrap_or_else(|| panic!("no `{name}` in:\n{out}"))
+        };
+        let mut r = Rig::start(Setup { metrics: Some(metrics), ..Default::default() }).await;
+        r.wait_head(&r.signed.anchor().clone()).await;
+        // The `updates` answer that brought the next committee had every member.
+        assert_eq!(value("lite_sync_participation"), SIZE as f64);
+        assert_eq!(value("lite_sync_too_few_signers_total"), 0.0);
+
+        let b1 = r.signed.push();
+        r.serve(0, &b1);
+        let few = r.signed.update_signed(&b1, UpdateKind::Optimistic, 0, 341);
+        r.send(0, &few, UpdateKind::Optimistic);
+        r.wait("polled refusals", || value("lite_sync_too_few_signers_total") >= 3.0).await;
+        assert_eq!(value("lite_sync_checked_participation"), 341.0);
+        assert_eq!(value("lite_sync_participation"), SIZE as f64, "a refusal is not accepted");
+        assert_eq!(r.head(), Some(START));
+        let text = logs.text();
+        assert_eq!(
+            text.matches("fewer than two thirds of the sync committee").count(),
+            1,
+            "{text}"
+        );
+        let warning = text.lines().find(|l| l.contains("fewer than two thirds")).unwrap();
+        for field in ["participants=341", "size=512", "signature_slot=", "attested_slot="] {
+            assert!(warning.contains(field), "no `{field}` in: {warning}");
+        }
+
+        let enough = r.signed.update_signed(&b1, UpdateKind::Optimistic, 0, 342);
+        r.send(0, &enough, UpdateKind::Optimistic);
+        r.wait_head(&b1).await;
+        assert_eq!(value("lite_sync_checked_participation"), 342.0);
+        assert_eq!(value("lite_sync_participation"), 342.0);
+        assert_eq!(logs.text().matches("two thirds of the sync committee again").count(), 1);
     }
 
     #[tokio::test]
