@@ -443,35 +443,39 @@ fn execute(
         let balance = sender.map(|a| a.balance).unwrap_or_default();
         Err(CallError::Evm(insufficient_funds(tx.signer(), balance, tx.value())))
     } else {
-        // geth's core/vm error strings.
-        Err(CallError::Halted(match res.stop {
-            S::OutOfGas |
-            S::MemoryOOG |
-            S::MemoryLimitOOG |
-            S::PrecompileOOG |
-            S::InvalidOperandOOG => {
-                out_of_gas = true;
-                "out of gas".into()
-            }
-            S::ReentrancySentryOOG => "not enough gas for reentrancy sentry".into(),
-            S::OpcodeNotFound | S::InvalidFEOpcode | S::NotActivated => "invalid opcode".into(),
-            S::InvalidJump => "invalid jump destination".into(),
-            S::StackUnderflow => "stack underflow".into(),
-            S::StackOverflow => "stack limit reached 1024".into(),
-            S::OutOfOffset => "return data out of bounds".into(),
-            S::CallTooDeep => "max call depth exceeded".into(),
-            S::NonceOverflow => "nonce uint64 overflow".into(),
-            S::CallNotAllowedInsideStatic | S::StateChangeDuringStaticCall => {
-                "write protection".into()
-            }
-            S::CreateCollision => "contract address collision".into(),
-            S::CreateContractSizeLimit => "max code size exceeded".into(),
-            S::CreateContractStartingWithEF => "invalid code: must not begin with 0xef".into(),
-            S::CreateInitCodeSizeLimit => "max initcode size exceeded".into(),
-            other => format!("execution halted: {other:?}"),
-        }))
+        let (message, oog) = halt_message(res.stop);
+        out_of_gas = oog;
+        Err(CallError::Halted(message))
     };
     Run { outcome, gas_used, peak_gas, out_of_gas }
+}
+
+/// geth's core/vm error string for a call that halted at `stop`, and whether `stop` is an
+/// out-of-gas stop.
+fn halt_message(stop: evm2::interpreter::InstrStop) -> (String, bool) {
+    use evm2::interpreter::InstrStop as S;
+    let message = match stop {
+        S::OutOfGas |
+        S::MemoryOOG |
+        S::MemoryLimitOOG |
+        S::PrecompileOOG |
+        S::InvalidOperandOOG => return ("out of gas".into(), true),
+        S::ReentrancySentryOOG => "not enough gas for reentrancy sentry".into(),
+        S::OpcodeNotFound | S::InvalidFEOpcode | S::NotActivated => "invalid opcode".into(),
+        S::InvalidJump => "invalid jump destination".into(),
+        S::StackUnderflow => "stack underflow".into(),
+        S::StackOverflow => "stack limit reached 1024".into(),
+        S::OutOfOffset => "return data out of bounds".into(),
+        S::CallTooDeep => "max call depth exceeded".into(),
+        S::NonceOverflow => "nonce uint64 overflow".into(),
+        S::CallNotAllowedInsideStatic | S::StateChangeDuringStaticCall => "write protection".into(),
+        S::CreateCollision => "contract address collision".into(),
+        S::CreateContractSizeLimit => "max code size exceeded".into(),
+        S::CreateContractStartingWithEF => "invalid code: must not begin with 0xef".into(),
+        S::CreateInitCodeSizeLimit => "max initcode size exceeded".into(),
+        other => format!("execution halted: {other:?}"),
+    };
+    (message, false)
 }
 
 /// `d` as Go's `time.Duration.String` writes it, as geth prints its timeout: `5s`, `1m30s`,
@@ -1566,6 +1570,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Each halt has geth's core/vm error string, and only the gas stops count as out of gas.
+    #[test]
+    fn each_halt_has_geth_s_message() {
+        use evm2::interpreter::InstrStop as S;
+        let oog = "out of gas";
+        let cases = [
+            (S::OutOfGas, oog),
+            (S::MemoryOOG, oog),
+            (S::MemoryLimitOOG, oog),
+            (S::PrecompileOOG, oog),
+            (S::InvalidOperandOOG, oog),
+            (S::ReentrancySentryOOG, "not enough gas for reentrancy sentry"),
+            (S::OpcodeNotFound, "invalid opcode"),
+            (S::InvalidFEOpcode, "invalid opcode"),
+            (S::NotActivated, "invalid opcode"),
+            (S::InvalidJump, "invalid jump destination"),
+            (S::StackUnderflow, "stack underflow"),
+            (S::StackOverflow, "stack limit reached 1024"),
+            (S::OutOfOffset, "return data out of bounds"),
+            (S::CallTooDeep, "max call depth exceeded"),
+            (S::NonceOverflow, "nonce uint64 overflow"),
+            (S::CallNotAllowedInsideStatic, "write protection"),
+            (S::StateChangeDuringStaticCall, "write protection"),
+            (S::CreateCollision, "contract address collision"),
+            (S::CreateContractSizeLimit, "max code size exceeded"),
+            (S::CreateContractStartingWithEF, "invalid code: must not begin with 0xef"),
+            (S::CreateInitCodeSizeLimit, "max initcode size exceeded"),
+            (S::PrecompileError, "execution halted: PrecompileError"),
+        ];
+        for (stop, message) in cases {
+            assert_eq!(halt_message(stop), (message.to_owned(), message == oog), "{stop:?}");
         }
     }
 }
