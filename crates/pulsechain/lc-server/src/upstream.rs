@@ -1073,5 +1073,32 @@ mod tests {
             "https://*.provider.example"
         );
         assert_eq!(label("http://127.0.0.1:5052/secret"), "http://127.0.0.1");
+        // A domain of one or two labels has nothing to hide, and a URL with no host has none.
+        assert_eq!(label("http://localhost:5052/secret"), "http://localhost");
+        assert_eq!(label("https://provider.example/key"), "https://provider.example");
+        assert_eq!(label("file:///key"), "file://unknown");
+        // The debug form shows the label, not the key.
+        let upstream = Upstream::new(
+            "https://user:key@a.provider.example/key".parse().unwrap(),
+            Timeouts::default(),
+        );
+        assert_eq!(
+            format!("{upstream:?}"),
+            r#"Upstream { host: "https://*.provider.example", .. }"#
+        );
+    }
+
+    /// A request URL keeps the base URL's query, which may hold the key, ahead of its own.
+    #[test]
+    fn a_request_url_keeps_the_base_query() {
+        let upstream = |base: &str| Upstream::new(base.parse().unwrap(), Timeouts::default());
+        assert_eq!(
+            upstream("https://a.example/key/?k=v").url("/eth/v1/x", Some("a=1")).as_str(),
+            "https://a.example/key/eth/v1/x?k=v&a=1"
+        );
+        assert_eq!(
+            upstream("https://a.example/").url("/eth/v1/x", Some("a=1")).as_str(),
+            "https://a.example/eth/v1/x?a=1"
+        );
     }
 }

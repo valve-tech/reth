@@ -444,6 +444,23 @@ mod tests {
             .unwrap_err();
         assert!(!err.contains("secret"), "{err}");
         assert!(err.contains("is not echoed"), "{err}");
+        // A bad value that holds a URL is named as an invalid value, without the URL.
+        let err =
+            parse(&["--beacon.url", "https://a.example", "--chain", "https://c.example/secret"])
+                .unwrap_err();
+        assert_eq!(
+            err,
+            "error: invalid value: a value that may hold a URL or key is not echoed; see --help\n"
+        );
+    }
+
+    /// Plain http is allowed for an IPv6 loopback host, as for an IPv4 one.
+    #[test]
+    fn plain_http_needs_a_loopback_host() {
+        let cfg = parse(&["--beacon.url", "http://[::1]:5052", "--state.url", "http://[::1]:1"]);
+        assert_eq!(cfg.unwrap().beacon_urls[0].as_str(), "http://[::1]:5052/");
+        let err = parse(&["--beacon.url", "http://[2001:db8::1]"]).unwrap_err();
+        assert_eq!(err, "--beacon.url: plain http is allowed for a loopback host only");
     }
 
     #[test]

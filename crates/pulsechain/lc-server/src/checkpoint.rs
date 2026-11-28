@@ -1326,4 +1326,48 @@ mod tests {
         assert!(!task.log_missing_update(slot_in_real_period(8)).await);
         assert_eq!(task.missing_logged, None);
     }
+
+    /// Each cause has its own name, so a cause that repeats is logged once and a new cause is
+    /// logged again. The archive's two failures keep their kind.
+    #[test]
+    fn each_cause_has_its_own_name() {
+        let root = B256::repeat_byte(1);
+        let fetch = || FetchError::Upstream(UpstreamError::Timeout);
+        let refused = || SelfCheckError::Refused(SyncCommitteeError::ExecutionBranch(root));
+        let cases = [
+            (CheckpointError::FinalizedRoot(UpstreamError::Timeout), "finalized root"),
+            (CheckpointError::Block { root, source: fetch() }, "block"),
+            (CheckpointError::MissingBlock(root), "block"),
+            (CheckpointError::State { slot: 1, source: UpstreamError::Body }, "state"),
+            (CheckpointError::Child { slot: 1, source: fetch() }, "child"),
+            (CheckpointError::NoChild { from: 1, to: 2 }, "child"),
+            (CheckpointError::FutureRoot { slot: 2, current: 1 }, "future root"),
+            (CheckpointError::OlderRoot { slot: 1, newest: 2 }, "older root"),
+            (
+                CheckpointError::Derive(DeriveError::TooManyTransactions { count: 2, max: 1 }),
+                "derive",
+            ),
+            (
+                CheckpointError::SelfCheck(SelfCheckError::OtherCommittee { period: 1 }),
+                "not chained",
+            ),
+            (
+                CheckpointError::SelfCheck(SelfCheckError::NotChained {
+                    period: 2,
+                    store_period: 1,
+                }),
+                "not chained",
+            ),
+            (CheckpointError::SelfCheck(refused()), "self-check"),
+            (CheckpointError::Io(io::Error::other("disk")), "io"),
+        ];
+        for (err, cause) in cases {
+            assert_eq!(err.cause(), cause, "{err}");
+        }
+
+        let err = CheckpointError::from(AcceptError::SelfCheck(refused()));
+        assert!(matches!(err, CheckpointError::SelfCheck(SelfCheckError::Refused(_))), "{err}");
+        let err = CheckpointError::from(AcceptError::Io(io::Error::other("disk")));
+        assert_eq!(err.to_string(), "io: disk");
+    }
 }

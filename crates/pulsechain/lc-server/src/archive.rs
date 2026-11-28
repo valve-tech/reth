@@ -2138,4 +2138,53 @@ mod tests {
             Err(FileError::ChainId { got: 369, want: 943 })
         ));
     }
+
+    /// A write into a directory that is gone fails and leaves nothing, and a new-file write
+    /// keeps a file that is already there.
+    #[test]
+    fn a_write_into_a_missing_directory_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gone").join("file.ssz");
+        assert_eq!(write_atomic(&path, b"ours").unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!(write_new(&path, b"ours").unwrap_err().kind(), io::ErrorKind::NotFound);
+        let path = dir.path().join("file.ssz");
+        std::fs::write(&path, b"theirs").unwrap();
+        assert!(!write_new(&path, b"ours").unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"theirs");
+        assert_eq!(names(dir.path()), ["file.ssz"]);
+    }
+
+    /// A body that matches its checksum but is shorter than the version is refused.
+    #[test]
+    fn a_body_shorter_than_its_version_is_refused() {
+        let mut bytes = b"abc".to_vec();
+        bytes.extend_from_slice(&Sha256::digest(b"abc"));
+        let err = decode_update(&bytes, 369, &pins(369), Preset::PULSECHAIN, period()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                FileError::Decode(DecodeError::InvalidByteLength { len: 3, expected: 8 })
+            ),
+            "{err}"
+        );
+    }
+
+    /// A bootstrap file that is not named for a block root is ignored at open, and a stored
+    /// bootstrap that is damaged after the open is not served.
+    #[tokio::test]
+    async fn a_bad_bootstrap_file_is_not_served() {
+        let datadir = tempfile::tempdir().unwrap();
+        let mut archive = open(datadir.path(), 369).await;
+        let saved = bootstrap(real_slot());
+        assert!(archive.save_bootstrap(saved.clone()).await.unwrap());
+        let dir = archive.dir().join(BOOTSTRAPS_DIR);
+        std::fs::write(dir.join("not-a-root.ssz"), b"stray").unwrap();
+
+        let archive = open(datadir.path(), 369).await;
+        assert!(archive.has_bootstrap(&root(&saved)));
+        assert_eq!(archive.bootstrap(root(&saved)).await.unwrap(), Some(saved.clone()));
+        std::fs::write(bootstrap_path(archive.dir(), root(&saved)), b"damaged").unwrap();
+        assert_eq!(archive.bootstrap(root(&saved)).await.unwrap(), None);
+        assert!(dir.join("not-a-root.ssz").exists());
+    }
 }

@@ -596,3 +596,38 @@ async fn a_bootstrap_from_the_live_369_state_verifies() {
     let store = LightClientStore::bootstrap(preset, pins, root, &read).unwrap();
     assert_eq!(store.finalized_header().beacon.slot, f.slot());
 }
+
+/// `updates` joins the stored updates of consecutive periods into one list, and ignores a query
+/// key it does not know.
+#[tokio::test]
+async fn updates_list_consecutive_periods() {
+    let mut chain = chain_with(89..152);
+    chain.checkpoint(152, 136);
+    chain.extend(153..216);
+    chain.checkpoint(216, 200);
+    chain.extend(217..219);
+    let rig = Rig::from_checkpoint(&chain, None, chain.store_at(152)).await;
+    let mut task = CheckpointTask::new(rig.answers.clone(), rig.state.upstream(), rig.beacons());
+    for f in [152, 216] {
+        rig.state.finalize(chain.root(f));
+        assert_eq!(task.step(NOW).await.unwrap(), Some(chain.root(f)), "F at {f}");
+    }
+    let served = serve_rig(&rig, WAIT, false).await;
+    let reply =
+        get(&served.url, "/eth/v1/beacon/light_client/updates?start_period=2&count=5&x=y").await;
+    let list = parse_updates(&reply.body, PRESET, 2).unwrap();
+    let periods: Vec<u64> = list
+        .iter()
+        .map(|update| PRESET.period_at_slot(update.attested_header.beacon.slot))
+        .collect();
+    assert_eq!(periods, [2, 3]);
+}
+
+/// The debug form of a body shows its length, never its bytes.
+#[test]
+fn a_body_debug_shows_its_length_only() {
+    assert_eq!(format!("{:?}", ApiBody::Full(Some(Bytes::from_static(b"key")))), "Full(Some(3))");
+    assert_eq!(format!("{:?}", ApiBody::Full(None)), "Full(None)");
+    let stream = ApiBody::Stream(futures::stream::empty().boxed());
+    assert_eq!(format!("{stream:?}"), "Stream(..)");
+}
