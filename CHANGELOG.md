@@ -7,6 +7,42 @@ This changelog covers Firehose-specific changes only. For upstream reth changes,
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Fixed
+
+- Emit the pre-Merge block reward (`REASON_REWARD_MINE_BLOCK`) and uncle rewards
+  (`REASON_REWARD_MINE_UNCLE`) as block-level balance changes, in go-ethereum's order
+  ([streamingfast/reth#97](https://github.com/streamingfast/reth/pull/97)). The executor credits
+  them outside the EVM, so proof-of-work blocks synced from genesis were missing them. Ethereum's
+  Firehose hooks now use the new `EthPostTxExtras`, whose post-block hook captures the rewards, and
+  `BlockFees` carries the block's ommers on the pipeline path. A chain with its own `PostTxExtras`
+  and a pre-Merge history can return `capture_pre_merge_rewards` from its `capture_post_block`.
+
+## reth-v2.11.0-fh3.1-2
+
+### Added
+
+- `PostTxExtras::capture_post_block` lets a chain report the state changes its block executor
+  makes in `finish`, outside the EVM. It reads the state after the last transaction and receives
+  the block's `BlockFees`, which now exposes the block number, coinbase, chain id and spec. The
+  returned `PostBlockChanges` is emitted after the withdrawal balance changes. The default
+  captures nothing, so Ethereum output does not change.
+
+### Fixed
+
+- Stop the staged-sync (pipeline) path from advertising every replayed block as final
+  ([streamingfast/reth#110](https://github.com/streamingfast/reth/pull/110)). It stamped each
+  block with its own number as the finalized block, but the pipeline also replays unsafe blocks
+  (on L1 it does so under optimistic sync), so Firehose LIB could run past real finality. The
+  Execution stage now reads the node's finalized head and passes it to
+  `Executor::execute_and_trace_one` (new `finalized` argument, ignored by non-Firehose
+  executors). Each block advertises that head, or itself when it is at or below it, and nothing
+  when the node has no finalized head.
+- `FirehoseEvmConfig<F>` now installs `F`'s Firehose hooks on both the engine and the pipeline
+  paths, instead of the no-op ones. `ConfigureEvm for FirehoseEvmConfig<F>` now requires
+  `F: FirehoseLiveHooks`.
+
 ## reth-v2.11.0-fh3.1-1
 
 ### Fixed

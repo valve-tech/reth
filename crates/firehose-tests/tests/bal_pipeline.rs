@@ -1,8 +1,9 @@
-//! EIP-7928 on the pipeline/backfill path: `run_wrapped_block` rebuilds the block access list
-//! during re-execution, so its BAL index must advance exactly as upstream
+//! EIP-7928 on the pipeline path: `run_wrapped_block` rebuilds the block access list during
+//! re-execution, so its block access index must advance exactly as the stock
 //! `BasicBlockExecutor::execute_one` advances it. This test runs a multi-transaction Amsterdam
-//! block through upstream first to get the reference hash, then through `run_wrapped_block`, and
-//! checks that the rebuilt list matches that hash and is emitted as RLP.
+//! block through the stock executor first to get the reference hash, then through
+//! `run_wrapped_block`, and checks that the rebuilt list matches that hash and is emitted as RLP.
+//! The single-transaction fixtures cannot catch an index that is off for later transactions.
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -75,17 +76,18 @@ fn pipeline_rebuilds_bal_of_a_block_with_transactions() {
         })
         .collect();
 
-    // Upstream executor, with a placeholder hash that only arms its BAL builder.
+    // Stock executor, with a placeholder hash that only arms its BAL builder.
     let placeholder = block(&prestate, &transactions, B256::repeat_byte(0x11));
-    let mut upstream =
+    let mut stock =
         BasicBlockExecutor::new(EthEvmConfig::new(chain_spec.clone()), state(&prestate));
-    let upstream_result = upstream.execute_one(&placeholder).expect("upstream executes the block");
+    let stock_result =
+        stock.execute_one(&placeholder).expect("the stock executor executes the block");
     assert!(
-        upstream_result.receipts.iter().all(|r| r.success),
+        stock_result.receipts.iter().all(|r| r.success),
         "every transaction must succeed, or the block tests less than it claims"
     );
     let expected = alloy_eip7928::compute_block_access_list_hash(
-        &upstream.take_bal().expect("upstream builds a BAL"),
+        &stock.take_bal().expect("the stock executor builds a BAL"),
     );
 
     // The same block, now declaring the real hash, through the Firehose pipeline path.
@@ -119,7 +121,7 @@ fn pipeline_rebuilds_bal_of_a_block_with_transactions() {
         record_block_access_list(&block, bal.as_ref(), &mut guard)?;
         Ok(output)
     })
-    .expect("the rebuilt BAL must match upstream's hash");
+    .expect("the rebuilt BAL must match the stock executor's hash");
     guard.mark_verified();
 
     let emitted = parse_fire_block_for(&buffer.get_bytes(), block.header().number).unwrap();

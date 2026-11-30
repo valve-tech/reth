@@ -4,8 +4,8 @@
 //!
 //! * [`FirehoseWrappedExecutor`] — a thin [`BlockExecutor`] wrapper that fires Firehose tracer
 //!   hooks (`on_system_call_start/end`, `on_tx_start/end`, post-tx balance changes, withdrawal
-//!   balance changes) around a delegate executor, and installs a [`FirehoseInspector`] on the
-//!   delegate's EVM for everything that happens inside the EVM.
+//!   balance changes, chain post-block changes) around a delegate executor, and installs a
+//!   [`FirehoseInspector`] on the delegate's EVM for everything that happens inside the EVM.
 //!
 //! * [`FirehoseBlockExecutor`] — the pipeline [`Executor`] used by staged sync. It constructs a
 //!   [`FirehoseWrappedExecutor`] per block and defers the end-of-block flush until the caller
@@ -13,7 +13,8 @@
 //!
 //! * [`FirehoseEvmConfig`] — a [`ConfigureEvm`] wrapper that routes `batch_executor` through
 //!   [`FirehoseBlockExecutor`] while leaving every other method untouched (live path wraps the
-//!   executor explicitly at its call site).
+//!   executor explicitly at its call site). Both paths install the wrapped configuration's
+//!   [`FirehoseLiveHooks`].
 //!
 //! ## Post-validation flush deferral (pipeline path)
 //!
@@ -34,6 +35,7 @@
 use std::{collections::HashMap, fmt::Debug, ops::DerefMut, sync::Arc};
 
 use crate::{
+    block_reward::capture_pre_merge_rewards,
     block_tracer::{FirehoseBlockTracer, GlobalTracerGuard},
     inspector::{FirehoseInspector, FramelessTx, PostTxGasAccounting},
     mapper,
@@ -96,14 +98,21 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
     /// Snapshots, before the inner executor's `finish`, what the chain's own post-block changes
     /// will write outside the EVM, where the inspector cannot see them.
     ///
-    /// `evm` reads the state after the block's last transaction. The wrapper calls
-    /// [`PostBlockChanges::emit`] on the result after `finish`, after the block reward and the
-    /// withdrawal changes. The default captures nothing, so Ethereum emits nothing extra.
+    /// `evm` reads the state after the block's last transaction. Only read from it, through
+    /// [`reth_evm::Evm::account_info`], which records nothing in the block access list. `block`
+    /// holds the block's number, coinbase, spec, chain id and, on the pipeline path, ommers. The
+    /// default captures nothing. Ethereum's [`EthPostTxExtras`] captures the pre-Merge block and
+    /// uncle rewards.
+    ///
+    /// The wrapper calls [`PostBlockChanges::emit`] on the result after `finish`, as the block's
+    /// last changes: after the post-execution system calls and the withdrawal balance changes,
+    /// whatever order the chain's `finish` applies them in. The withdrawal changes are rebuilt
+    /// backwards from the final balances, as if the withdrawals were the last change to their
+    /// recipients, so these changes must not touch a withdrawal recipient's balance.
     fn capture_post_block(
         &self,
         _evm: &mut E,
-        _block_number: u64,
-        _chain_id: u64,
+        _block: &BlockFees,
     ) -> Option<Box<dyn PostBlockChanges>> {
         None
     }
@@ -112,12 +121,15 @@ pub trait PostTxExtras<E: reth_evm::Evm> {
 /// Chain-specific state changes that a block executor's `finish` makes outside the EVM, captured
 /// by [`PostTxExtras::capture_post_block`].
 pub trait PostBlockChanges: Debug + Send {
-    /// Emits the changes to `tracer`, given the block's final state.
+    /// Emits the changes to `tracer`, given the block's final state. `state` holds only the
+    /// accounts the block changed: an account missing from it kept its balance from before the
+    /// block.
     fn emit(&self, tracer: &mut firehose_tracer::Tracer, state: &BundleState);
 }
 
-/// No-op [`PostTxExtras`] used on Ethereum mainnet (and any chain whose fee distribution is
-/// already covered by the generic sender-refund + coinbase-tip emissions).
+/// No-op [`PostTxExtras`] for any chain whose fee distribution is already covered by the generic
+/// sender-refund + coinbase-tip emissions, and that has no pre-Merge history to reward (Ethereum
+/// uses [`EthPostTxExtras`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NoPostTxExtras;
 
@@ -130,6 +142,32 @@ impl<E: reth_evm::Evm> PostTxExtras<E> for NoPostTxExtras {
         _gas_used: u64,
         _base_fee: u64,
     ) {
+    }
+}
+
+/// Ethereum's [`PostTxExtras`]: the generic sender-refund + coinbase-tip emissions cover its fee
+/// distribution, so it adds no per-transaction change. After the block, it captures the pre-Merge
+/// block and uncle rewards with [`capture_pre_merge_rewards`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EthPostTxExtras;
+
+impl<E: reth_evm::Evm> PostTxExtras<E> for EthPostTxExtras {
+    #[inline]
+    fn emit_post_tx_extras<G: DerefMut<Target = firehose_tracer::Tracer>>(
+        &self,
+        _evm: &mut E,
+        _inspector: &FirehoseInspector<G>,
+        _gas_used: u64,
+        _base_fee: u64,
+    ) {
+    }
+
+    fn capture_post_block(
+        &self,
+        evm: &mut E,
+        block: &BlockFees,
+    ) -> Option<Box<dyn PostBlockChanges>> {
+        capture_pre_merge_rewards(evm, block)
     }
 }
 
@@ -172,19 +210,20 @@ impl<E: reth_evm::Evm> PreTxAdjust<E> for NoPreTxAdjust {
     }
 }
 
-/// Block-level values the per-transaction accounting needs, read once from the EVM environment.
+/// Block-level values the per-transaction accounting and [`PostTxExtras::capture_post_block`]
+/// need, read once from the EVM environment, plus the block's ommers.
 #[derive(Debug, Clone)]
 pub struct BlockFees {
     coinbase: Address,
-    /// Number of the block, for the uncle rewards and [`PostTxExtras::capture_post_block`].
     block_number: u64,
     base_fee: u64,
     /// EIP-4844 blob gas price, `None` before Cancun, matching Geth's omission of the field on
     /// pre-Cancun receipts.
     blob_gas_price: Option<U256>,
     version: evm2::Version,
-    /// The block's spec, which sets the pre-Merge block reward.
     spec: evm2::SpecId,
+    /// In block-body order. See [`Self::with_ommers`].
+    ommers: Vec<Ommer>,
 }
 
 impl BlockFees {
@@ -201,8 +240,53 @@ impl BlockFees {
             blob_gas_price,
             version,
             spec,
+            ommers: Vec::new(),
         }
     }
+
+    /// Sets the block's ommers, in block-body order, for the pre-Merge uncle rewards.
+    ///
+    /// The environment does not carry them, so they stay empty unless the caller sets them from
+    /// the block body. [`run_wrapped_block`] does. The engine path does not need to: a post-Merge
+    /// block has no ommers.
+    pub fn with_ommers(mut self, ommers: Vec<Ommer>) -> Self {
+        self.ommers = ommers;
+        self
+    }
+
+    /// The block's beneficiary.
+    pub const fn coinbase(&self) -> Address {
+        self.coinbase
+    }
+
+    /// The block's number.
+    pub const fn block_number(&self) -> u64 {
+        self.block_number
+    }
+
+    /// The chain id the block executes on.
+    pub const fn chain_id(&self) -> u64 {
+        self.version.chain_id
+    }
+
+    /// The spec the block executes under.
+    pub const fn spec(&self) -> evm2::SpecId {
+        self.spec
+    }
+
+    /// The block's ommers in block-body order, empty unless set by [`Self::with_ommers`].
+    pub fn ommers(&self) -> &[Ommer] {
+        &self.ommers
+    }
+}
+
+/// The parts of an ommer (uncle) header the pre-Merge uncle reward depends on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ommer {
+    /// The ommer's beneficiary, credited the uncle reward.
+    pub beneficiary: Address,
+    /// The ommer's block number.
+    pub number: u64,
 }
 
 /// A [`BlockExecutor`] wrapper that fires Firehose tracer hooks around a delegate executor.
@@ -221,11 +305,10 @@ impl BlockFees {
 /// | post-tx gas accounting             | After `execute_transaction_without_commit`,        |
 /// |                                    | before `commit_transaction`.                       |
 /// | `on_tx_end(Some(receipt_data))`    | After `commit_transaction`.                        |
-/// | pre-Merge block and uncle rewards  | After the inner finish, so they land in            |
+/// | withdrawal balance changes         | After the inner finish, so they land in            |
 /// |                                    | `block.balance_changes`.                           |
-/// | withdrawal balance changes         | After the block rewards. A block has one or the    |
-/// |                                    | other, never both.                                 |
-/// | chain post-block changes           | After the withdrawal balance changes. See          |
+/// | chain post-block changes           | Captured before the inner finish, emitted after    |
+/// |                                    | the withdrawal balance changes. See                |
 /// |                                    | [`PostTxExtras::capture_post_block`].              |
 ///
 /// The wrapper does **not** emit `on_block_start` / `on_block_end`; those are owned by the caller
@@ -260,9 +343,6 @@ pub struct FirehoseWrappedExecutor<
     inspector: FirehoseInspector<G>,
     fees: BlockFees,
     withdrawals: Option<Withdrawals>,
-    /// The block's ommer (uncle) headers as `(beneficiary, number)`, in block-body order. Empty
-    /// after the Merge. See [`Self::with_ommers`].
-    ommers: Vec<(Address, u64)>,
     /// Number of logs in the receipts committed so far in this block: the block-wide index of
     /// the next transaction's first log. Stays 0 on a worker wrapper, which commits nothing.
     log_index: u32,
@@ -328,241 +408,7 @@ where
     ) -> Self {
         inner.evm_mut().set_inspector(inspector.clone());
         inner.evm_mut().set_inspect_system_calls(true);
-        Self {
-            inner,
-            inspector,
-            fees,
-            withdrawals,
-            ommers: Vec::new(),
-            log_index: 0,
-            extras,
-            adjust,
-        }
-    }
-
-    /// Sets the block's ommers as `(beneficiary, number)` in block-body order, for the
-    /// `RewardMineUncle` changes emitted at finish.
-    ///
-    /// Only pre-Merge blocks have ommers. Without this the wrapper still emits the coinbase's
-    /// `RewardMineBlock` change, but no uncle rewards.
-    pub fn with_ommers(mut self, ommers: Vec<(Address, u64)>) -> Self {
-        self.ommers = ommers;
-        self
-    }
-}
-
-impl<Inner, G, Extras, Adjust> FirehoseWrappedExecutor<Inner, G, Extras, Adjust>
-where
-    Inner: BlockExecutor,
-    G: DerefMut<Target = firehose_tracer::Tracer>,
-    Extras: PostTxExtras<Inner::Evm>,
-{
-    /// Snapshots, before the inner finish, the accounts whose post-block changes bypass the
-    /// inspector: the pre-Merge block and uncle reward recipients, and whatever the chain's
-    /// [`PostTxExtras::capture_post_block`] captures.
-    fn capture_post_block_pre_state(&mut self) -> PostBlockPreState {
-        // The static block reward exists only before the Merge.
-        let reward = (!self.fees.spec.enables(evm2::SpecId::MERGE)).then(|| {
-            let credits = reward_credits(
-                base_block_reward(self.fees.spec),
-                self.fees.block_number,
-                self.fees.coinbase,
-                &self.ommers,
-            );
-            let evm = self.inner.evm_mut();
-            let mut balances_before = Vec::<(Address, U256)>::new();
-            for credit in &credits {
-                if !balances_before.iter().any(|(address, _)| *address == credit.address) {
-                    balances_before.push((credit.address, account_balance(evm, credit.address)));
-                }
-            }
-            BlockRewardPreState { credits, balances_before }
-        });
-        let chain = self.extras.capture_post_block(
-            self.inner.evm_mut(),
-            self.fees.block_number,
-            self.fees.version.chain_id,
-        );
-        PostBlockPreState { reward, chain }
-    }
-}
-
-/// Accounts snapshot by [`FirehoseWrappedExecutor::capture_post_block_pre_state`].
-#[derive(Debug)]
-struct PostBlockPreState {
-    reward: Option<BlockRewardPreState>,
-    chain: Option<Box<dyn PostBlockChanges>>,
-}
-
-/// Emits the post-block changes that bypass the inspector, in this order: the uncle rewards, the
-/// block reward, the withdrawals, then the chain's own changes
-/// ([`PostTxExtras::capture_post_block`]). A block has rewards or withdrawals, never both.
-fn emit_post_block_changes<G: DerefMut<Target = firehose_tracer::Tracer>>(
-    inspector: &FirehoseInspector<G>,
-    pre: &PostBlockPreState,
-    withdrawals: Option<&Withdrawals>,
-    state: &BundleState,
-) {
-    if let Some(reward) = &pre.reward {
-        emit_block_reward_balance_changes(inspector, reward, state);
-    }
-    emit_withdrawal_balance_changes(inspector, withdrawals, state);
-    if let Some(chain) = &pre.chain {
-        chain.emit(&mut inspector.tracer_mut(), state);
-    }
-}
-
-/// The pre-Merge block reward credits and the pre-finish balance of each account they credit.
-#[derive(Debug)]
-struct BlockRewardPreState {
-    /// In the order Geth applies them. See [`reward_credits`].
-    credits: Vec<RewardCredit>,
-    /// Each credited account once, in first-credit order.
-    balances_before: Vec<(Address, U256)>,
-}
-
-/// One balance credit of the pre-Merge block reward.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct RewardCredit {
-    address: Address,
-    amount: U256,
-    uncle: bool,
-}
-
-/// The pre-Merge base block reward of a spec in wei, as Geth's ethash `accumulateRewards` pays it:
-/// 5 ETH, 3 ETH from Byzantium, 2 ETH from Constantinople (Petersburg here), none from the Merge.
-const fn base_block_reward(spec: evm2::SpecId) -> u128 {
-    const ETHER: u128 = 1_000_000_000_000_000_000;
-    if spec.enables(evm2::SpecId::MERGE) {
-        0
-    } else if spec.enables(evm2::SpecId::PETERSBURG) {
-        2 * ETHER
-    } else if spec.enables(evm2::SpecId::BYZANTIUM) {
-        3 * ETHER
-    } else {
-        5 * ETHER
-    }
-}
-
-/// The block reward credits in the order Geth's `accumulateRewards` applies them: one
-/// `RewardMineUncle` per ommer in block-body order, worth `(ommer + 8 - block) * base / 8`, then
-/// the coinbase's `RewardMineBlock`, worth `base + ommers * base / 32`. Empty when `base` is 0.
-fn reward_credits(
-    base: u128,
-    block_number: u64,
-    coinbase: Address,
-    ommers: &[(Address, u64)],
-) -> Vec<RewardCredit> {
-    if base == 0 {
-        return Vec::new();
-    }
-    let mut credits = Vec::with_capacity(ommers.len() + 1);
-    let mut miner = base;
-    for &(address, ommer_number) in ommers {
-        let factor = (ommer_number + 8).saturating_sub(block_number) as u128;
-        credits.push(RewardCredit { address, amount: U256::from(factor * base / 8), uncle: true });
-        miner += base / 32;
-    }
-    credits.push(RewardCredit { address: coinbase, amount: U256::from(miner), uncle: false });
-    credits
-}
-
-/// Returns an account's balance in the block's final state, or `pre` when the block left the
-/// account unchanged.
-fn final_balance(state: &BundleState, address: Address, pre: U256) -> U256 {
-    match state.account(&address) {
-        Some(account) => account.info.as_ref().map(|info| info.balance).unwrap_or_default(),
-        None => pre,
-    }
-}
-
-/// The balance changes for the block reward: `(address, old, new, uncle)` in Geth's order, each
-/// spanning only its own credit, so an account credited twice gets two changes.
-///
-/// The inner executor pays the reward. When every credited account's increase is zero, it paid
-/// none (a chain that replays post-Merge Ethereum blocks under a pre-Merge spec), so there is no
-/// change. When an increase differs from the computed credits in any other way, the computed
-/// split cannot be trusted, so each account gets one change over its whole increase instead, and
-/// a warning is logged.
-fn reward_balance_changes(
-    pre: &BlockRewardPreState,
-    final_of: impl Fn(Address, U256) -> U256,
-) -> Vec<(Address, U256, U256, bool)> {
-    let increase = |address: Address, before: U256| final_of(address, before).checked_sub(before);
-    let expected = |address: Address| {
-        pre.credits.iter().filter(|c| c.address == address).map(|c| c.amount).sum::<U256>()
-    };
-
-    if pre
-        .balances_before
-        .iter()
-        .all(|&(address, before)| increase(address, before) == Some(U256::ZERO))
-    {
-        return Vec::new();
-    }
-
-    if pre
-        .balances_before
-        .iter()
-        .all(|&(address, before)| increase(address, before) == Some(expected(address)))
-    {
-        let mut balances = pre.balances_before.clone();
-        return pre
-            .credits
-            .iter()
-            .map(|credit| {
-                let balance = &mut balances
-                    .iter_mut()
-                    .find(|(address, _)| *address == credit.address)
-                    .expect("every credited account has a pre-finish balance")
-                    .1;
-                let old = *balance;
-                *balance += credit.amount;
-                (credit.address, old, *balance, credit.uncle)
-            })
-            .collect();
-    }
-
-    reth_tracing::tracing::warn!(
-        target: "firehose",
-        credits = ?pre.credits,
-        "block reward does not match the computed credits; emitting whole-balance changes"
-    );
-    let mut changes: Vec<(Address, U256, U256, bool)> = Vec::new();
-    for credit in &pre.credits {
-        if changes.iter().any(|(address, ..)| *address == credit.address) {
-            continue;
-        }
-        let before = pre
-            .balances_before
-            .iter()
-            .find(|(a, _)| *a == credit.address)
-            .map(|p| p.1)
-            .unwrap_or_default();
-        changes.push((credit.address, before, final_of(credit.address, before), credit.uncle));
-    }
-    changes
-}
-
-/// Emits the pre-Merge block reward: the uncle rewards (`RewardMineUncle`), then the block reward
-/// (`RewardMineBlock`), in Geth's order.
-///
-/// The inner executor credits them during finish, outside the EVM, so the inspector never sees
-/// them. See [`reward_balance_changes`].
-fn emit_block_reward_balance_changes<G: DerefMut<Target = firehose_tracer::Tracer>>(
-    inspector: &FirehoseInspector<G>,
-    pre: &BlockRewardPreState,
-    state: &BundleState,
-) {
-    use firehose_tracer::pb::sf::ethereum::r#type::v2::balance_change::Reason;
-
-    let mut tracer = inspector.tracer_mut();
-    // `on_balance_change` drops no-op changes itself.
-    for (address, old, new, uncle) in
-        reward_balance_changes(pre, |address, before| final_balance(state, address, before))
-    {
-        let reason = if uncle { Reason::RewardMineUncle } else { Reason::RewardMineBlock };
-        tracer.on_balance_change(address, old, new, reason);
+        Self { inner, inspector, fees, withdrawals, log_index: 0, extras, adjust }
     }
 }
 
@@ -724,6 +570,12 @@ where
             self.fees.blob_gas_price,
         )
     }
+
+    /// Runs the chain's [`PostTxExtras::capture_post_block`] against the state after the block's
+    /// last transaction.
+    fn capture_post_block(&mut self) -> Option<Box<dyn PostBlockChanges>> {
+        self.extras.capture_post_block(self.inner.evm_mut(), &self.fees)
+    }
 }
 
 impl<Inner, G, Extras, Adjust> BlockExecutor for FirehoseWrappedExecutor<Inner, G, Extras, Adjust>
@@ -841,7 +693,7 @@ where
         mut self,
     ) -> Result<(BlockExecutionOutput<Self::Receipt>, Option<BlockAccessList>), BlockExecutionError>
     {
-        let post_block_pre = self.capture_post_block_pre_state();
+        let post_block = self.capture_post_block();
         let Self { inner, inspector, withdrawals, .. } = self;
         // The post-execution system calls (EIP-7002 withdrawal requests, EIP-7251 consolidation
         // requests) run inside the window; withdrawals are emitted after it closes.
@@ -849,7 +701,7 @@ where
         let finished = inner.finish_with_block_access_list();
         inspector.tracer_mut().on_system_call_end();
         let (output, bal) = finished?;
-        emit_post_block_changes(&inspector, &post_block_pre, withdrawals.as_ref(), &output.state);
+        emit_post_finish_changes(&inspector, withdrawals.as_ref(), post_block, &output.state);
         Ok((output, bal))
     }
 
@@ -857,14 +709,29 @@ where
         mut self,
     ) -> Result<(BlockExecutionOutput<Self::Receipt>, Option<evm2::evm::Bal>), BlockExecutionError>
     {
-        let post_block_pre = self.capture_post_block_pre_state();
+        let post_block = self.capture_post_block();
         let Self { inner, inspector, withdrawals, .. } = self;
         inspector.tracer_mut().on_system_call_start();
         let finished = inner.finish_with_prepared_block_access_list();
         inspector.tracer_mut().on_system_call_end();
         let (output, bal) = finished?;
-        emit_post_block_changes(&inspector, &post_block_pre, withdrawals.as_ref(), &output.state);
+        emit_post_finish_changes(&inspector, withdrawals.as_ref(), post_block, &output.state);
         Ok((output, bal))
+    }
+}
+
+/// Emits the block-level changes the inner finish made outside the EVM, once the post-execution
+/// system-call window has closed: the withdrawal balance changes, then the chain's post-block
+/// changes.
+fn emit_post_finish_changes<G: DerefMut<Target = firehose_tracer::Tracer>>(
+    inspector: &FirehoseInspector<G>,
+    withdrawals: Option<&Withdrawals>,
+    post_block: Option<Box<dyn PostBlockChanges>>,
+    state: &BundleState,
+) {
+    emit_withdrawal_balance_changes(inspector, withdrawals, state);
+    if let Some(post_block) = post_block {
+        post_block.emit(&mut inspector.tracer_mut(), state);
     }
 }
 
@@ -895,7 +762,7 @@ fn emit_withdrawal_balance_changes<G: DerefMut<Target = firehose_tracer::Tracer>
     }
 }
 
-fn account_balance(evm: &mut impl reth_evm::Evm, address: Address) -> U256 {
+pub(crate) fn account_balance(evm: &mut impl reth_evm::Evm, address: Address) -> U256 {
     evm.account_info(&address).ok().flatten().map(|info| info.balance).unwrap_or_default()
 }
 
@@ -927,7 +794,8 @@ pub trait ChainHooks<F: ConfigureEvm>: Send + Sync + Clone + Unpin + 'static {
     >;
 }
 
-/// No-op [`ChainHooks`] for mainnet Ethereum — installs [`NoPostTxExtras`] / [`NoPreTxAdjust`].
+/// No-op [`ChainHooks`] — installs [`NoPostTxExtras`] / [`NoPreTxAdjust`]. It emits no pre-Merge
+/// rewards: the node's pipeline uses [`LiveChainHooks`] through [`FirehoseEvmConfig`].
 #[derive(Default, Debug, Clone, Copy)]
 pub struct NoChainHooks;
 
@@ -1015,7 +883,7 @@ where
     Self: ConfigureEvm,
 {
     type PreTxAdjust = NoPreTxAdjust;
-    type PostTxExtras = NoPostTxExtras;
+    type PostTxExtras = EthPostTxExtras;
 }
 
 impl<Inner> FirehoseLiveHooks for reth_evm::noop::NoopEvmConfig<Inner>
@@ -1147,9 +1015,13 @@ where
 
     /// Traces a block with Firehose hooks and defers `on_block_end(None)` until the caller has
     /// validated the result. See the module-level docs for the deferral contract.
+    ///
+    /// `finalized` is the node's real finalized head, clamped per block by
+    /// [`finalized_ref_for_canonical_block`].
     fn execute_and_trace_one(
         &mut self,
         block: &RecoveredBlock<<Self::Primitives as NodePrimitives>::Block>,
+        finalized: Option<alloy_eips::BlockNumHash>,
     ) -> Result<BlockExecutionResult<<Self::Primitives as NodePrimitives>::Receipt>, Self::Error>
     {
         if !crate::is_tracer_initialized() {
@@ -1164,11 +1036,14 @@ where
             prev.mark_verified();
         }
 
-        // Staged sync only replays blocks up to the finalized head, so the block is finalized.
-        let finalized = Some(firehose_tracer::types::FinalizedBlockRef {
-            number: block.header().number(),
-            hash: Some(block.hash()),
-        });
+        // The pipeline can replay unsafe blocks (OP Stack backfills to the unsafe head, and L1
+        // does too under optimistic sync), so the block being traced is not necessarily final:
+        // advertise the node's real finalized head instead.
+        let finalized = crate::finalized_ref_for_canonical_block(
+            block.header().number(),
+            block.hash(),
+            finalized,
+        );
         let mut tracer =
             FirehoseBlockTracer::start::<F::Primitives>(block.sealed_block(), finalized);
 
@@ -1255,7 +1130,17 @@ where
 {
     let evm_env: EvmEnvFor<F> =
         evm_config.evm_env(block.header()).map_err(BlockExecutionError::other)?;
-    let fees = BlockFees::new(&evm_env);
+    let ommers = block
+        .body()
+        .ommers()
+        .map(|ommers| {
+            ommers
+                .iter()
+                .map(|header| Ommer { beneficiary: header.beneficiary(), number: header.number() })
+                .collect()
+        })
+        .unwrap_or_default();
+    let fees = BlockFees::new(&evm_env).with_ommers(ommers);
     let evm = evm_config.block_executor_factory().evm_with_env(database, evm_env);
     let ctx =
         evm_config.context_for_block(block.sealed_block()).map_err(BlockExecutionError::other)?;
@@ -1267,11 +1152,6 @@ where
     }
 
     let withdrawals = block.body().withdrawals().cloned();
-    let ommers = block
-        .body()
-        .ommers()
-        .map(|ommers| ommers.iter().map(|header| (header.beneficiary(), header.number())).collect())
-        .unwrap_or_default();
     let mut executor = FirehoseWrappedExecutor::with_hooks(
         inner,
         tracer_guard.inspector(),
@@ -1279,8 +1159,7 @@ where
         withdrawals,
         adjust,
         extras,
-    )
-    .with_ommers(ommers);
+    );
     executor.apply_pre_execution_changes()?;
     for transaction in block.transactions_recovered() {
         executor.execute_transaction(transaction)?;
@@ -1423,6 +1302,9 @@ fn withdrawal_balance_events(
 
 /// A [`ConfigureEvm`] wrapper that routes `batch_executor` through [`FirehoseBlockExecutor`].
 ///
+/// The wrapped configuration's [`FirehoseLiveHooks`] drive both paths: the engine path through
+/// this type's own [`FirehoseLiveHooks`] impl, and the pipeline through [`LiveChainHooks`].
+///
 /// Every other method forwards to the wrapped config, except
 /// [`ConfigureEvm::reuses_prewarm_results`], which keeps its `false` default: committing a
 /// prewarmed result skips execution, so the tracer would not see that transaction.
@@ -1558,136 +1440,6 @@ where
 
 #[cfg(test)]
 mod tests {
-
-    mod block_reward {
-        use super::super::{
-            base_block_reward, reward_balance_changes, reward_credits, BlockRewardPreState,
-        };
-        use alloy_primitives::{Address, U256};
-
-        const ETHER: u128 = 1_000_000_000_000_000_000;
-        const MINER: Address = Address::with_last_byte(1);
-        const UNCLE_A: Address = Address::with_last_byte(2);
-        const UNCLE_B: Address = Address::with_last_byte(3);
-
-        fn eth(numerator: u128, denominator: u128) -> U256 {
-            U256::from(numerator * ETHER / denominator)
-        }
-
-        /// Pre-state built the way `capture_post_block_pre_state` builds it.
-        fn pre_state(base: u128, ommers: &[(Address, u64)], balance: U256) -> BlockRewardPreState {
-            let credits = reward_credits(base, 100, MINER, ommers);
-            let mut balances_before = Vec::<(Address, U256)>::new();
-            for credit in &credits {
-                if !balances_before.iter().any(|(a, _)| *a == credit.address) {
-                    balances_before.push((credit.address, balance));
-                }
-            }
-            BlockRewardPreState { credits, balances_before }
-        }
-
-        /// Final balances as the inner executor leaves them: each credit added to its account.
-        fn paid(pre: &BlockRewardPreState) -> impl Fn(Address, U256) -> U256 + '_ {
-            move |address, before| {
-                before +
-                    pre.credits
-                        .iter()
-                        .filter(|c| c.address == address)
-                        .map(|c| c.amount)
-                        .sum::<U256>()
-            }
-        }
-
-        #[test]
-        fn base_reward_follows_the_spec() {
-            assert_eq!(base_block_reward(evm2::SpecId::FRONTIER), 5 * ETHER);
-            assert_eq!(base_block_reward(evm2::SpecId::SPURIOUS_DRAGON), 5 * ETHER);
-            assert_eq!(base_block_reward(evm2::SpecId::BYZANTIUM), 3 * ETHER);
-            assert_eq!(base_block_reward(evm2::SpecId::PETERSBURG), 2 * ETHER);
-            assert_eq!(base_block_reward(evm2::SpecId::LONDON), 2 * ETHER);
-            assert_eq!(base_block_reward(evm2::SpecId::MERGE), 0);
-            assert_eq!(base_block_reward(evm2::SpecId::SHANGHAI), 0);
-        }
-
-        /// Geth credits each uncle in block-body order, then the miner.
-        #[test]
-        fn uncles_come_first_with_geth_amounts() {
-            let credits = reward_credits(3 * ETHER, 100, MINER, &[(UNCLE_A, 99), (UNCLE_B, 98)]);
-            let got: Vec<_> = credits.iter().map(|c| (c.address, c.amount, c.uncle)).collect();
-            assert_eq!(
-                got,
-                vec![
-                    (UNCLE_A, eth(21, 8), true),         // (99 + 8 - 100) * 3 / 8
-                    (UNCLE_B, eth(18, 8), true),         // (98 + 8 - 100) * 3 / 8
-                    (MINER, eth(3 * 32 + 6, 32), false), // 3 + 2 * 3 / 32
-                ]
-            );
-        }
-
-        #[test]
-        fn no_reward_after_the_merge() {
-            assert!(reward_credits(0, 100, MINER, &[(UNCLE_A, 99)]).is_empty());
-        }
-
-        /// Each change spans only its own credit, so the ordinals and values match Geth's.
-        #[test]
-        fn changes_are_sequential_per_credit() {
-            let start = U256::from(7u64);
-            let pre = pre_state(2 * ETHER, &[(UNCLE_A, 99)], start);
-            let changes = reward_balance_changes(&pre, paid(&pre));
-            let uncle = eth(14, 8);
-            let miner = eth(2 * 32 + 2, 32);
-            assert_eq!(
-                changes,
-                vec![(UNCLE_A, start, start + uncle, true), (MINER, start, start + miner, false)]
-            );
-        }
-
-        /// Two uncles with one beneficiary give two changes, the second starting where the first
-        /// ended.
-        #[test]
-        fn an_account_credited_twice_gets_two_changes() {
-            let pre = pre_state(2 * ETHER, &[(UNCLE_A, 99), (UNCLE_A, 98)], U256::ZERO);
-            let changes = reward_balance_changes(&pre, paid(&pre));
-            let (first, second) = (eth(14, 8), eth(12, 8));
-            assert_eq!(changes[0], (UNCLE_A, U256::ZERO, first, true));
-            assert_eq!(changes[1], (UNCLE_A, first, first + second, true));
-            assert_eq!(changes[2].0, MINER);
-            assert_eq!(changes.len(), 3);
-        }
-
-        /// A miner that is also an uncle beneficiary: the uncle credit first, then the block
-        /// reward on top of it.
-        #[test]
-        fn a_miner_that_is_also_an_uncle_beneficiary() {
-            let pre = pre_state(2 * ETHER, &[(MINER, 99)], U256::ZERO);
-            let changes = reward_balance_changes(&pre, paid(&pre));
-            let (uncle, miner) = (eth(14, 8), eth(2 * 32 + 2, 32));
-            assert_eq!(
-                changes,
-                vec![(MINER, U256::ZERO, uncle, true), (MINER, uncle, uncle + miner, false)]
-            );
-        }
-
-        /// A chain that replays post-Merge Ethereum blocks under a pre-Merge spec pays nothing.
-        #[test]
-        fn nothing_paid_means_no_change() {
-            let pre = pre_state(2 * ETHER, &[(UNCLE_A, 99)], U256::from(5u64));
-            assert!(reward_balance_changes(&pre, |_, before| before).is_empty());
-        }
-
-        /// An increase the credits do not explain falls back to one whole-increase change per
-        /// account, so the final balances stay right.
-        #[test]
-        fn a_mismatch_falls_back_to_whole_increases() {
-            let pre = pre_state(2 * ETHER, &[(MINER, 99)], U256::ZERO);
-            let extra = U256::from(1u64);
-            let changes =
-                reward_balance_changes(&pre, |address, before| paid(&pre)(address, before) + extra);
-            let total = eth(14, 8) + eth(2 * 32 + 2, 32) + extra;
-            assert_eq!(changes, vec![(MINER, U256::ZERO, total, true)]);
-        }
-    }
     use super::*;
     use alloy_eips::eip4895::Withdrawal;
 

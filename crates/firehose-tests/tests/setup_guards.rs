@@ -1,16 +1,11 @@
-//! Setup guards — fast tests that fail loudly if the firehose build configuration
-//! silently regresses.
+//! Setup guards: fail with a clear message when system calls stop reaching the inspector, or when a
+//! Firehose EVM config gets a JIT backend.
 //!
-//! These don't test firehose *logic*; they assert that the surrounding setup our
-//! firehose output depends on is actually in effect. The motivating regression: on
-//! the reth v2.3.0 upgrade the `[patch.crates-io] alloy-evm` override stopped
-//! version-matching the workspace requirement, so cargo silently dropped it and
-//! firehose stopped tracing pre-execution system calls. From reth v2.9 to v2.10 the same patch
-//! pointed evm2 at the StreamingFast fork. Since v2.11 upstream evm2 has opt-in system-call
-//! inspection (alloy-rs/evm2#888), so no fork is needed, and the functional guard below checks
-//! that the opt-in is actually switched on.
+//! evm2 runs system calls without the inspector unless the executor opts in with
+//! `set_inspect_system_calls(true)`. When that opt-in is lost, the Firehose block has no system
+//! calls and every later ordinal shifts, which a golden diff shows only as an opaque mismatch.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use reth_chainspec::MAINNET;
 use reth_evm::ConfigureEvm;
@@ -18,40 +13,26 @@ use reth_evm_ethereum::EthEvmConfig;
 use reth_firehose::FirehoseEvmConfig;
 use reth_firehose_tests::run_prestate;
 
-fn case_dir(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("cases").join(name)
-}
-
-/// #2 — Functional guard: a Cancun block with a `parentBeaconBlockRoot` must produce a
-/// non-empty firehose `system_calls` (the EIP-4788 beacon-root call).
-///
-/// If system-call inspection is not switched on (`set_inspect_system_calls`), evm2 runs system
-/// calls without the inspector ("System calls are not inspected"), the firehose inspector never
-/// sees the call frame, and `system_calls` comes back empty
-/// while every event ordinal shifts down by 2. This catches that immediately and with
-/// a clear message, instead of via an opaque binary-golden diff.
-///
-/// `nop_transfer` is a Cancun-active (`cancunTime: 0`) case whose parent block carries a
-/// `parentBeaconBlockRoot`, so block 2099 executes the EIP-4788 system call.
+/// `nop_transfer` is a Cancun block whose header carries a `parentBeaconBlockRoot`, so it runs the
+/// EIP-4788 beacon root system call.
 #[test]
 fn cancun_block_emits_beacon_root_system_call() {
-    let outcome = run_prestate(&case_dir("nop_transfer"))
-        .expect("running nop_transfer prestate must succeed");
+    let case = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cases/nop_transfer");
+    let outcome = run_prestate(&case).expect("running the nop_transfer prestate");
 
     assert!(
         !outcome.block.system_calls.is_empty(),
-        "firehose captured zero system calls for a Cancun block with a beacon-root \
-         (EIP-4788) system call. System-call inspection is almost certainly not switched \
-         on: evm2 runs system calls without the inspector unless the executor calls \
-         set_inspect_system_calls(true) (FirehoseWrappedExecutor does).",
+        "the Firehose block of a Cancun block has no system calls, so the EIP-4788 beacon root \
+         call did not reach the inspector; check that FirehoseWrappedExecutor calls \
+         set_inspect_system_calls(true)",
     );
 }
 
 /// Structural guard: the EVM config a firehose node actually builds must never expose a JIT
 /// backend, and must not acquire one when asked to.
 ///
-/// This mirrors `FirehoseExecutorBuilder::build_evm` (`bin/pulse-reth/src/firehose.rs`), which wraps
-/// `EthEvmConfig::new(...)` — whose default factory is `alloy_evm::EthEvmFactory`, not reth's
+/// This mirrors `FirehoseExecutorBuilder::build_evm` (`bin/pulse-reth/src/firehose.rs`), which
+/// wraps `EthEvmConfig::new(...)` — whose default factory is `alloy_evm::EthEvmFactory`, not reth's
 /// `RethEvmFactory` — so revmc is structurally absent from a firehose node's type graph.
 ///
 /// The hazard being guarded: revmc's compiled path never calls `Inspector::step`/`step_end` and

@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 firehose-tracer.workspace = true
+firehose-tracer-test.workspace = true
 reth-firehose.workspace = true
 
 # reth
@@ -73,7 +74,22 @@ path = "tests/bal_pipeline.rs"
 name = "staged_sync_bal"
 path = "tests/staged_sync_bal.rs"
 
-
 [[test]]
 name = "stage_bal_store"
 path = "tests/stage_bal_store.rs"
+
+[[test]]
+name = "setup_guards"
+path = "tests/setup_guards.rs"
+
+[[test]]
+name = "pipeline_trace"
+path = "tests/pipeline_trace.rs"
+
+[[test]]
+name = "post_block_hook"
+path = "tests/post_block_hook.rs"
+
+[[test]]
+name = "block_reward"
+path = "tests/block_reward.rs"

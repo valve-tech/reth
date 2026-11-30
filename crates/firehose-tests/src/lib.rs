@@ -16,6 +16,6 @@ pub mod prestate;
 
 pub use prestate::{
     assert_block_equals_golden, build_account_info, decode_hex, load_prestate,
-    parse_fire_block_for, run_prestate, run_prestate_via_block_executor, seed_cache_db,
-    LoadedPrestate, Prestate, RunOutcome, TraceContext,
+    parse_fire_block_for, run_prestate, seed_cache_db, LoadedPrestate, Prestate, RunOutcome,
+    TraceContext,
 };

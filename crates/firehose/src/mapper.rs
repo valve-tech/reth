@@ -385,9 +385,11 @@ mod tests {
         eip2930::{AccessList, AccessListItem},
         eip4895::{Withdrawal, Withdrawals},
     };
+    use alloy_genesis::GenesisAccount;
     use alloy_primitives::{address, b256, bytes, Signature, TxKind};
     use reth_ethereum_primitives::{Block, BlockBody};
     use reth_primitives_traits::SealedBlock;
+    use std::collections::BTreeMap;
 
     fn test_sig() -> Signature {
         Signature::test_signature()
@@ -529,7 +531,6 @@ mod tests {
         assert_eq!(event.nonce, 5);
         assert_eq!(event.index, 3);
         assert_eq!(event.v, Some(v));
-        // EIP-155 V for chain_id=1, y_parity from test_signature
         assert!(event.max_fee_per_gas.is_none());
         assert!(event.max_priority_fee_per_gas.is_none());
         assert!(event.access_list.is_empty());
@@ -660,9 +661,6 @@ mod tests {
 
     #[test]
     fn to_genesis_alloc_maps_accounts() {
-        use alloy_genesis::{Genesis, GenesisAccount};
-        use std::collections::BTreeMap;
-
         let addr = address!("0x0000000000000000000000000000000000000066");
         let slot = B256::repeat_byte(0x01);
         let val = B256::repeat_byte(0x02);

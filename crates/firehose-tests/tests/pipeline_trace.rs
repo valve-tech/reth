@@ -1,42 +1,41 @@
-//! Pipeline-path firehose coverage.
+//! Regression test: the pipeline path emits the same Firehose block as the golden.
 //!
-//! Drives a prestate block through [`reth_firehose::FirehoseBlockExecutor`]'s
-//! `Executor::execute_and_trace_one` — the staged-sync production path, using the process-wide
-//! tracer — and asserts the captured Firehose `Block` is byte-identical to the golden produced
-//! by the (golden-verified) `run_wrapped_block` path.
+//! The prestate goldens come from `run_wrapped_block` with a local tracer. Staged sync instead
+//! runs [`Executor::execute_and_trace_one`] with the process-wide tracer and flushes the block
+//! only in `into_state` or on the next block. This test runs a prestate block through that path
+//! and checks the emitted block against the same golden.
 //!
-//! This guards the parts of the pipeline path that the local-tracer prestate harness does NOT
-//! exercise: the process-wide tracer lifecycle, the `Executor<DB>` trait impl
-//! (`execute_and_trace_one` / `into_state` / `take_bal`), and the deferred `mark_verified` flush
-//! (the per-block guard is stashed in `pending_tracer` and only emitted on `into_state`).
-//!
-//! NOTE: this is its own test binary on purpose — it initializes the process-wide firehose tracer
-//! (`init_tracer` is once-per-process). Keep it to a single test.
+//! It lives in its own integration-test binary because it installs the process-wide tracer.
 
 use std::path::PathBuf;
 
-use reth_firehose_tests::{assert_block_equals_golden, run_prestate_via_block_executor};
-
-fn case_dir(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("cases").join(name)
-}
+use reth_evm::execute::Executor;
+use reth_evm_ethereum::EthEvmConfig;
+use reth_firehose::FirehoseBlockExecutor;
+use reth_firehose_tests::{
+    assert_block_equals_golden, load_prestate, parse_fire_block_for, LoadedPrestate,
+};
 
 #[test]
-fn pipeline_executor_matches_golden() {
-    let folder = case_dir("nop_transfer");
+fn pipeline_executor_matches_the_golden() {
+    let case = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/cases/nop_transfer");
+    let LoadedPrestate { prestate, chain_spec, block, db } =
+        load_prestate(&case).expect("loading the nop_transfer prestate");
 
-    let outcome = run_prestate_via_block_executor(&folder)
-        .expect("pipeline execute_and_trace_one must succeed");
-
-    // The pipeline executor must emit the same Firehose output as the golden-verified
-    // run_wrapped_block path — same block envelope, ordinals, balance/nonce/system-call events.
-    let golden = folder.join("block.2099.binpb");
-    assert_block_equals_golden(&outcome.block, &golden)
-        .expect("pipeline-captured block must match the golden");
-
-    // The pipeline path must also route pre-execution system calls through the inspector.
-    assert!(
-        !outcome.block.system_calls.is_empty(),
-        "pipeline path produced no system calls — the alloy-evm inspector patch may not be active",
+    let config = &prestate.genesis.config;
+    let buffer = reth_firehose::init_tracer_with_buffer(
+        config.chain_id,
+        config.shanghai_time,
+        config.cancun_time,
+        config.prague_time,
     );
+    let mut executor = FirehoseBlockExecutor::new(EthEvmConfig::new(chain_spec), db);
+    executor.execute_and_trace_one(&block, None).expect("execute_and_trace_one succeeds");
+    // Reaching `into_state` confirms the last block passed validation, which flushes it.
+    let _ = executor.into_state();
+
+    let fire_block = parse_fire_block_for(&buffer.get_bytes(), block.header().number)
+        .expect("the traced block is emitted");
+    assert_block_equals_golden(&fire_block, &case.join("block.2099.binpb"))
+        .expect("the pipeline block matches the golden");
 }
