@@ -381,14 +381,13 @@ pub struct LiteArgs {
     /// with `#` are ignored. Keeps a key out of the command line. Exclusive with `--beacon.url`.
     #[arg(long = "beacon.url-file")]
     pub beacon_url_file: Option<PathBuf>,
-    /// Beacon URLs that must agree on the head.
+    /// Beacon URLs that must agree on the head. Default: a majority (more than half the URLs).
     ///
-    /// Only a majority (more than half the URLs) tolerates a hostile minority: a smaller quorum
-    /// lets that many sources set the head alone, and the node warns at start. With
-    /// `--head.verify=sync-committee` the committee's signature decides the head, so a quorum
-    /// above 1 is refused.
-    #[arg(long = "beacon.quorum", default_value_t = 1)]
-    pub beacon_quorum: u32,
+    /// Only a majority tolerates a hostile minority: a smaller quorum lets that many sources set
+    /// the head alone, and the node warns at start. With `--head.verify=sync-committee` the
+    /// committee's signature decides the head: the default is 1, and a quorum above 1 is refused.
+    #[arg(long = "beacon.quorum")]
+    pub beacon_quorum: Option<u32>,
     /// Poll interval when there is no SSE. At least 1s.
     #[arg(long = "beacon.poll", value_parser = parse_duration, default_value = "10s")]
     pub beacon_poll: Duration,
@@ -667,7 +666,10 @@ pub enum ConfigError {
     DuplicateUrl,
     /// Two beacon URLs on one host with a quorum above one: one provider would count twice. The
     /// check sees loopback aliases and a trailing dot, not two DNS names for one provider.
-    #[error("with --beacon.quorum above 1, every beacon URL must be on its own host")]
+    #[error(
+        "with --beacon.quorum above 1 (the default is a majority of the URLs), every beacon URL \
+         must be on its own host; give --beacon.quorum=1 to count them as one source"
+    )]
     SharedBeaconHost,
     /// A duration flag is below its floor.
     #[error("{flag} must be at least {min:?}")]
@@ -989,7 +991,13 @@ impl LiteArgs {
         } else {
             HeadConfirm::Peer
         });
-        if sync_committee && self.beacon_quorum > 1 {
+        let majority = beacon_urls.len() / 2 + 1;
+        let beacon_quorum = match self.beacon_quorum {
+            Some(quorum) => quorum,
+            None if sync_committee => 1,
+            None => u32::try_from(majority).map_err(|_| ConfigError::BadQuorum)?,
+        };
+        if sync_committee && beacon_quorum > 1 {
             return Err(ConfigError::QuorumWithSyncCommittee);
         }
         let checkpoint = match (self.checkpoint, sync_committee) {
@@ -1000,14 +1008,14 @@ impl LiteArgs {
             }
             (None, false) => None,
         };
-        if self.beacon_quorum == 0 || self.beacon_quorum as usize > beacon_urls.len() {
+        if beacon_quorum == 0 || beacon_quorum as usize > beacon_urls.len() {
             return Err(ConfigError::BadQuorum);
         }
         let shared = beacon_urls
             .iter()
             .enumerate()
             .any(|(i, u)| beacon_urls[..i].iter().any(|v| host_key(v) == host_key(u)));
-        if shared && self.beacon_quorum > 1 {
+        if shared && beacon_quorum > 1 {
             return Err(ConfigError::SharedBeaconHost);
         }
         for (flag, value) in [
@@ -1072,14 +1080,14 @@ impl LiteArgs {
         // Warnings only after every refusal: a config that never runs warns about nothing.
         let n = beacon_urls.len();
         // With a sync committee extra sources give liveness, not votes.
-        if !sync_committee && n > 1 && self.beacon_quorum as usize * 2 <= n {
+        if !sync_committee && n > 1 && (beacon_quorum as usize) < majority {
             tracing::warn!(
-                quorum = self.beacon_quorum,
+                quorum = beacon_quorum,
                 urls = n,
                 ?head_confirm,
                 "the beacon quorum is not a majority: that many sources can set the head alone; \
                  give --beacon.quorum={} to tolerate a hostile minority",
-                n / 2 + 1
+                majority
             );
         }
         if shared {
@@ -1127,7 +1135,7 @@ impl LiteArgs {
             body_budget,
             disk_limit,
             beacon_urls,
-            beacon_quorum: self.beacon_quorum,
+            beacon_quorum,
             beacon_poll: self.beacon_poll,
             anchor_url,
             anchor_recheck: self.finalized_recheck,
@@ -1332,6 +1340,44 @@ mod tests {
         assert_eq!(cfg.max_peers, 8);
         assert_eq!((d.state_window, d.max_rounds), (120, 40));
         assert_eq!(cfg.state_window, d.state_window);
+    }
+
+    #[test]
+    fn the_beacon_quorum_defaults_to_a_majority() {
+        let urls = [
+            "https://a.example/k",
+            "https://b.example/k",
+            "https://c.example/k",
+            "https://d.example/k",
+        ];
+        let quorum = |n: usize| {
+            let args: Vec<String> = urls[..n].iter().map(|u| format!("--beacon.url={u}")).collect();
+            parse(&args.iter().map(String::as_str).collect::<Vec<_>>())
+                .unwrap()
+                .into_config()
+                .unwrap()
+                .beacon_quorum
+        };
+        assert_eq!((quorum(1), quorum(2), quorum(3), quorum(4)), (1, 2, 2, 3));
+        let sc = parse(&[
+            "--beacon.url=https://a.example/k",
+            "--beacon.url=https://b.example/k",
+            "--head.verify=sync-committee",
+            "--head.confirm=none",
+        ])
+        .unwrap()
+        .into_config()
+        .unwrap();
+        assert_eq!(sc.beacon_quorum, 1);
+        let cfg = parse(&[
+            "--beacon.url=https://a.example/k",
+            "--beacon.url=https://b.example/k",
+            "--beacon.quorum=1",
+        ])
+        .unwrap()
+        .into_config()
+        .unwrap();
+        assert_eq!(cfg.beacon_quorum, 1);
     }
 
     #[test]
@@ -2026,6 +2072,11 @@ mod tests {
         .upstream_mode;
         assert_eq!(mode, UpstreamMode::Fallback);
         let computed = [
+            (
+                "beacon.quorum",
+                "a majority (more than half the URLs), or `1` with `--head.verify=sync-committee`"
+                    .to_owned(),
+            ),
             ("upstream.mode", "`fallback` with an upstream URL".to_owned()),
             (
                 "discovery",
@@ -3032,10 +3083,14 @@ mod tests {
         let err = parse(&[two[0], two[1], "--beacon.quorum=2"]).unwrap().into_config().unwrap_err();
         assert!(matches!(err, ConfigError::SharedBeaconHost), "{err}");
         assert!(!err.to_string().contains("k1"));
-        // Quorum 1: allowed (a fallback), with a warning.
+        // Quorum 1: allowed (a fallback), with a warning. The default is a majority, so the
+        // same two URLs without the flag are refused.
         let logs = capture();
-        parse(&two).unwrap().into_config().unwrap();
+        parse(&[two[0], two[1], "--beacon.quorum=1"]).unwrap().into_config().unwrap();
         assert!(logs.text().contains("same host"), "{}", logs.text());
+        let err = parse(&two).unwrap().into_config().unwrap_err();
+        assert!(matches!(err, ConfigError::SharedBeaconHost), "{err}");
+        assert!(err.to_string().contains("the default is a majority"), "{err}");
     }
 
     /// Beacon providers, each with ways to spell its one host.
@@ -3072,7 +3127,7 @@ mod tests {
                 .collect();
             args.extend(quorum.map(|q| format!("--beacon.quorum={q}")));
             let n = picks.len();
-            let q = quorum.unwrap_or(1) as usize;
+            let q = quorum.unwrap_or((n / 2 + 1) as u32) as usize;
             let providers = picks.iter().map(|&(p, _)| p).collect::<std::collections::HashSet<_>>();
             let shared = providers.len() < n;
             let want = if q == 0 || q > n {
@@ -3138,8 +3193,16 @@ mod tests {
     /// first, and a warning for a config that never runs sends them the wrong way.
     #[test]
     fn a_refused_config_logs_no_warnings_first() {
-        let shared = ["--beacon.url=https://one.example/k1", "--beacon.url=https://one.example/k2"];
-        let minority = ["--beacon.url=https://a.example/k", "--beacon.url=https://b.example/k"];
+        let shared = [
+            "--beacon.url=https://one.example/k1",
+            "--beacon.url=https://one.example/k2",
+            "--beacon.quorum=1",
+        ];
+        let minority = [
+            "--beacon.url=https://a.example/k",
+            "--beacon.url=https://b.example/k",
+            "--beacon.quorum=1",
+        ];
         for (args, warning) in [
             (&minority[..], "is not a majority"),
             (&shared[..], "on the same host"),

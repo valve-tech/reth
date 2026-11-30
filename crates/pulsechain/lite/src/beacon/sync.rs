@@ -46,7 +46,7 @@ const SAVE_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The least time between two warnings of an update with too few signers.
 const TOO_FEW_WARN_EVERY: Duration = Duration::from_secs(10 * 60);
 /// The longest wait between two reads of an unchecked source's pinned chain values.
-const MAX_PIN_RETRY: Duration = Duration::from_secs(5 * 60);
+pub(super) const MAX_PIN_RETRY: Duration = Duration::from_secs(5 * 60);
 /// The most times the wait before an event stream reopens doubles, after streams in a row that
 /// were closed for a rejected update.
 const MAX_STREAM_STRIKES: u32 = 5;

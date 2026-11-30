@@ -7,7 +7,8 @@ use crate::{
     config::{HeadConfirm, HeadVerify, LiteConfig},
     hot_set::{refresh_loop, HotSet},
     light_client::{
-        check_sync_committee_start, Checkpoint, StartFrom, StoreOrigin, SyncCommitteeStart,
+        check_quorum_start, check_sync_committee_start, Checkpoint, StartFrom, StoreOrigin,
+        SyncCommitteeStart,
     },
     metrics::LiteMetrics,
     net::{
@@ -211,6 +212,22 @@ async fn start_sync_committee(
     Ok((start, file))
 }
 
+/// The start check of `--head.verify=quorum`: no beacon source may serve another chain's genesis.
+/// Sources that do not answer are kept and checked again in the background.
+async fn start_quorum(
+    cfg: &LiteConfig,
+) -> Result<
+    (reth_pulsechain_forks::network::PulsechainBeacon, Vec<usize>),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
+    let network = reth_pulsechain_forks::network::pulsechain_network(cfg.chain_id)
+        .ok_or("--head.verify=quorum needs a PulseChain network with pinned beacon values")?;
+    let clients: Vec<BeaconClient> =
+        cfg.beacon_urls.iter().cloned().map(BeaconClient::new).collect();
+    let unread = check_quorum_start(&clients, &network.beacon).await?;
+    Ok((network.beacon, unread))
+}
+
 /// Sets `lite_unconfirmed_start`, and warns when nothing but the anchor confirms the block the
 /// node starts from (see [`LiteConfig::unconfirmed_start`]). `store` is where the light-client
 /// store came from, `None` without one: only then is the start source known.
@@ -284,6 +301,10 @@ pub async fn run(
         HeadVerify::SyncCommittee => Some(start_sync_committee(&cfg).await?),
         HeadVerify::Quorum => None,
     };
+    let quorum_start = match cfg.head_verify {
+        HeadVerify::Quorum => Some(start_quorum(&cfg).await?),
+        HeadVerify::SyncCommittee => None,
+    };
     metrics.set_head_verify(cfg.head_verify);
     note_unconfirmed_start(&cfg, sync_committee.as_ref().map(|(start, _)| &start.origin), &metrics);
     let store =
@@ -332,6 +353,9 @@ pub async fn run(
         follower = follower
             .with_sync_committee(start.store, start.origin, Some(file))
             .with_unchecked_pins(unchecked);
+    }
+    if let Some((pins, unread)) = quorum_start {
+        follower = follower.with_unchecked_genesis(pins, unread);
     }
     if cfg.head_confirm == HeadConfirm::Peer {
         // The configuration guarantees a --peer, so the network is real.
@@ -478,8 +502,8 @@ mod tests {
     use crate::{
         fake_beacon::Fake,
         light_client::{
-            tests::{pinned_anchor, pinned_source, pins_369},
-            UPDATES_PATH,
+            tests::{genesis_json, n, pinned_anchor, pinned_source, pins_369},
+            GENESIS_PATH, UPDATES_PATH,
         },
         net::{peers::BAN_FOR, wire::NetOptions},
         sync_committee::{
@@ -827,6 +851,31 @@ mod tests {
             head_confirm: HeadConfirm::None,
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn start_quorum_keeps_unread_sources_and_refuses_a_wrong_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let ok = pinned_source(false).await;
+        let unread = Fake::start(false, false).await;
+        let cfg = LiteConfig {
+            beacon_urls: vec![ok.beacon_url(), unread.beacon_url()],
+            ..offline_cfg(dir.path(), 0)
+        };
+        let (pins, unread_idx) = start_quorum(&cfg).await.unwrap();
+        assert_eq!(pins, pins_369());
+        assert_eq!(unread_idx, vec![1]);
+
+        let wrong = Fake::start(false, false).await;
+        let mut genesis = genesis_json(&pins_369());
+        genesis["data"]["genesis_time"] = n(1);
+        wrong.answer(GENESIS_PATH, "200 OK", genesis.to_string());
+        let cfg = LiteConfig {
+            beacon_urls: vec![ok.beacon_url(), wrong.beacon_url()],
+            ..offline_cfg(dir.path(), 0)
+        };
+        let err = start_quorum(&cfg).await.unwrap_err();
+        assert!(err.to_string().contains("not on the configured chain"), "{err}");
     }
 
     #[tokio::test]

@@ -34,13 +34,14 @@
 use crate::{
     chain::{body_bytes, AnchorStatus, HaltReason, HeaderChain, HeldBlock},
     config::LiteConfig,
-    light_client::{parse_update, UpdateKind},
+    light_client::{parse_update, source_genesis, PinError, UpdateKind},
     metrics::{FailureSource, LiteMetrics},
     payload::{parse_beacon_block, ForkSchedule, ParsedBlock, PayloadError},
     sync_committee::{LightClientUpdate, Preset},
 };
 use alloy_primitives::B256;
 use futures::StreamExt;
+use reth_pulsechain_forks::network::PulsechainBeacon;
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -1005,16 +1006,25 @@ impl Reports {
         self.wake.notify_one();
     }
 
-    /// Waits for new reports and returns each source's latest one since `seen`.
-    async fn changed(&self, seen: &mut [u64]) -> Vec<(usize, B256)> {
+    /// Withdraws the report of source `idx`, so it no longer counts toward the quorum.
+    fn withdraw(&self, idx: usize) {
+        if let Some(slot) = self.slots.lock().get_mut(idx) {
+            *slot = (slot.0 + 1, None);
+        }
+        self.wake.notify_one();
+    }
+
+    /// Waits for new reports and returns each source's latest one since `seen`, `None` for a
+    /// withdrawn one.
+    async fn changed(&self, seen: &mut [u64]) -> Vec<(usize, Option<B256>)> {
         loop {
             {
                 let slots = self.slots.lock();
-                let out: Vec<(usize, B256)> = slots
+                let out: Vec<(usize, Option<B256>)> = slots
                     .iter()
                     .enumerate()
                     .filter(|(i, (seq, _))| *seq != seen[*i])
-                    .filter_map(|(i, (_, r))| r.map(|r| (i, r)))
+                    .map(|(i, (_, r))| (i, *r))
                     .collect();
                 for (i, (seq, _)) in slots.iter().enumerate() {
                     seen[i] = *seq;
@@ -1116,6 +1126,9 @@ pub struct Follower {
     walked: parking_lot::Mutex<HashMap<B256, ParsedBlock>>,
     /// The light-client store that verifies heads (`--head.verify=sync-committee`).
     sync: Option<sync::SyncFollow>,
+    /// With `--head.verify=quorum`, the chain's pinned values and the sources whose genesis is
+    /// not checked yet.
+    unchecked_genesis: Option<(PulsechainBeacon, Vec<usize>)>,
     /// Why the follower halted the chain, if it did. The chain's halted flag is set and
     /// cleared only under this lock, so the two change together.
     halt: parking_lot::Mutex<Option<Halt>>,
@@ -1215,6 +1228,7 @@ impl Follower {
             held,
             walked: parking_lot::Mutex::new(HashMap::new()),
             sync: None,
+            unchecked_genesis: None,
             halt: parking_lot::Mutex::new(None),
             disagreement: parking_lot::Mutex::new(None),
             anchor_wake: Notify::new(),
@@ -1229,6 +1243,18 @@ impl Follower {
     /// Requires `confirm` to report a head's hash before the head moves.
     pub fn with_confirm(mut self, confirm: Arc<dyn HeadConfirm>) -> Self {
         self.confirm = Some(confirm);
+        self
+    }
+
+    /// With `--head.verify=quorum`, the sources whose genesis could not be read at start, and the
+    /// pins they are checked against again. An empty list leaves them all already checked.
+    pub fn with_unchecked_genesis(
+        mut self,
+        pins: PulsechainBeacon,
+        sources: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        let sources: Vec<usize> = sources.into_iter().collect();
+        self.unchecked_genesis = (!sources.is_empty()).then_some((pins, sources));
         self
     }
 
@@ -1814,6 +1840,61 @@ impl Follower {
         if self.sync.is_some() {
             return self.sync_source_task(idx, client, tx, fin).await;
         }
+        tokio::select! {
+            () = self.head_source_task(idx, &client, &tx, &fin) => {}
+            () = self.on_wrong_chain(idx, &client) => tx.withdraw(idx),
+        }
+    }
+
+    /// Completes when source `idx`, whose genesis could not be read at start, turns out to be on
+    /// another chain. It reads the genesis again until it answers, waiting from one
+    /// `--beacon.poll` up to [`sync::MAX_PIN_RETRY`] between tries.
+    async fn on_wrong_chain(&self, idx: usize, client: &BeaconClient) {
+        let Some((pins, _)) =
+            self.unchecked_genesis.as_ref().filter(|(_, sources)| sources.contains(&idx))
+        else {
+            return std::future::pending().await
+        };
+        let mut delay = self.cfg.poll;
+        loop {
+            match source_genesis(client, pins).await {
+                Ok(()) => {
+                    tracing::info!(
+                        source = client.host(),
+                        "the beacon source is on the configured chain"
+                    );
+                    return std::future::pending().await
+                }
+                Err(error @ PinError::Unreadable { .. }) => {
+                    tracing::debug!(
+                        source = client.host(),
+                        %error,
+                        "still could not check which chain the beacon source is on"
+                    );
+                }
+                Err(error) => {
+                    tracing::error!(
+                        source = client.host(),
+                        %error,
+                        "the beacon source is not on the configured chain; its heads are no \
+                         longer followed"
+                    );
+                    return
+                }
+            }
+            sleep(delay).await;
+            delay = (delay * 2).min(sync::MAX_PIN_RETRY);
+        }
+    }
+
+    /// The source task of `--head.verify=quorum`: heads by event stream, or by polling.
+    async fn head_source_task(
+        &self,
+        idx: usize,
+        client: &BeaconClient,
+        tx: &Reports,
+        fin: &Notify,
+    ) {
         // Whether the last request failed: a failure is logged when it starts and when it ends,
         // not on every poll. The finality read keeps its own flag: a source that answers
         // headers/head but not finality_checkpoints would otherwise flip one flag every read.
@@ -2400,7 +2481,7 @@ impl Follower {
             let batch: Vec<(Option<usize>, Option<B256>)> = tokio::select! {
                 changed = incoming.changed(&mut seen) => {
                     for (idx, root) in &changed {
-                        reports[*idx] = Some(*root);
+                        reports[*idx] = *root;
                     }
                     changed.into_iter().map(|(i, _)| (Some(i), None)).collect()
                 }
@@ -4929,6 +5010,116 @@ mod tests {
         fn held(&self, b: &FakeBlock) -> HeldBlock {
             parse_beacon_block(&b.json, b.root, &self.cfg.forks).unwrap().block
         }
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_report_no_longer_counts() {
+        let reports = Reports::new(2);
+        let a = B256::repeat_byte(1);
+        let b = B256::repeat_byte(2);
+        reports.send(0, a);
+        reports.send(1, b);
+        let mut seen = [0, 0];
+        assert_eq!(reports.changed(&mut seen).await, vec![(0, Some(a)), (1, Some(b))]);
+        reports.withdraw(0);
+        assert_eq!(reports.changed(&mut seen).await, vec![(0, None)]);
+        reports.send(0, a);
+        assert_eq!(reports.changed(&mut seen).await, vec![(0, Some(a))]);
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_source_no_longer_counts_toward_the_quorum() {
+        let (a, b) = (Fake::start(false, false).await, Fake::start(false, false).await);
+        let mut fc = FakeChain::new(Fork::Cancun, START);
+        let seed = fc.head().clone();
+        let next = fc.next();
+        a.serve_only(&next);
+        b.serve_only(&next);
+        let (f, reports, task) =
+            coordinated_with(vec![a.beacon_url(), b.beacon_url()], 2, Fork::Cancun, &seed, None);
+        reports.send(0, next.root);
+        reports.send(1, next.root);
+        wait_until("the head", || f.chain.head().is_some_and(|h| h.hash == next.hash)).await;
+        let later = fc.next();
+        a.serve_only(&later);
+        b.serve_only(&later);
+        reports.withdraw(0);
+        reports.send(1, later.root);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(f.chain.head().unwrap().hash, next.hash, "one source is below the quorum");
+        reports.send(0, later.root);
+        wait_until("the later head", || f.chain.head().is_some_and(|h| h.hash == later.hash)).await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_source_on_another_chain_is_withdrawn_once_its_genesis_can_be_read() {
+        let fake = Fake::start(false, false).await;
+        let pins = crate::light_client::tests::pins_369();
+        let mut cfg = follow_cfg(vec![fake.beacon_url()]);
+        cfg.poll = Duration::from_millis(100);
+        let f = Arc::new(
+            Follower::new(cfg, Arc::new(HeaderChain::new()), LiteMetrics::new())
+                .with_unchecked_genesis(pins, [0]),
+        );
+        let client = BeaconClient::new(fake.beacon_url());
+        let reports = Arc::new(Reports::new(1));
+        let task = tokio::spawn({
+            let (f, reports, client) = (f.clone(), reports.clone(), client);
+            async move {
+                f.on_wrong_chain(0, &client).await;
+                reports.withdraw(0);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let mut seen = [0];
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), reports.changed(&mut seen))
+                .await
+                .is_err(),
+            "an unread source is not withdrawn"
+        );
+        let mut genesis = crate::light_client::tests::genesis_json(&pins);
+        genesis["data"]["genesis_time"] = crate::light_client::tests::n(1);
+        fake.answer(crate::light_client::GENESIS_PATH, "200 OK", genesis.to_string());
+        let got = tokio::time::timeout(Duration::from_secs(3), reports.changed(&mut seen))
+            .await
+            .expect("the source is withdrawn once its genesis can be read");
+        assert_eq!(got, vec![(0, None)]);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_source_that_later_matches_the_pins_is_kept() {
+        let fake = Fake::start(false, false).await;
+        let pins = crate::light_client::tests::pins_369();
+        let mut cfg = follow_cfg(vec![fake.beacon_url()]);
+        cfg.poll = Duration::from_millis(100);
+        let f = Arc::new(
+            Follower::new(cfg, Arc::new(HeaderChain::new()), LiteMetrics::new())
+                .with_unchecked_genesis(pins, [0]),
+        );
+        let client = BeaconClient::new(fake.beacon_url());
+        let reports = Arc::new(Reports::new(1));
+        let task = tokio::spawn({
+            let (f, reports, client) = (f.clone(), reports.clone(), client);
+            async move {
+                f.on_wrong_chain(0, &client).await;
+                reports.withdraw(0);
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        fake.answer(
+            crate::light_client::GENESIS_PATH,
+            "200 OK",
+            crate::light_client::tests::genesis_json(&pins).to_string(),
+        );
+        let mut seen = [0];
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), reports.changed(&mut seen)).await.is_err(),
+            "a source on the configured chain is not withdrawn"
+        );
+        task.abort();
     }
 
     /// A block parse decodes and hashes the whole answer. It runs off the async runtime, so

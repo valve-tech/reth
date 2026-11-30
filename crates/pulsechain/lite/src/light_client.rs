@@ -336,6 +336,57 @@ pub(crate) async fn source_pins(
     check_pins(&genesis, &schedule, pins)
 }
 
+/// Reads a source's genesis and checks it against `pins`. It does not check the fork schedule:
+/// with `--head.verify=quorum` no signature depends on it.
+pub(crate) async fn source_genesis(
+    client: &BeaconClient,
+    pins: &PulsechainBeacon,
+) -> Result<(), PinError> {
+    let genesis = client
+        .genesis()
+        .await
+        .map_err(|error| PinError::Unreadable { endpoint: GENESIS_PATH, error })?;
+    json::check_genesis(&genesis, pins)
+}
+
+/// Beacon sources on another chain, each as its host label and how its genesis differs.
+#[derive(Debug, thiserror::Error)]
+#[error("beacon sources are not on the configured chain: {0}")]
+pub struct WrongChain(String);
+
+/// The start check of `--head.verify=quorum`: no source may serve another chain's genesis.
+///
+/// Returns the positions of the sources whose genesis could not be read. They stay in use and are
+/// checked again: one timeout must not stop the node, and a provider may not serve the endpoint.
+pub async fn check_quorum_start(
+    clients: &[BeaconClient],
+    pins: &PulsechainBeacon,
+) -> Result<Vec<usize>, WrongChain> {
+    let checks =
+        futures::future::join_all(clients.iter().map(|client| source_genesis(client, pins))).await;
+    let (mut unread, mut wrong) = (Vec::new(), Vec::new());
+    for (idx, (client, checked)) in clients.iter().zip(checks).enumerate() {
+        match checked {
+            Ok(()) => {}
+            Err(error @ PinError::Unreadable { .. }) => {
+                tracing::warn!(
+                    source = client.host(),
+                    %error,
+                    "could not check which chain the beacon source is on; it is used, and \
+                     checked again in the background"
+                );
+                unread.push(idx);
+            }
+            Err(error) => wrong.push(format!("{}: {error}", client.host())),
+        }
+    }
+    if wrong.is_empty() {
+        Ok(unread)
+    } else {
+        Err(WrongChain(wrong.join("; ")))
+    }
+}
+
 /// The start checks of `--head.verify=sync-committee`. Fails closed.
 ///
 /// Each source must match `pins`. A source that differs is dropped, and the log names its host
@@ -1133,6 +1184,49 @@ pub(crate) mod tests {
         assert_eq!(client.block_root("finalized").await, Err(SourceError::NotFinalized));
         fake.answer("/eth/v1/beacon/blocks/head/root", "200 OK", answer(false, false));
         assert_eq!(client.block_root("head").await, Ok(root));
+    }
+
+    #[tokio::test]
+    async fn the_quorum_start_checks_each_source_genesis() {
+        let pins = pins_369();
+        let ok = pinned_source(false).await;
+        let unread = Fake::start(false, false).await;
+        let wrong = Fake::start(false, false).await;
+        let mut genesis = genesis_json(&pins);
+        genesis["data"]["genesis_time"] = n(1);
+        wrong.answer(GENESIS_PATH, "200 OK", genesis.to_string());
+        let clients = |fakes: &[&Fake]| -> Vec<BeaconClient> {
+            fakes.iter().map(|f| BeaconClient::new(f.beacon_url())).collect()
+        };
+
+        assert_eq!(check_quorum_start(&clients(&[&ok]), &pins).await.unwrap(), Vec::<usize>::new());
+        assert_eq!(check_quorum_start(&clients(&[&unread]), &pins).await.unwrap(), vec![0]);
+        assert_eq!(check_quorum_start(&clients(&[&ok, &unread]), &pins).await.unwrap(), vec![1]);
+
+        let logs = crate::testing::logs::capture(tracing::Level::WARN);
+        assert_eq!(check_quorum_start(&clients(&[&unread, &ok]), &pins).await.unwrap(), vec![0]);
+        assert!(logs.text().contains("could not check which chain"), "{}", logs.text());
+
+        let err = check_quorum_start(&clients(&[&ok, &wrong]), &pins).await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("not on the configured chain"), "{text}");
+        assert!(text.contains("http://127.0.0.1"), "{text}");
+        let err = check_quorum_start(&clients(&[&unread, &wrong]), &pins).await.unwrap_err();
+        assert!(err.to_string().contains("http://127.0.0.1"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_quorum_start_does_not_check_the_fork_schedule() {
+        let pins = pins_369();
+        let fake = Fake::start(false, false).await;
+        fake.answer(GENESIS_PATH, "200 OK", genesis_json(&pins).to_string());
+        let mut schedule = fork_schedule_json(&pins);
+        schedule["data"][3]["epoch"] = n(4);
+        fake.answer(FORK_SCHEDULE_PATH, "200 OK", schedule.to_string());
+        assert_eq!(
+            check_quorum_start(&[BeaconClient::new(fake.beacon_url())], &pins).await.unwrap(),
+            Vec::<usize>::new()
+        );
     }
 
     #[tokio::test]
