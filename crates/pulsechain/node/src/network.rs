@@ -185,14 +185,14 @@ mod tests {
     fn mainnet_bootnodes_resolve_to_full_pulsechain_set() {
         let nodes =
             pulsechain_bootnodes_for_chain(PULSECHAIN_MAINNET_CHAIN_ID).expect("mainnet bootnodes");
-        assert_eq!(nodes.len(), 10, "PulseChain mainnet bootnode list size");
+        assert_eq!(nodes.len(), 11, "PulseChain mainnet bootnode list size");
     }
 
     #[test]
     fn testnet_v4_bootnodes_resolve_to_full_pulsechain_set() {
         let nodes = pulsechain_bootnodes_for_chain(PULSECHAIN_TESTNET_V4_CHAIN_ID)
             .expect("testnet v4 bootnodes");
-        assert_eq!(nodes.len(), 8, "PulseChain testnet v4 bootnode list size");
+        assert_eq!(nodes.len(), 9, "PulseChain testnet v4 bootnode list size");
     }
 
     #[test]

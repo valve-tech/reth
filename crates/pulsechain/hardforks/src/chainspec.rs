@@ -140,7 +140,7 @@ pub const fn chain_id_at_block_testnet_v4(block: u64) -> u64 {
 /// `PulseChain` mainnet bootnodes.
 ///
 /// Source: the bootnode list in erigon-pulse `params/bootnodes.go`.
-pub static PULSECHAIN_BOOTNODES: [&str; 10] = [
+pub static PULSECHAIN_BOOTNODES: [&str; 11] = [
     "enode://bdb96e7ff6607414a4be8cdc8458861e9c22a25a0c254c7bb9c9c8423912e998b59e7ba012801538480eb78cec4d6766ab0b379d0b60356de84a7cdaec988c0b@5.9.124.244:30303",     // bootnode-001-hetzner-fsn
     "enode://d69f8d28804ab34f7d5e20ac8bd4940412602787e2c37fc3600adc60dcd5d0a52e1fe1baccbefb6e278e1ee59fcb099c45db242edeb5e0a4547ff971218a0592@148.251.54.222:30303",  // bootnode-002-hetzner-fsn
     "enode://1c9e030aa44b95b8239e1c97926787e12770c015b9dbf7a89b1178a5f4fab02462fde3489662119872dad5998e23440f78daae753d7a8f800900d871f08650a4@65.108.236.231:30303",  // bootnode-003-hetzner-hel
@@ -151,12 +151,13 @@ pub static PULSECHAIN_BOOTNODES: [&str; 10] = [
     "enode://aece632270d66ff6bf9e9528e766b5829fb3b7812d48e4934c2768c45976b5f98559ce6d5763dc16d4351b15e776b55e2b983a0c367bdbe6279cfb3242f2587e@95.217.148.233:30303",  // g4mm4-bootnode-004
     "enode://95e1761e526d77fc732416a31c9c1795863b557ea02880101c01d14d13fdabb9312ce45c4f3037ad88002815f6826a36d86e42a1a7122f9188c64f53c4b68b1e@148.251.185.52:30303",  // g4mm4-bootnode-005
     "enode://0ad3bc059105b0cbc1d30a330f79b4fd4ef40f37782194daa6d3412a29a69e0190dd246fc019be9157a4bf095b584ab7874beba4c71c02156f602f32ff389f00@138.201.220.52:30303",  // g4mm4-bootnode-006
+    "enode://4f021ee5890dbcf3e6fe98519cba6f81136722b0044d6bd81d38db43a54687a554661d0c44de29283bf38d87ec160a5fa69b581012a71cd5c1ad432843058e2a@104.248.244.170:30301", // valve-bootnode-fra1
 ];
 
 /// `PulseChain` Testnet V4 bootnodes.
 ///
 /// Source: the bootnode list in erigon-pulse `params/bootnodes.go`.
-pub static PULSECHAIN_TESTNET_V4_BOOTNODES: [&str; 8] = [
+pub static PULSECHAIN_TESTNET_V4_BOOTNODES: [&str; 9] = [
     "enode://3edb6b2b76ef50af30d3b02e098f00546f1a460ff1c82adad2639a57f6742c69516d24d760c0dd4555334adb01e6f3327f1a61056b3d89db4de10060248e8dea@65.21.204.190:30303",   // bootnode-001-hetzner-hel
     "enode://2b9af9cc9d09e2d2ef8cb3203f859e69b0175c1d7c41e14acf5162b239a773a966eea98a71999af9424ddb5b27a44759318869f8a4ba954483889aafdd6ea921@157.90.129.118:30303",  // bootnode-002-hetzner-fsn
     "enode://2181f1b061713260eb806a7824d880088bbf3b47cf60fa7bc610439aedd20c213479df83a6eeaf42b41ad6f3eac6973ddc1d8d903a00094603ad667d5d87161f@37.27.57.158:30303",    // g4mm4-bootnode-001
@@ -165,6 +166,7 @@ pub static PULSECHAIN_TESTNET_V4_BOOTNODES: [&str; 8] = [
     "enode://94eedc89cebf735374bbae8078fff23744d7b118af6c0f33804d1ccf6cc8fdb9db7f55ccf81455034bc34b43f00fdc7ea5693b86d6c6098fc9603f689d0d1fca@95.217.150.118:30303",  // g4mm4-bootnode-004
     "enode://5999295986a65151d416dc09635da46896e8cd5e2f0dda0823ed3a0981dc50885407e5a990aa34e165c345e7bebaa837fcf9afaaa5e62d5add1fed6d4c9edbcc@95.217.148.234:30303",  // g4mm4-bootnode-005
     "enode://86831392545cec45fa30b578717684c4ffcf2e2bf050d4ecfdd5b9a6b2136e10d58f8606bacdd137e6ce68c1081442e39347ed391f166366f4951ab031156e93@138.201.193.233:30303", // g4mm4-bootnode-006
+    "enode://299a44ed6ce659226a77304cb411259ac094a1bcec1710ab06188748830f4c501330e2b40d1bb7170d1118acc16246942d24ab042570fe44f5f96e9882972aa1@104.248.244.170:30302", // valve-bootnode-fra1
 ];
 
 /// Returns parsed `PulseChain` mainnet boot nodes.
