@@ -538,7 +538,21 @@ s (3.1 days). The anchor check covers the gap between the 3-day estimate and the
 
 The anchor confirms the store when its finalized root is the store's finalized root or one of
 the last 8 finalized roots that verified updates proved. So an anchor one epoch behind still
-confirms, within the limit above. At start the node warns when a beacon source has the anchor's host (the last two
+confirms, within the limit above.
+
+A matching root is not enough to lift a hold. Updates taken while the store was not confirmed
+can carry an old committee's own keys as the next committee, over real finalized headers. So
+before it serves again, the node fetches `light_client/bootstrap` at the confirmed root from a
+beacon source, checks it against that root, and replaces its store with it. The committees then
+come from the bootstrap, and the next committee is learned again from new updates. If no source
+serves the bootstrap, the node stays held, logs one line, and tries again at the next check.
+While the hold is latched the node does not write the store file, so a restart does not load
+the latched store.
+
+One gap remains. During an honest finality stall longer than the estimate, the anchor confirms
+the stalled root, and the node serves from it. Someone with the keys of a committee from inside
+the stall can then sign heads that the node takes, until the stall ends. This needs both a stall
+longer than the estimate and committee keys from inside it. At start the node warns when a beacon source has the anchor's host (the last two
 labels of the name, as in the trust label). One operator then serves both, and the anchor check
 is not independent.
 

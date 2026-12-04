@@ -16,7 +16,9 @@ use super::{
     FINALITY_EVERY, MIN_SSE_IDLE, MIN_SSE_WATCHDOG,
 };
 use crate::{
-    light_client::{bootstrap_at_anchor, source_pins, PinError, StoreOrigin, UPDATES_PATH},
+    light_client::{
+        bootstrap_at_anchor, bootstrap_at_root, source_pins, PinError, StoreOrigin, UPDATES_PATH,
+    },
     metrics::FailureSource,
     payload::PayloadError,
     sync_committee::{
@@ -259,20 +261,38 @@ impl SyncFollow {
         self.inner.lock().store.finalized_header().beacon.hash_tree_root()
     }
 
-    /// Notes the anchor's finalized `root` at `now`. Returns whether it confirms the store: it
-    /// is the store's finalized root or one of the last [`MAX_FINALIZED`] that updates proved,
-    /// as an anchor may lag an epoch behind. While latched, only a root at or after the
-    /// latching update confirms: a stale anchor still at the root from before it must not.
-    pub(super) fn vouch(&self, root: B256, now: SystemTime) -> bool {
-        let mut g = self.inner.lock();
-        match g.proven_slot(root) {
-            Some(slot) if g.latched.is_none_or(|min| slot >= min) => {
-                g.latched = None;
-                g.vouched = Some((root, now));
-                true
-            }
-            _ => false,
+    /// Whether the anchor's finalized `root` may confirm the store: it is the store's finalized
+    /// root or one of the last [`MAX_FINALIZED`] that updates proved, as an anchor may lag an
+    /// epoch behind. While latched, only a root at or after the latching update may: a stale
+    /// anchor still at the root from before it must not.
+    pub(super) fn confirmable(&self, root: B256) -> bool {
+        let g = self.inner.lock();
+        g.proven_slot(root).is_some_and(|slot| g.latched.is_none_or(|min| slot >= min))
+    }
+
+    /// Adopts `store`, a bootstrap at a root the anchor confirmed at `now`, when that root is
+    /// still [`Self::confirmable`]. This clears the hold. The committees then come from the
+    /// bootstrap, not from updates taken while the store was not confirmed: those may carry
+    /// an old committee's own keys as the next committee.
+    pub(super) fn adopt(&self, store: LightClientStore, now: SystemTime) -> bool {
+        let root = store.finalized_header().beacon.hash_tree_root();
+        if !self.confirmable(root) {
+            return false;
         }
+        self.replace_bootstrap(store);
+        let mut g = self.inner.lock();
+        g.vouched = Some((root, now));
+        g.unsaved = true;
+        true
+    }
+
+    /// The store file's bytes now, when there is a file. Marks the store written.
+    pub(super) fn save_now(&self) -> Option<Vec<u8>> {
+        let mut g = self.inner.lock();
+        let bytes = self.file.as_ref()?.encode(&g.store);
+        g.last_save = Some(Instant::now());
+        g.unsaved = false;
+        Some(bytes)
     }
 
     /// Whether source `idx` matches the pinned chain values, so it may be used.
@@ -386,7 +406,13 @@ impl SyncFollow {
         }
         g.unsaved |= g.saved_state() != before;
         let save = match &self.file {
-            Some(file) if g.unsaved && g.last_save.is_none_or(|t| now - t >= SAVE_EVERY) => {
+            // A latched store is not written: a restart would trust its committee at a fresh
+            // root. The file keeps the store from before the latch, whose old root holds.
+            Some(file)
+                if g.unsaved &&
+                    g.latched.is_none() &&
+                    g.last_save.is_none_or(|t| now - t >= SAVE_EVERY) =>
+            {
                 g.last_save = Some(now);
                 g.unsaved = false;
                 Some(file.encode(&g.store))
@@ -505,10 +531,15 @@ impl Follower {
         self
     }
 
-    /// With a light-client store, holds serving while [`SyncFollow::ws_hold`] gives a reason
-    /// and the `anchor`'s finalized root does not confirm the store ([`SyncFollow::vouch`]).
-    /// Each check that holds logs one line, and the hold lifts once the anchor confirms.
-    pub(super) async fn check_weak_subjectivity(&self, anchor: &BeaconClient) {
+    /// With a light-client store, holds serving while [`SyncFollow::ws_hold`] gives a reason.
+    /// The hold lifts once the `anchor`'s finalized root may confirm the store
+    /// ([`SyncFollow::confirmable`]) and one of the `clients` serves a bootstrap at that root,
+    /// which the store adopts ([`SyncFollow::adopt`]). Each check that holds logs one line.
+    pub(super) async fn check_weak_subjectivity(
+        &self,
+        anchor: &BeaconClient,
+        clients: &[BeaconClient],
+    ) {
         let Some(sync) = &self.sync else { return };
         let Some(reason) = sync.ws_hold(SystemTime::now()) else {
             self.chain.set_ws_hold(false);
@@ -517,12 +548,44 @@ impl Follower {
         let store = sync.finalized_root();
         let reported = anchor.finalized_root().await;
         if let Ok(root) = reported &&
-            sync.vouch(root, SystemTime::now())
+            sync.confirmable(root)
         {
-            if self.chain.set_ws_hold(false) {
-                tracing::warn!(%root, "the finalized anchor confirms the light-client store; serving");
+            let (preset, pins) = {
+                let g = sync.inner.lock();
+                (g.store.preset(), *g.store.beacon())
+            };
+            let sources: Vec<usize> = (0..clients.len()).filter(|&i| sync.usable(i)).collect();
+            match bootstrap_at_root(clients, &sources, root, pins, preset)
+                .await
+                .map(|store| sync.adopt(store, SystemTime::now()))
+            {
+                Ok(true) => {
+                    if let Some(bytes) = sync.save_now() {
+                        self.save_store(bytes);
+                    }
+                    self.metrics.sync_committee_period.set(sync.period() as f64);
+                    if self.chain.set_ws_hold(false) {
+                        tracing::warn!(
+                            %root,
+                            "the finalized anchor confirms the light-client store; bootstrapped \
+                             again at its root; serving"
+                        );
+                    }
+                    return;
+                }
+                // The store moved on, and the root no longer confirms it: checked again below.
+                Ok(false) => {}
+                Err(sources) => {
+                    self.chain.set_ws_hold(true);
+                    tracing::warn!(
+                        %root,
+                        %sources,
+                        "not serving: no beacon source served the light-client bootstrap at the \
+                         confirmed root; checking again"
+                    );
+                    return;
+                }
             }
-            return;
         }
         self.chain.set_ws_hold(true);
         let reported = match reported {
@@ -1894,6 +1957,17 @@ mod tests {
         sync
     }
 
+    /// The store a bootstrap at `b`, a block of [`PERIOD`], gives.
+    fn bootstrap_store(signed: &Signed, b: &SignedBlock) -> LightClientStore {
+        LightClientStore::bootstrap(
+            Preset::PULSECHAIN,
+            signed.pins,
+            b.root(),
+            &signed.bootstrap_at(b),
+        )
+        .unwrap()
+    }
+
     /// The reviewer's case: the sources go quiet past the estimate, an anchor stays stuck at
     /// the root from before the silence (R0), and a finality move to Rx follows. R0 does not
     /// lift the hold the move set; a root at or after the move does, also one that lags.
@@ -1904,20 +1978,22 @@ mod tests {
         let sync = old_checkpoint_store(&signed);
         let now = SystemTime::now();
         assert!(sync.ws_hold(now).is_some(), "an old checkpoint start is held");
-        assert!(sync.vouch(r0, now));
+        assert!(sync.adopt(bootstrap_store(&signed, &signed.anchor().clone()), now));
         assert_eq!(sync.ws_hold(now), None);
 
         let b: Vec<_> = (0..6).map(|_| signed.push()).collect();
         let t = Instant::now();
         sync.accept(&signed.update(&b[2], UpdateKind::Finality), t).unwrap();
         assert!(sync.ws_hold(now).is_some(), "a move from an old root is held");
-        assert!(!sync.vouch(r0, now), "the root from before the move lifted the latch");
+        assert!(!sync.confirmable(r0), "the root from before the move lifted the latch");
         assert!(sync.ws_hold(now).is_some());
 
         // A second move; the anchor names the first move's root, one move behind.
         sync.accept(&signed.update(&b[5], UpdateKind::Finality), t).unwrap();
-        assert!(!sync.vouch(r0, now));
-        assert!(sync.vouch(b[0].root(), now));
+        assert!(!sync.confirmable(r0));
+        assert!(!sync.adopt(bootstrap_store(&signed, &signed.anchor().clone()), now));
+        assert!(sync.confirmable(b[0].root()));
+        assert!(sync.adopt(bootstrap_store(&signed, &b[0]), now));
         assert_eq!(sync.ws_hold(now), None);
     }
 
@@ -1928,7 +2004,7 @@ mod tests {
         let signed = Signed::new();
         let sync = old_checkpoint_store(&signed);
         let now = SystemTime::now();
-        assert!(sync.vouch(signed.anchor().root(), now));
+        assert!(sync.adopt(bootstrap_store(&signed, signed.anchor()), now));
         assert_eq!(sync.ws_hold(now + Duration::from_secs(3_600)), None);
         assert!(sync.ws_hold(now + Duration::from_secs(86_401)).is_some());
     }
@@ -1942,12 +2018,69 @@ mod tests {
         let a = signed.anchor().clone();
         let sync = old_checkpoint_store(&signed);
         let now = SystemTime::now();
-        assert!(sync.vouch(a.root(), now));
+        assert!(sync.adopt(bootstrap_store(&signed, &a), now));
         let accepted = sync.accept(&signed.update(&a, UpdateKind::Full), Instant::now()).unwrap();
         assert!(accepted.finalized.is_none(), "finality moved");
         assert!(sync.inner.lock().store.next_sync_committee().is_some(), "no committee installed");
         assert!(sync.ws_hold(now).is_some());
-        assert!(!sync.vouch(a.root(), now));
+        assert!(!sync.confirmable(a.root()));
+    }
+
+    /// The deeper attack: keys of an old committee sign attested headers that name real
+    /// finalized headers but carry the attacker's next committee. The store reaches the honest
+    /// root Rh and the anchor confirms it. The node adopts a bootstrap at Rh, so the attacker's
+    /// committee is gone, and a head it signs is refused. While latched, the store file is not
+    /// written: a restart must not load the attacker's committee at a fresh root.
+    #[test]
+    fn a_confirmed_root_replaces_a_committee_learned_while_held() {
+        let mut honest = Signed::new();
+        let b: Vec<_> = (0..3).map(|_| honest.push()).collect();
+        let attacker_keys: Vec<SecretKey> = (0..KEYS as u8)
+            .map(|member| SecretKey::key_gen(&[0x66, member, 0x66, 0x66].repeat(8), &[]).unwrap())
+            .collect();
+        let mut keys = honest.keys.clone();
+        keys[1] = attacker_keys;
+        let mut committees = honest.committees.clone();
+        committees[1] = repeated_committee(&keys[1], SIZE);
+        let attacker =
+            Signed { pins: honest.pins, keys, committees, blocks: honest.blocks.clone() };
+        // A forged attested header over the honest b[0], with the attacker's next committee.
+        let at = &b[2];
+        let forged = attacker.block_at(
+            at.number(),
+            at.block.header.parent_hash,
+            at.header.beacon.parent_root,
+            at.header.beacon.slot,
+            "attacker",
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let file = SyncCommitteeFile::new(dir.path(), 369);
+        let a = honest.anchor().clone();
+        let sync = SyncFollow::new(
+            bootstrap_store(&honest, &a),
+            StoreOrigin::Checkpoint { root: a.root() },
+            Some(file),
+        );
+        sync.set_ws_estimate(Duration::from_secs(86_400));
+        let t = Instant::now();
+        let accepted = sync.accept(&attacker.update(&forged, UpdateKind::Full), t).unwrap();
+        assert_eq!(accepted.finalized.map(|v| v.root), Some(b[0].root()));
+        assert_eq!(accepted.save, None, "a latched store was written");
+        let rh = b[0].root();
+        // A head in the next period that the attacker's committee signs.
+        let slot = (PERIOD + 1) * SLOTS_PER_PERIOD + 5;
+        let fake =
+            attacker.block_at(at.number() + 1, at.block.hash, forged.root(), slot, "next period");
+        let fake_update = attacker.update_signed(&fake, UpdateKind::Optimistic, 1, SIZE);
+
+        let now = SystemTime::now();
+        assert!(sync.ws_hold(now).is_some());
+        assert!(sync.confirmable(rh));
+        assert!(sync.adopt(bootstrap_store(&honest, &b[0]), now));
+        assert_eq!(sync.ws_hold(now), None);
+        assert!(sync.inner.lock().store.next_sync_committee().is_none(), "the committee stayed");
+        assert!(sync.accept(&fake_update, t).is_err(), "a head the attacker signed was taken");
+        assert!(sync.save_now().is_some(), "the adopted store is not written at once");
     }
 
     /// A restart with the saved store seeds from the sources at the saved finalized block. The
@@ -2169,6 +2302,14 @@ mod tests {
 
     const FINALITY_CHECKPOINTS: &str = "/eth/v1/beacon/states/head/finality_checkpoints";
 
+    /// Makes every source serve the light-client bootstrap at `b`.
+    fn serve_bootstrap(r: &Rig, b: &SignedBlock) {
+        let body = bootstrap_json(&r.signed.bootstrap_at(b), BeaconFork::Capella).to_string();
+        for source in &r.sources {
+            source.answer(&format!("{BOOTSTRAP_PATH}/{:#x}", b.root()), "200 OK", body.clone());
+        }
+    }
+
     /// Makes the anchor report `root` as its finalized checkpoint.
     fn anchor_finalized(r: &Rig, root: B256) {
         let body = json!({"data": {"finalized": {"epoch": "1", "root": root}}});
@@ -2206,6 +2347,7 @@ mod tests {
         r.wait_head(&b1).await;
 
         anchor_finalized(&r, r.signed.anchor().root());
+        serve_bootstrap(&r, &r.signed.anchor().clone());
         r.wait("serving", || r.chain.refusal().is_none()).await;
     }
 
@@ -2240,8 +2382,15 @@ mod tests {
         r.wait("two anchor checks", || r.anchor.calls(FINALITY_CHECKPOINTS) >= checks + 2).await;
         assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
 
+        // Confirmed, but no source serves the bootstrap at the root: still held, checked again.
+        let logs = crate::testing::logs::capture(tracing::Level::WARN);
         anchor_finalized(&r, b1.root());
+        let line = "no beacon source served the light-client bootstrap at the confirmed root";
+        r.wait("two failed bootstraps", || logs.text().matches(line).count() >= 2).await;
+        assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
+        serve_bootstrap(&r, &b1);
         r.wait("serving", || r.chain.refusal().is_none()).await;
+        assert_eq!(r.follower.sync.as_ref().unwrap().anchor().root, b1.root());
     }
 
     /// An anchor one epoch behind the store reports an earlier verified finalized root: that
@@ -2268,6 +2417,7 @@ mod tests {
         assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
 
         anchor_finalized(&r, blocks[0].root());
+        serve_bootstrap(&r, &blocks[0]);
         r.wait("serving", || r.chain.refusal().is_none()).await;
     }
 

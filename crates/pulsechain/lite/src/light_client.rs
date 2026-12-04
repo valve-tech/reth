@@ -576,7 +576,7 @@ pub(crate) async fn bootstrap_at_anchor(
 
 /// Bootstraps a store at `root` from the first of `sources` that serves a bootstrap the store
 /// accepts. Otherwise gives each source's host label and what went wrong.
-async fn bootstrap_at_root(
+pub(crate) async fn bootstrap_at_root(
     clients: &[BeaconClient],
     sources: &[usize],
     root: B256,
