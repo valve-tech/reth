@@ -2,7 +2,7 @@
 //! and Prometheus, then waits for a shutdown signal.
 
 use crate::{
-    beacon::{trust_label, BeaconClient, FollowConfig, Follower},
+    beacon::{shared_operators, trust_label, BeaconClient, FollowConfig, Follower},
     chain::HeaderChain,
     config::{HeadConfirm, HeadVerify, LiteConfig},
     hot_set::{refresh_loop, HotSet},
@@ -339,6 +339,14 @@ pub async fn run(
     let fetcher = state_fetcher(&cfg, &chain, &store, &metrics, &net, p2p.clone());
     let hot = Arc::new(HotSet::new(cfg.state_hot_set_size()));
 
+    let shared = shared_operators(&cfg.beacon_urls, &cfg.anchor_url);
+    if !shared.is_empty() {
+        tracing::warn!(
+            sources = %shared.join(", "),
+            "a beacon source has the finalized anchor's host: one operator serves both, so the \
+             anchor check does not confirm the sources independently"
+        );
+    }
     let mut follow = FollowConfig::from(&cfg);
     if let Some((start, _)) = &sync_committee {
         // Only the sources that match the pinned chain values.
@@ -359,7 +367,7 @@ pub async fn run(
     if cfg.head_confirm == HeadConfirm::Peer {
         // The configuration guarantees a --peer, so the network is real.
         let AnyNet::Real(n) = &*net else {
-            return Err("--head.confirm=peer needs a --peer".into())
+            return Err("--head.confirm=peer needs a --peer".into());
         };
         follower = follower.with_confirm(Arc::new(n.clone()));
     }
@@ -1102,7 +1110,7 @@ mod tests {
     async fn connect(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
         for _ in 0..100 {
             if let Ok(conn) = tokio::net::TcpStream::connect(addr).await {
-                return conn
+                return conn;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

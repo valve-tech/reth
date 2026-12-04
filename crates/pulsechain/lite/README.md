@@ -525,11 +525,21 @@ s (3.1 days). The anchor check covers the gap between the 3-day estimate and the
 
 * **At a start** from a root older than the estimate (the pin, `--checkpoint` or the saved
   store), the node follows heads and catches up, but it does not serve. Each anchor check
-  compares the store's finalized root with the anchor's finalized root and logs one line while
-  they differ. Once they match, the node serves. A start at the anchor's own root needs no
+  compares the anchor's finalized root with the store's and logs one line while they differ.
+  Once the anchor confirms the store, the node serves. A start at the anchor's own root needs no
   check.
-* **While running**, if no finality update arrives for longer than the estimate, the node stops
-  serving under the same rule until the anchor reports the store's finalized root.
+* **While running**, if the store's finalized block becomes older than the estimate, the node
+  stops serving under the same rule.
+* **A finality move from a root older than the estimate** stops serving at once, and only the
+  anchor lifts the hold. An old committee can sign such a move, so the move's own new root
+  never lifts it. This also covers a store a little younger than the estimate at start,
+  followed by a long gap.
+
+The anchor confirms the store when its finalized root is the store's finalized root or one of
+the last 8 finalized roots that verified updates proved. So an anchor one epoch behind still
+confirms. At start the node warns when a beacon source has the anchor's host (the last two
+labels of the name, as in the trust label). One operator then serves both, and the anchor check
+is not independent.
 
 While it waits, RPC calls and `/ready` answer `not serving: the light-client store is not yet
 confirmed by the finalized anchor`. On Ethereum the estimate equals the age limit, so a start

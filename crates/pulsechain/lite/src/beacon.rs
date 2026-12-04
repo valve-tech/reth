@@ -1016,6 +1016,16 @@ pub fn trust_label(cfg: &FollowConfig) -> String {
     )
 }
 
+/// The host labels of the beacon `urls` that share the `anchor`'s host label. One operator
+/// then serves both the updates and the root that confirms them, so the anchor check is not
+/// independent.
+pub fn shared_operators(urls: &[Url], anchor: &Url) -> Vec<String> {
+    let anchor = host_label(anchor);
+    let mut shared: Vec<String> = urls.iter().map(host_label).filter(|h| *h == anchor).collect();
+    shared.dedup();
+    shared
+}
+
 /// What a peer says about a head block hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Confirmation {
@@ -1611,7 +1621,7 @@ impl Follower {
                     picked.store(true, Ordering::Relaxed);
                     self.used(&[i], root);
                     self.move_back(clients, &held_back);
-                    return Ok(p)
+                    return Ok(p);
                 }
                 Confirmation::Mismatch => {
                     self.charge(i, clients[i].host(), &PayloadError::HashMismatch);
@@ -1775,7 +1785,7 @@ impl Follower {
         // The permit moves into the blocking task: a caller that gives up does not free the slot
         // while the parse still runs.
         let Ok(permit) = self.parse_permits.clone().acquire_owned().await else {
-            return Err(PayloadError::Malformed("parse aborted"))
+            return Err(PayloadError::Malformed("parse aborted"));
         };
         let forks = self.cfg.forks.clone();
         let parse = tokio::task::spawn_blocking(move || {
@@ -7607,6 +7617,18 @@ mod tests {
             }),
             "follows https://one.example; finalized checked against https://checkpoint.example"
         );
+    }
+
+    /// A beacon source run by the anchor's operator (the same host label) is named; a source
+    /// run by another is not.
+    #[test]
+    fn a_beacon_source_run_by_the_anchor_operator_is_named() {
+        let url = |u: &str| -> Url { u.parse().unwrap() };
+        let anchor = url("https://checkpoint.pulsechain.com");
+        let urls =
+            [url("https://rpc-beacon.pulsechain.com/vk_secret"), url("https://other.example")];
+        assert_eq!(shared_operators(&urls, &anchor), vec!["https://*.pulsechain.com".to_string()]);
+        assert!(shared_operators(&urls[1..], &anchor).is_empty());
     }
 
     #[tokio::test]
