@@ -3183,6 +3183,8 @@ impl Follower {
         root: B256,
         last: &[usize],
     ) -> Result<(B256, bool), AdvanceError> {
+        // A re-seed while this runs (an adoption, an anchor re-seed) drops what it would add.
+        let epoch = self.chain.epoch();
         let mut order = order.to_vec();
         order.sort_by_key(|i| last.contains(i));
         let order = order.as_slice();
@@ -3293,15 +3295,17 @@ impl Follower {
             }
             cur = parent;
         }
-        if !self.chain.contains(&cur.block.hash) && self.chain.insert(cur.block).is_err() {
+        if !self.chain.contains(&cur.block.hash) &&
+            self.chain.insert_since(epoch, cur.block).is_err()
+        {
             return Err(AdvanceError::Failed);
         }
         for b in pending.into_iter().rev() {
-            if !self.chain.contains(&b.hash) && self.chain.insert(b).is_err() {
+            if !self.chain.contains(&b.hash) && self.chain.insert_since(epoch, b).is_err() {
                 return Err(AdvanceError::Failed);
             }
         }
-        if self.chain.set_head(target).is_err() {
+        if self.chain.set_head_since(epoch, target).is_err() {
             return Err(AdvanceError::Failed);
         }
         self.publish_head();

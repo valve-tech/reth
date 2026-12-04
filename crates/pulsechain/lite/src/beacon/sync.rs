@@ -602,6 +602,7 @@ impl Follower {
             };
             if sync.adopt(store, SystemTime::now()) {
                 self.chain.reseed(block);
+                self.walked.lock().clear();
                 self.publish_head();
                 self.apply_verified_finality();
                 if let Some(bytes) = sync.save_now() {
@@ -2491,6 +2492,68 @@ mod tests {
         r.serve(0, &b4);
         r.send(0, &r.signed.update(&b4, UpdateKind::Optimistic), UpdateKind::Optimistic);
         r.wait_head(&b4).await;
+    }
+
+    /// A walk to a head that an old committee signed is in flight, held on a slow ancestor,
+    /// when the adoption re-seeds the chain. When the walk ends it inserts nothing and sets no
+    /// head: the fake branch does not come back, and the head stays on the honest chain.
+    #[tokio::test]
+    async fn a_walk_in_flight_across_an_adoption_does_not_bring_back_its_branch() {
+        let setup = Setup {
+            checkpoint: true,
+            next_committee: false,
+            ws_estimate: Some(Duration::from_secs(3_600)),
+            ..Default::default()
+        };
+        let mut r = Rig::start_with(setup, |_, anchor, _| {
+            let body = json!({"data": {"finalized": {"epoch": "1", "root": B256::repeat_byte(9)}}});
+            anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());
+        })
+        .await;
+        r.wait_head(&r.signed.anchor().clone()).await;
+        let (b1, b2, b3) = (r.signed.push(), r.signed.push(), r.signed.push());
+        for b in [&b1, &b2, &b3] {
+            r.serve(0, b);
+        }
+        r.send(0, &r.signed.update(&b3, UpdateKind::Finality), UpdateKind::Finality);
+        r.wait_head(&b3).await;
+
+        // The attacker's head a6, over a4 and a5; a5 answers slowly.
+        let attacker_keys: Vec<SecretKey> = (0..KEYS as u8)
+            .map(|member| SecretKey::key_gen(&[0x66, member, 0x66, 0x66].repeat(8), &[]).unwrap())
+            .collect();
+        let mut keys = r.signed.keys.clone();
+        keys[1] = attacker_keys;
+        let mut committees = r.signed.committees.clone();
+        committees[1] = repeated_committee(&keys[1], SIZE);
+        let mut attacker =
+            Signed { pins: r.signed.pins, keys, committees, blocks: r.signed.blocks.clone() };
+        let (a4, a5, a6) = (attacker.push(), attacker.push(), attacker.push());
+        for a in [&a4, &a5, &a6] {
+            r.serve(0, a);
+        }
+        let slow = Duration::from_millis(1500);
+        r.sources[0].state.lock().root_delays.insert(a5.root(), slow);
+        let asked = r.calls(0, &format!("/eth/v2/beacon/blocks/{:#x}", a5.root()));
+        r.send(0, &attacker.update(&a6, UpdateKind::Optimistic), UpdateKind::Optimistic);
+        r.wait("the walk at a5", || {
+            r.calls(0, &format!("/eth/v2/beacon/blocks/{:#x}", a5.root())) > asked
+        })
+        .await;
+
+        // The adoption re-seeds at b1 while the walk waits on a5.
+        anchor_finalized(&r, b1.root());
+        serve_bootstrap(&r, &b1);
+        r.wait("serving", || r.chain.refusal().is_none()).await;
+        assert_eq!(r.chain.head().map(|h| h.hash), Some(b1.block.hash));
+        tokio::time::sleep(slow + Duration::from_millis(500)).await;
+        // Honest heads may follow again (the source still serves the update over b3).
+        let honest = [&b1, &b2, &b3].map(|b| b.block.hash);
+        let head = r.chain.head().map(|h| h.hash).unwrap();
+        assert!(honest.contains(&head), "the walk set its head");
+        for a in [&a4, &a5, &a6] {
+            assert!(!r.chain.contains(&a.block.hash), "the walk inserted {}", a.number());
+        }
     }
 
     /// An anchor one epoch behind the store reports an earlier verified finalized root: that

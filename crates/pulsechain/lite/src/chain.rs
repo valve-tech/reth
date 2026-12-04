@@ -422,7 +422,22 @@ impl HeaderChain {
     /// At [`MAX_BLOCKS`] it first drops every block off the canonical chain except the
     /// finalized one, so a walk in progress can lose its parent and fail.
     pub fn insert(&self, block: HeldBlock) -> Result<(), ChainError> {
+        self.insert_at(None, block)
+    }
+
+    /// [`Self::insert`], unless the chain was re-seeded since `epoch`
+    /// ([`ChainError::Reseeded`]): a walk that started before a re-seed must not bring its
+    /// branch back.
+    pub fn insert_since(&self, epoch: u64, block: HeldBlock) -> Result<(), ChainError> {
+        self.insert_at(Some(epoch), block)
+    }
+
+    fn insert_at(&self, epoch: Option<u64>, block: HeldBlock) -> Result<(), ChainError> {
         let mut g = self.inner.write();
+        // The epoch moves under this lock (`start_epoch`), so the check holds for the write.
+        if epoch.is_some_and(|e| self.epoch() != e) {
+            return Err(ChainError::Reseeded);
+        }
         if g.by_hash.len() >= MAX_BLOCKS {
             g.retain(|i, b| {
                 i.canonical.get(&b.header.number) == Some(&b.hash) ||
@@ -466,7 +481,20 @@ impl HeaderChain {
     /// hash at the finalized number. Otherwise nothing changes. A block that lost its body is
     /// not a head ([`ChainError::Unknown`]).
     pub fn set_head(&self, hash: B256) -> Result<(), ChainError> {
+        self.set_head_at(None, hash)
+    }
+
+    /// [`Self::set_head`], unless the chain was re-seeded since `epoch`
+    /// ([`ChainError::Reseeded`]).
+    pub fn set_head_since(&self, epoch: u64, hash: B256) -> Result<(), ChainError> {
+        self.set_head_at(Some(epoch), hash)
+    }
+
+    fn set_head_at(&self, epoch: Option<u64>, hash: B256) -> Result<(), ChainError> {
         let mut g = self.inner.write();
+        if epoch.is_some_and(|e| self.epoch() != e) {
+            return Err(ChainError::Reseeded);
+        }
         let new = g.served(&hash).ok_or(ChainError::Unknown)?.header.number;
         // Walk back until the canonical chain already agrees, collecting what changes.
         let mut changed: Vec<(u64, B256)> = Vec::new();
@@ -1337,6 +1365,27 @@ mod tests {
         assert_eq!(c.lowest().unwrap(), 40);
         assert!(c.by_number(10).is_none());
         assert!(c.by_number(cur.header.number).is_some());
+    }
+
+    /// A walk that read the epoch before a re-seed neither inserts nor sets a head after it,
+    /// even where its blocks would link to the new seed.
+    #[test]
+    fn an_epoch_checked_insert_or_head_is_refused_after_a_reseed() {
+        let c = HeaderChain::new();
+        let anchor = test_block(1000, B256::ZERO, 0);
+        c.seed(anchor.clone());
+        let epoch = c.epoch();
+        let a = test_block(1001, anchor.hash, 1);
+        c.insert_since(epoch, a.clone()).unwrap();
+        c.set_head_since(epoch, a.hash).unwrap();
+        let b = test_block(1002, a.hash, 1);
+        c.reseed(a.clone());
+        assert_eq!(c.insert_since(epoch, b.clone()), Err(ChainError::Reseeded));
+        assert!(!c.contains(&b.hash));
+        c.insert(b.clone()).unwrap();
+        assert_eq!(c.set_head_since(epoch, b.hash), Err(ChainError::Reseeded));
+        assert_eq!(c.head().unwrap().hash, a.hash);
+        c.set_head_since(c.epoch(), b.hash).unwrap();
     }
 
     #[test]
