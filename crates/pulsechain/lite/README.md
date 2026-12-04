@@ -544,8 +544,9 @@ A matching root is not enough to lift a hold. Updates taken while the store was 
 can carry an old committee's own keys as the next committee, over real finalized headers. So
 before it serves again, the node fetches `light_client/bootstrap` at the confirmed root from a
 beacon source, checks it against that root, and replaces its store with it. The committees then
-come from the bootstrap, and the next committee is learned again from new updates. If no source
-serves the bootstrap, the node stays held, logs one line, and tries again at the next check.
+come from the bootstrap, and the next committee is learned again from new updates. The node then
+seeds its chain again at the block under that root. This drops the blocks, head and finality
+it took while held. If no source serves the bootstrap or that block, the node stays held, logs one line, and tries again at the next check.
 While the hold is latched the node does not write the store file, so a restart does not load
 the latched store.
 
@@ -572,74 +573,5 @@ damaged file bootstraps at the pin, as a new node does.
    crates/pulsechain/light-client/checkpoints/<chain>.json <beacon-url> <check-url>` for each chain with
    two independent sources. `<beacon-url>` must serve the finalized state (Checkpointz does).
    `<check-url>` must serve `/eth/v1/beacon/headers/{root}` (a beacon node does, such as
-   a synced Lighthouse-Pulse node; `https://rpc-pulsechain.g4mm4.io/beacon-api` did not answer on
-   2026-12-07). Each `-` reads one URL from a line of stdin,
-   which keeps a key out of `ps`. The script never prints a URL. It reads the finalized root, its
-   block and the finalized state (about 19 MB of SSZ). It hashes the state, the block body and the
-   header, and checks that they give the block's state root, the state's body root and the
-   finalized root. It then checks that the second source has the same genesis and calls the root
-   finalized and canonical, with the same header. A pin is the trust root of every new node, so
-   with `-o` the second source is required. Then it writes the bootstrap at the root and prints
-   the table entry and the header fields. Needs `curl`, `jq` and `python3`.
-2. Replace the chain's `checkpoint` entry and its comment, with the date and both sources. A new chain's bootstrap
-   file also goes into `SHIPPED_BOOTSTRAPS` in `src/light_client.rs`.
-3. For 369, replace the header fields in the `the_369_checkpoint_is_the_root_of_its_header` test
-   and the slot in the `--checkpoint` row of the flags table above.
-4. Run `cargo test -p reth-pulsechain-forks -p reth-pulsechain-lite`.
-
-An operator can do step 1 too, and pass the root as `--checkpoint`. A source must then serve
-`light_client/bootstrap` at that root when the node starts, so start the node within a few
-minutes, while the root is still the source's finalized root.
-
-## Notes
-
-* With `--head.verify=quorum` the default `--head.confirm=peer` refuses to start without a
-  `--peer`; with `--head.verify=sync-committee` the default is `none`. Without `--peer` (and
-  with `--head.confirm=none`) discovery is on and the node finds its own state peers. A
-  discovered peer is kept only if it negotiated eth/68, advertises snap/1 and has this chain's
-  genesis and a matching fork id. With `--peer` discovery is off unless `--discovery=on`, and only
-  the listed peers are used.
-* Many PulseChain peers advertise snap/1 and never answer a snap/1 request. So the node's first
-  request to a new peer is a probe: `GetByteCodes` for a hash that no account has. An honest
-  server answers it at once with an empty list. A discovered peer that answers neither the probe
-  nor any other request within `--snap.probe-timeout` (3 s by default) loses its session, and
-  discovery fills its slot. A static `--peer` is kept, and the node logs a warning that names
-  it.
-* With `--beacon.quorum` above 1, every beacon URL must be on its own host. The check treats
-  every loopback name and address as one host and ignores a trailing dot, but it cannot see two
-  DNS names for one provider.
-* With `--discovery=off` and no `--peer` the node cannot fetch state, unless it has an
-  `--upstream.url`: reads outside held state miss.
-* Receipts come from a peer (eth/68 `GetReceipts`) and are checked against the header's receipts
-  root; they are fetched in `fetch` mode and are a miss in the other modes. The node keeps the
-  receipts of at most 64 blocks and 32 MiB, in RAM outside `--cache.size`, in two halves: 32
-  blocks and 16 MiB for single reads (a receipt, a block's receipts), and 32 blocks and 16 MiB
-  for wide reads (`eth_getLogs`, `eth_feeHistory` rewards). A wide read pushes out only wide
-  sets.
-* The node keeps each RPC answer as its JSON text from the moment it computes it until the client
-  has read it. So the 64 MiB response budget bounds the memory that answers hold. A render of a
-  full block, of block receipts or of a receipt with more than 256 logs also holds the typed
-  answer and its parsed form until it ends. The parsed form of a block of small logs is about
-  2.5 times its text. At most two renders run at once.
-* With `--state.hot-set=N` the node counts the reads of up to 8N accounts and slots in RAM
-  outside `--cache.size`: up to about 70 MB at the maximum, `65536`.
-* The node seeds its chain from one finalized block. After each seed (at start and after a
-  re-seed) it asks its peers for the 256 canonical blocks below the lowest block it holds, with
-  eth/68 `GetBlockHeaders` and `GetBlockBodies`, the `--peer` nodes first. It keeps a header
-  only when its hash is the parent hash of the block above it, so the run links to the seeded
-  block, and a body only when it matches its header's roots. So `BLOCKHASH` and reads of
-  recent blocks work right after a start. A block whose body no peer serves is held for
-  `BLOCKHASH` only. The backfill stays inside the 512-block header window below the head, and
-  its bodies count in the body budget below, the lowest first. It tries three times, 5 s
-  apart. A backfill that did not hold the 256 blocks with their bodies (no peer answered, or a
-  body did not match) is tried again after 30 s, then after twice as long each time, at most
-  10 minutes, until it finishes or the node re-seeds.
-* The node keeps the bodies of held blocks in RAM outside `--cache.size`: 10% of memory, at least
-  32 MiB and at most 256 MiB (256 MiB when memory is not found), by the node's estimate of their
-  size, and up to as much again while the node walks to a new head. Past that, the oldest blocks
-  lose their bodies: they still count for the chain, but they are not served. The head and the
-  finalized block always keep theirs.
-* At start the node logs the memory it found, where it found it, the cache size and the body
-  budget. A `--cache.size` that does not fit stops the start with an error that names the size,
-  what the node needs and the memory found, for example: `--cache.size=1GB (a heap of up to
-  1229MB) and the node's fixed budgets need 1722MB, but the box has 1024MB (cgroup memory limit)`.
+   a synced Lighthouse-Pulse node; for 369 `https://pulsechain-beacon-api.publicnode.com` does,
+   and `https://rpc-pulsechain.g4mm4.io/beacon-api` did not answer on 2026-12-07). Each `-` reads one URL from a line of stdin,
