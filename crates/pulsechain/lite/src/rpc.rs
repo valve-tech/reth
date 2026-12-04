@@ -560,6 +560,11 @@ impl Api {
     /// Builds the API.
     pub fn new(p: ApiParts) -> Option<Arc<Self>> {
         let chain = p.chain.clone();
+        let tip_rules = if crate::config::is_ethereum(p.cfg.chain_id) {
+            tip::Rules::Geth
+        } else {
+            tip::Rules::Erigon
+        };
         let hashes: BlockHashes = Arc::new(move |n| chain.by_number(n).map(|b| b.hash));
         let mut exec = ExecCtx::new(
             p.cfg.chain_id,
@@ -594,7 +599,7 @@ impl Api {
             wide_fetches: tokio::sync::Semaphore::new(WIDE_FETCHES),
             recent_txs: Mutex::default(),
             state_probe: Mutex::default(),
-            tips: tip::TipOracle::default(),
+            tips: tip::TipOracle::new(tip_rules),
             trust_label: p.trust_label,
         }))
     }
@@ -1439,8 +1444,10 @@ impl Api {
         }
         let tx = TxEnvelope::decode_2718_exact(&raw)
             .map_err(|e| RpcError::other(format!("{INVALID_TRANSACTION}: {e}")))?;
-        // The chain schedules neither Cancun nor Prague.
-        if tx.is_eip4844() || tx.is_eip7702() {
+        // PulseChain schedules neither Cancun nor Prague. On Ethereum a set-code (EIP-7702)
+        // transaction is checked as any other; a blob transaction is refused everywhere, since
+        // peers take it only in its network form with the blobs, which the node does not relay.
+        if tx.is_eip4844() || (tx.is_eip7702() && !crate::config::is_ethereum(self.cfg.chain_id)) {
             return Err(RpcError::other(TX_TYPE_NOT_SUPPORTED));
         }
         match tx.chain_id() {
@@ -1634,21 +1641,22 @@ impl Api {
 
     // --- fees ---
 
-    /// The tip `eth_maxPriorityFeePerGas` answers at `head`, as valve's pulse-reth nodes answer
-    /// it. On 369 it is erigon-pulse's oracle over the held blocks ([`tip`]), as rpc.pulsechain.com
-    /// answers. On 943 it is a fixed [`MIN_TIP_943`]. The API is built only for those two chains.
+    /// The tip `eth_maxPriorityFeePerGas` answers at `head`. On 369 it is erigon-pulse's oracle
+    /// over the held blocks ([`tip`]), as rpc.pulsechain.com answers. On 943 it is a fixed
+    /// [`MIN_TIP_943`], as valve's pulse-reth nodes answer it. On Ethereum it is geth's oracle
+    /// over the held blocks.
     async fn suggested_tip(&self, head: &HeldBlock) -> Result<u128, RpcError> {
         match self.cfg.chain_id {
-            369 => self.tip_369(head).await,
-            _ => Ok(MIN_TIP_943),
+            943 => Ok(MIN_TIP_943),
+            _ => self.oracle_tip(head).await,
         }
     }
 
-    /// The 369 tip at `head` ([`tip`]). A call at an answered head reads the answer and
-    /// nothing else. Otherwise the senders of the window blocks not yet cached are recovered
-    /// once, off the async workers under a render permit, with no lock of the oracle's state
-    /// held.
-    async fn tip_369(&self, head: &HeldBlock) -> Result<u128, RpcError> {
+    /// The oracle's tip at `head` ([`tip`]), on 369 and on Ethereum. A call at an answered head
+    /// reads the answer and nothing else. Otherwise the senders of the window blocks not yet
+    /// cached are recovered once, off the async workers under a render permit, with no lock of
+    /// the oracle's state held.
+    async fn oracle_tip(&self, head: &HeldBlock) -> Result<u128, RpcError> {
         if let Some(price) = self.tips.answered(&head.hash) {
             return Ok(price)
         }
@@ -1658,11 +1666,12 @@ impl Api {
         }
         let blocks = tip::window(&self.chain, head);
         let missing = self.tips.missing(&blocks);
+        let rules = self.tips.rules;
         if !missing.is_empty() {
             let computed = run_blocking(&self.render_permits, move || {
                 missing
                     .iter()
-                    .map(|b| (b.hash, b.body.transactions.len(), tip::block_tips(b)))
+                    .map(|b| (b.hash, b.body.transactions.len(), tip::block_tips(b, rules)))
                     .collect()
             })
             .await?;
@@ -1770,7 +1779,7 @@ impl Api {
                 let percentiles = percentiles.to_vec();
                 let (hash, txs) = (b.hash, b.body.transactions.len());
                 let (tips, rewards) = run_blocking(&self.render_permits, move || {
-                    let tips = Arc::new(tip::block_tips(&b));
+                    let tips = Arc::new(tip::block_tips(&b, tip::Rules::Erigon));
                     let rewards = block_rewards(&b, &receipts, &percentiles, Some(&tips.kept));
                     (tips, rewards)
                 })
@@ -2067,7 +2076,8 @@ fn warm_key(method: &str, p: &Value) -> (B256, usize) {
 
 /// Refuses call fields that change gas or execution but that the call does not model. An access
 /// list is modelled (the call runs as an EIP-2930 or EIP-1559 transaction); blobs and
-/// authorizations are not: the chain schedules neither Cancun nor Prague.
+/// authorizations are not: `PulseChain` schedules neither Cancun nor Prague, and the call does
+/// not model them on Ethereum.
 fn check_call_fields(req: &TransactionRequest, chain_id: u64) -> Result<(), RpcError> {
     // As geth's `checkBlobFeeCap`, before any other check.
     let hashes = req.blob_versioned_hashes.as_ref();

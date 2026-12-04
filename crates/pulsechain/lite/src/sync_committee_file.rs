@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! version: u64, chain_id: u64, genesis_validators_root: Bytes32,
-//! finalized_header: LightClientHeader (Capella form),
+//! finalized_header: LightClientHeader (the form of its slot's fork, Capella at the earliest),
 //! current_sync_committee: SyncCommittee,
 //! next_sync_committee: List[SyncCommittee, 1]
 //! ```
@@ -14,7 +14,6 @@
 //! a valid point would make every signature fail, and the head would go stale for good.
 
 use crate::{
-    config::SLOT,
     light_client::MAX_CHECKPOINT_AGE,
     sync_committee::{
         committee_len, LightClientHeader, LightClientStore, Preset, SyncCommittee,
@@ -22,7 +21,7 @@ use crate::{
     },
 };
 use alloy_primitives::B256;
-use reth_pulsechain_forks::network::PulsechainBeacon;
+use reth_pulsechain_forks::network::{BeaconFork, PulsechainBeacon};
 use sha2::{Digest, Sha256};
 use ssz::{DecodeError, SszDecoderBuilder, SszEncoder};
 use std::{
@@ -193,7 +192,15 @@ impl SyncCommitteeFile {
         let _version: u64 = decoder.decode_next().map_err(decode)?;
         let chain_id: u64 = decoder.decode_next().map_err(decode)?;
         let genesis_validators_root: B256 = decoder.decode_next().map_err(decode)?;
-        let finalized_header: LightClientHeader = decoder.decode_next().map_err(decode)?;
+        // The header's form is that of the fork at its slot, the first 8 bytes.
+        let finalized_header: LightClientHeader = decoder
+            .decode_next_with(|b| {
+                let slot = b.first_chunk::<8>().map_or(0, |s| u64::from_le_bytes(*s));
+                let epoch = slot / preset.slots_per_epoch();
+                let fork = beacon.fork_at_epoch(epoch).fork.max(BeaconFork::Capella);
+                LightClientHeader::from_ssz_bytes_at(b, fork)
+            })
+            .map_err(decode)?;
         let current = decoder
             .decode_next_with(|b| SyncCommittee::from_ssz_bytes(b, preset))
             .map_err(decode)?;
@@ -219,7 +226,7 @@ impl SyncCommitteeFile {
         let slot = finalized_header.beacon.slot;
         let slot_time = UNIX_EPOCH +
             Duration::from_secs(
-                beacon.genesis_time.saturating_add(slot.saturating_mul(SLOT.as_secs())),
+                beacon.genesis_time.saturating_add(slot.saturating_mul(beacon.seconds_per_slot)),
             );
         let age = now.duration_since(slot_time).unwrap_or_default();
         if age > MAX_AGE {
@@ -292,6 +299,32 @@ mod tests {
         let names: Vec<_> =
             std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
         assert_eq!(names, vec![FILE_NAME]);
+    }
+
+    /// A store whose finalized header is in the Deneb form (Electra here, from the consensus
+    /// spec's `light_client/sync` vector) saves and loads back with its blob gas fields.
+    #[test]
+    fn an_electra_store_loads_back_in_the_deneb_header_form() {
+        use crate::sync_committee::{
+            test_utils::{bytes, case_beacon},
+            LightClientBootstrap,
+        };
+        let case: serde_json::Value = serde_json::from_str(include_str!(
+            "../../light-client/testdata/sync_committee/sync_electra_light_client_sync.json"
+        ))
+        .unwrap();
+        let beacon = case_beacon(&case);
+        let preset = Preset::MINIMAL;
+        let raw = bytes(&case["bootstrap"]);
+        let bootstrap = LightClientBootstrap::from_ssz_bytes(&raw, preset, BeaconFork::Electra);
+        let root = hash(&case["trusted_block_root"]);
+        let saved = LightClientStore::bootstrap(preset, beacon, root, &bootstrap.unwrap()).unwrap();
+        assert!(saved.finalized_header().execution.blob_gas.is_some());
+        let file = SyncCommitteeFile::new(Path::new("/nonexistent"), 1);
+        let slot = saved.finalized_header().beacon.slot;
+        let now = UNIX_EPOCH + Duration::from_secs(beacon.genesis_time + slot * 6);
+        let loaded = file.decode(&file.encode(&saved), preset, beacon, now).unwrap();
+        assert_same(&loaded, &saved);
     }
 
     #[test]

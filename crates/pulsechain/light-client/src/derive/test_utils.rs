@@ -16,17 +16,16 @@ use reth_pulsechain_forks::network::{BeaconFork, BeaconForkActivation, Pulsechai
 use ssz::Encode;
 
 /// Pins with every fork at epoch 0, fork versions `[i, 0, 0, 1]` and genesis at time 0.
-pub fn synthetic_pins() -> PulsechainBeacon {
-    let fork =
-        |fork, version: u8| BeaconForkActivation { fork, version: [version, 0, 0, 1], epoch: 0 };
+pub const fn synthetic_pins() -> PulsechainBeacon {
     PulsechainBeacon {
         genesis_validators_root: B256::repeat_byte(0x42),
         genesis_time: 0,
-        forks: [
-            fork(BeaconFork::Phase0, 0),
-            fork(BeaconFork::Altair, 1),
-            fork(BeaconFork::Bellatrix, 2),
-            fork(BeaconFork::Capella, 3),
+        seconds_per_slot: 10,
+        forks: &[
+            BeaconForkActivation { fork: BeaconFork::Phase0, version: [0, 0, 0, 1], epoch: 0 },
+            BeaconForkActivation { fork: BeaconFork::Altair, version: [1, 0, 0, 1], epoch: 0 },
+            BeaconForkActivation { fork: BeaconFork::Bellatrix, version: [2, 0, 0, 1], epoch: 0 },
+            BeaconForkActivation { fork: BeaconFork::Capella, version: [3, 0, 0, 1], epoch: 0 },
         ],
     }
 }

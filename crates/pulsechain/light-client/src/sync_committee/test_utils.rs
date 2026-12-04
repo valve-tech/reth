@@ -27,20 +27,49 @@ pub fn digest(value: &Value) -> [u8; 4] {
 }
 
 /// The forks of a spec-test case, in schedule order.
-pub const FORK_ORDER: [BeaconFork; 4] =
-    [BeaconFork::Phase0, BeaconFork::Altair, BeaconFork::Bellatrix, BeaconFork::Capella];
+pub const FORK_ORDER: [BeaconFork; 8] = [
+    BeaconFork::Phase0,
+    BeaconFork::Altair,
+    BeaconFork::Bellatrix,
+    BeaconFork::Capella,
+    BeaconFork::Deneb,
+    BeaconFork::Electra,
+    BeaconFork::Fulu,
+    BeaconFork::Gloas,
+];
 
-/// The fork schedule and genesis validators root of a spec-test case.
+/// `beacon` with its fork schedule changed by `change`. The new schedule is leaked, as a pinned
+/// one is static: for tests only.
+pub fn change_forks(
+    beacon: PulsechainBeacon,
+    change: impl FnOnce(&mut Vec<BeaconForkActivation>),
+) -> PulsechainBeacon {
+    let mut forks = beacon.forks.to_vec();
+    change(&mut forks);
+    PulsechainBeacon { forks: Box::leak(forks.into_boxed_slice()), ..beacon }
+}
+
+/// The fork schedule and genesis validators root of a spec-test case. A case of the minimal
+/// preset has 6 s slots.
 pub fn case_beacon(case: &Value) -> PulsechainBeacon {
-    let forks = case["forks"].as_array().unwrap();
+    let forks: Vec<_> = case["forks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(FORK_ORDER)
+        .map(|(f, fork)| BeaconForkActivation {
+            fork,
+            version: digest(&f["version"]),
+            epoch: f["epoch"].as_u64().unwrap(),
+        })
+        // A fork the case does not schedule is not in its schedule.
+        .filter(|f| f.epoch != u64::MAX)
+        .collect();
     PulsechainBeacon {
         genesis_validators_root: hash(&case["genesis_validators_root"]),
         genesis_time: 0,
-        forks: std::array::from_fn(|i| BeaconForkActivation {
-            fork: FORK_ORDER[i],
-            version: digest(&forks[i]["version"]),
-            epoch: forks[i]["epoch"].as_u64().unwrap(),
-        }),
+        seconds_per_slot: 6,
+        forks: Box::leak(forks.into_boxed_slice()),
     }
 }
 

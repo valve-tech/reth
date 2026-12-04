@@ -16,7 +16,6 @@ use super::{
     FINALITY_EVERY, MIN_SSE_IDLE, MIN_SSE_WATCHDOG,
 };
 use crate::{
-    config::SLOT,
     light_client::{bootstrap_at_anchor, source_pins, PinError, StoreOrigin, UPDATES_PATH},
     metrics::FailureSource,
     payload::PayloadError,
@@ -26,7 +25,7 @@ use crate::{
     sync_committee_file::SyncCommitteeFile,
 };
 use alloy_primitives::B256;
-use reth_pulsechain_forks::network::BeaconFork;
+use reth_pulsechain_forks::network::{BeaconFork, PulsechainBeacon};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -272,7 +271,7 @@ impl SyncFollow {
     ) -> Result<Accepted, SyncCommitteeError> {
         let mut g = self.inner.lock();
         let before = g.saved_state();
-        let current = current_slot(g.store.beacon().genesis_time);
+        let current = current_slot(g.store.beacon());
         g.store.process_update(update, current)?;
         let head =
             g.is_capella(&update.attested_header).then(|| Verified::of(&update.attested_header));
@@ -311,7 +310,7 @@ impl SyncFollow {
     fn wanted_updates(&self) -> Option<(u64, usize)> {
         let g = self.inner.lock();
         let period = g.store.period();
-        let current = g.store.preset().period_at_slot(current_slot(g.store.beacon().genesis_time));
+        let current = g.store.preset().period_at_slot(current_slot(g.store.beacon()));
         let start = if g.store.next_sync_committee().is_some() {
             if current <= period {
                 return None;
@@ -330,7 +329,7 @@ impl SyncFollow {
     fn log_unverifiable_heads(&self) {
         let mut g = self.inner.lock();
         let period = g.store.period();
-        let current = g.store.preset().period_at_slot(current_slot(g.store.beacon().genesis_time));
+        let current = g.store.preset().period_at_slot(current_slot(g.store.beacon()));
         let next_known = g.store.next_sync_committee().is_some();
         let behind = current.saturating_sub(period);
         if behind == 0 || next_known && behind < 2 || g.unverifiable_logged == Some(period) {
@@ -357,11 +356,11 @@ impl SyncFollow {
     }
 }
 
-/// The slot of the wall clock, [`CLOCK_TOLERANCE`] ahead.
-fn current_slot(genesis_time: u64) -> u64 {
+/// The slot of the wall clock on the chain of `beacon`, [`CLOCK_TOLERANCE`] ahead.
+fn current_slot(beacon: &PulsechainBeacon) -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default() + CLOCK_TOLERANCE;
-    let since = now.as_millis().saturating_sub(u128::from(genesis_time) * 1000);
-    u64::try_from(since / SLOT.as_millis()).unwrap_or(u64::MAX)
+    let since = now.as_millis().saturating_sub(u128::from(beacon.genesis_time) * 1000);
+    u64::try_from(since / (u128::from(beacon.seconds_per_slot) * 1000)).unwrap_or(u64::MAX)
 }
 
 /// Whether a refused update shows its source sent bad data. A stale update, one signed in a
@@ -1786,7 +1785,7 @@ mod tests {
             &signed.bootstrap(),
         )
         .unwrap();
-        let current = current_slot(signed.pins.genesis_time);
+        let current = current_slot(&signed.pins);
         saved.process_update(&signed.update(&a, UpdateKind::Full), current).unwrap();
         let setup = Setup { saved: Some(saved), extra_blocks: 3, ..Default::default() };
         let r = Rig::start_with(setup, |signed, _, sources| {
@@ -1823,7 +1822,7 @@ mod tests {
             SyncFollow::new(store.clone(), origin, None).wanted_updates(),
             Some((PERIOD, 3))
         );
-        let current = current_slot(signed.pins.genesis_time);
+        let current = current_slot(&signed.pins);
         store.process_update(&signed.update(&a, UpdateKind::Full), current).unwrap();
         assert_eq!(SyncFollow::new(store, origin, None).wanted_updates(), Some((PERIOD + 1, 2)));
     }
@@ -1842,7 +1841,7 @@ mod tests {
             &signed.bootstrap(),
         )
         .unwrap();
-        let current = current_slot(signed.pins.genesis_time);
+        let current = current_slot(&signed.pins);
         saved.process_update(&signed.update(&a, UpdateKind::Full), current).unwrap();
         assert!(saved.next_sync_committee().is_some());
         let next = (PERIOD + 1) * SLOTS_PER_PERIOD + 5;

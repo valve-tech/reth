@@ -1456,3 +1456,112 @@ mod invariants {
         );
     }
 }
+
+
+/// A mainnet block after Osaka (and BPO2), recorded from a public endpoint by
+/// `scripts/record-call-fixture.py`: the block, two `eth_call`s with their results, and the
+/// proofs and code of every account and slot the calls touch.
+const MAINNET_CALLS: &str = include_str!("../../testdata/mainnet_calls.json");
+
+/// An endpoint that replays the recorded proofs and code at [`KEY_PATH`]. A proof of a slot that
+/// was not recorded is an error, so a call that reads more than mainnet's does fails.
+async fn replay(fixture: Arc<Value>) -> Url {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}{KEY_PATH}", listener.local_addr().unwrap()).parse().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else { return };
+            let fixture = fixture.clone();
+            tokio::spawn(async move {
+                let Some((_, body)) = read_request(&mut sock).await else { return };
+                let batch: Vec<Value> = serde_json::from_slice(&body).unwrap();
+                let replies: Vec<Value> = batch
+                    .iter()
+                    .map(|req| {
+                        let p = &req["params"];
+                        let address = || p[0].as_str().unwrap().to_ascii_lowercase();
+                        let result = match req["method"].as_str().unwrap() {
+                            "eth_blockNumber" => Some(fixture["block"]["number"].clone()),
+                            "eth_getCode" => fixture["codes"].get(address()).cloned(),
+                            "eth_getProof" => fixture["proofs"].get(address()).and_then(|proof| {
+                                let mut proof = proof.clone();
+                                let asked: Vec<B256> =
+                                    serde_json::from_value(p[1].clone()).unwrap();
+                                let held = proof["storageProof"].as_array().unwrap().clone();
+                                let key = |s: &Value| s["key"].as_str()?.parse::<B256>().ok();
+                                let slots: Option<Vec<Value>> = asked
+                                    .iter()
+                                    .map(|k| held.iter().find(|s| key(s) == Some(*k)).cloned())
+                                    .collect();
+                                proof["storageProof"] = Value::Array(slots?);
+                                Some(proof)
+                            }),
+                            _ => None,
+                        };
+                        let Some(result) = result else {
+                            // The recorder script re-records a fixture from these lines.
+                            eprintln!("NOT RECORDED {req}");
+                            let error = json!({"code": -32000, "message": "not recorded"});
+                            return json!({"jsonrpc": "2.0", "id": req["id"], "error": error});
+                        };
+                        json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+                    })
+                    .collect();
+                let reply = serde_json::to_vec(&replies).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n",
+                    reply.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&reply).await;
+            });
+        }
+    });
+    url
+}
+
+/// Two mainnet calls after Osaka run through the chain-1 EVM on state that the upstream fetcher
+/// proves against the block's state root, and answer what mainnet answered: a USDC balance (a
+/// proxy that delegatecalls its implementation) and Chainlink's ETH/USD round (a proxy over an
+/// aggregator).
+#[tokio::test]
+async fn mainnet_calls_after_osaka_run_on_proved_state() {
+    use reth_chainspec::EthereumHardforks;
+    let fixture: Arc<Value> = Arc::new(serde_json::from_str(MAINNET_CALLS).unwrap());
+    let rpc: alloy_rpc_types_eth::Header =
+        serde_json::from_value(fixture["block"].clone()).unwrap();
+    let header = rpc.inner;
+    // The header the node holds is the one mainnet hashed.
+    assert_eq!(header.hash_slow(), rpc.hash);
+    let spec = crate::config::chain_spec(1).unwrap();
+    assert!(spec.is_osaka_active_at_timestamp(header.timestamp));
+    let chain = Arc::new(HeaderChain::new());
+    chain.seed(HeldBlock {
+        hash: rpc.hash,
+        header: header.clone(),
+        beacon_root: B256::ZERO,
+        body: Arc::default(),
+    });
+    let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 26));
+    let upstreams = Upstreams::new(vec![replay(fixture.clone()).await]);
+    let fetcher = UpstreamFetcher::new(upstreams, chain, store.clone(), LiteMetrics::new());
+    let ctx = crate::call::ExecCtx::new(
+        1,
+        store,
+        Arc::new(|_| None),
+        Arc::new(fetcher),
+        crate::config::OnMiss::Fetch,
+        40,
+    )
+    .unwrap();
+    for call in fixture["calls"].as_array().unwrap() {
+        let req: alloy_rpc_types_eth::TransactionRequest = serde_json::from_value(json!({
+            "from": call["from"], "to": call["to"], "input": call["data"],
+        }))
+        .unwrap();
+        let want: Bytes = serde_json::from_value(call["result"].clone()).unwrap();
+        let got = crate::call::eth_call(&ctx, req, &header).await.unwrap();
+        assert_eq!(got, crate::call::CallOutcome::Success(want), "{}", call["to"]);
+    }
+}

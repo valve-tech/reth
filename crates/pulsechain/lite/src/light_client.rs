@@ -13,7 +13,6 @@
 
 use crate::{
     beacon::{BeaconClient, SourceError, BLOCK_TIMEOUT, MAX_SMALL_BODY, SMALL_TIMEOUT},
-    config::SLOT,
     sync_committee::{LightClientBootstrap, LightClientStore, LightClientUpdate, Preset},
 };
 use alloy_primitives::B256;
@@ -500,7 +499,7 @@ pub async fn check_sync_committee_start(
         .unwrap_or_default()
         .as_secs()
         .saturating_sub(pins.genesis_time) /
-        SLOT.as_secs();
+        pins.seconds_per_slot;
     let needs_period = !matches!(origin, StoreOrigin::Bootstrap { .. }) &&
         period < preset.period_at_slot(now_slot);
     let mut failures = Vec::new();
@@ -1092,9 +1091,13 @@ pub(crate) mod tests {
             |v: &Value| parse_update(v.to_string().as_bytes(), Preset::MINIMAL, UpdateKind::Full);
         assert_eq!(parse_full(&full), Ok(update.clone()));
 
+        // A Capella update labelled Deneb does not decode in the Deneb form.
         let mut deneb = full.clone();
         deneb["version"] = json!("deneb");
-        assert_eq!(parse_full(&deneb), Err(SourceError::UnsupportedFork));
+        assert_eq!(parse_full(&deneb), Err(SourceError::Body));
+        let mut gloas = full.clone();
+        gloas["version"] = json!("gloas");
+        assert_eq!(parse_full(&gloas), Err(SourceError::UnsupportedFork));
         let mut phase0 = full.clone();
         phase0["version"] = json!("phase0");
         assert_eq!(parse_full(&phase0), Err(SourceError::UnsupportedFork));

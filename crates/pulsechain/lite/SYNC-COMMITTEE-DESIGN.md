@@ -59,6 +59,37 @@ again, with backoff from one `--beacon.poll` up to five minutes, and uses or dro
 the answer. The two cases log different messages. If no source agrees, the node does not start.
 The node never takes these values from a source.
 
+## Ethereum values and later forks
+
+Chains 1 and 11155111 use a second table, `ETHEREUM_NETWORKS`, beside the PulseChain one; the
+PulseChain table and pulse-reth do not change. The values come from the Ethereum consensus
+configs that the clients ship (`eth-clients/mainnet` and `eth-clients/sepolia`
+`metadata/config.yaml`) and the `/eth/v1/beacon/genesis` and `/eth/v1/config/fork_schedule`
+answers of two public sources, read on 2026-12-04. No checkpoint is pinned.
+
+| Value | 1 | 11155111 |
+|---|---|---|
+| `genesis_validators_root` | `0x4b363db9…fe95` | `0xd8ea171f…8078` |
+| `genesis_time`, slot | 1606824023, 12 s | 1655733600, 12 s |
+| Altair … Fulu epochs | 74240, 144896, 194048, 269568, 364032, 411392 | 50, 100, 56832, 132608, 222464, 272640 |
+| Gloas | not scheduled | `0x90000076` at 353024 |
+
+The light-client containers change at three forks:
+
+* **Deneb** adds `blob_gas_used` and `excess_blob_gas` to the execution header (584 fixed bytes,
+  not 568). A header is read in the form of its slot's fork, and its execution root is the
+  spec's `get_lc_execution_root`.
+* **Electra** grows the state past 32 fields: finalized root gindex 169, committees 86 and 87, each
+  branch a level deeper. Fulu keeps them. An update from an older fork is checked as a
+  normalized branch (`is_valid_normalized_merkle_branch`): the extra leading nodes must be zero.
+* **Gloas** (EIP-7732) replaces the execution header with a block hash proved at gindex 2856 and
+  moves every other index (735, 2945, 2946). The node does not read it yet: it refuses Gloas data,
+  and refuses to start on a chain that runs it (Sepolia today).
+
+The tests run the consensus-spec `light_client/sync` vectors of Deneb, Electra and Fulu
+(v1.7.0-beta.5), the `single_merkle_proof` indices of all three and Gloas, and the Deneb and
+Electra `ssz_static` objects. `update_ranking` is not used: the node keeps no best update.
+
 ## Data flow
 
 ```

@@ -74,7 +74,7 @@ fn wait_for_chain_id(child: &mut Child, port: u16) -> String {
 
 #[test]
 fn a_bad_config_exits_with_its_error() {
-    let output = reth_lite().args(["--chain", "1"]).output().unwrap();
+    let output = reth_lite().args(["--chain", "56"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
 
     let output = reth_lite().args(["--head.confirm", "none"]).output().unwrap();

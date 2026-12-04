@@ -43,6 +43,9 @@ pub enum PayloadError {
     /// The payload's fields are not those of the fork the chain runs at its timestamp.
     #[error("payload fields do not match the fork active at its timestamp")]
     ForkMismatch,
+    /// The chain runs a fork whose blocks the node does not read: Amsterdam (Gloas).
+    #[error("the chain runs Amsterdam (Gloas), whose blocks this node does not read")]
+    UnsupportedFork,
 }
 
 /// The execution payload shape of a fork.
@@ -54,8 +57,11 @@ pub enum Profile {
     Shanghai,
     /// Blob gas fields and the parent beacon block root.
     Cancun,
-    /// EIP-7685 execution requests.
+    /// EIP-7685 execution requests. Osaka keeps this payload.
     Prague,
+    /// The Gloas payload: no longer in the beacon block, and a header with a block access list
+    /// hash and a slot number. The node does not read it yet, so a block refuses.
+    Amsterdam,
 }
 
 /// The fork a payload must follow, by timestamp, from the chain's fork schedule.
@@ -69,17 +75,14 @@ impl std::fmt::Debug for ForkSchedule {
 }
 
 impl ForkSchedule {
-    /// The schedule of chain `chain_id` (369 or 943), from `reth_pulsechain_forks`.
+    /// The schedule of chain `chain_id` (369, 943, 1 or 11155111), from its chain spec.
     pub fn for_chain(chain_id: u64) -> Option<Self> {
         use reth_chainspec::EthereumHardforks;
-        use reth_pulsechain_forks::chainspec as cs;
-        let spec = match chain_id {
-            cs::PULSECHAIN_MAINNET_CHAIN_ID => cs::PULSECHAIN.clone(),
-            cs::PULSECHAIN_TESTNET_V4_CHAIN_ID => cs::PULSECHAIN_TESTNET_V4.clone(),
-            _ => return None,
-        };
+        let spec = crate::config::chain_spec(chain_id)?;
         Some(Self(Arc::new(move |ts| {
-            if spec.is_prague_active_at_timestamp(ts) {
+            if spec.is_amsterdam_active_at_timestamp(ts) {
+                Profile::Amsterdam
+            } else if spec.is_prague_active_at_timestamp(ts) {
                 Profile::Prague
             } else if spec.is_cancun_active_at_timestamp(ts) {
                 Profile::Cancun
@@ -257,6 +260,7 @@ pub fn parse_beacon_block(
         Profile::Shanghai => !has_blobs && !has_requests,
         Profile::Cancun => has_blobs && !has_requests,
         Profile::Prague => has_blobs && has_requests,
+        Profile::Amsterdam => return Err(PayloadError::UnsupportedFork),
     };
     if !ok {
         return Err(PayloadError::ForkMismatch);
@@ -451,7 +455,33 @@ mod tests {
                 PayloadError::ForkMismatch
             );
         }
-        assert!(ForkSchedule::for_chain(1).is_none());
+        assert!(ForkSchedule::for_chain(56).is_none());
+    }
+
+    /// Ethereum's schedules come from reth's chain specs: Cancun and Prague payloads read, Osaka
+    /// keeps the Prague payload, and Sepolia's Amsterdam (Gloas) payload refuses.
+    #[test]
+    fn ethereum_schedules_follow_the_chain_specs() {
+        // Mainnet: Shanghai 1681338455, Cancun 1710338135, Prague 1746612311, Osaka 1764798551.
+        let m = ForkSchedule::for_chain(1).unwrap();
+        assert_eq!(m.at(1_681_338_454), Profile::Paris);
+        assert_eq!(m.at(1_681_338_455), Profile::Shanghai);
+        assert_eq!(m.at(1_710_338_135), Profile::Cancun);
+        assert_eq!(m.at(1_746_612_311), Profile::Prague);
+        assert_eq!(m.at(1_764_798_551), Profile::Prague);
+        assert_eq!(m.at(u64::MAX), Profile::Prague);
+        // Sepolia: Prague 1741159776, Amsterdam 1791294816.
+        let s = ForkSchedule::for_chain(11_155_111).unwrap();
+        assert_eq!(s.at(1_741_159_776), Profile::Prague);
+        assert_eq!(s.at(1_791_294_815), Profile::Prague);
+        assert_eq!(s.at(1_791_294_816), Profile::Amsterdam);
+        let p = make(Fork::Prague, 5, B256::repeat_byte(1), B256::repeat_byte(2), "");
+        assert!(parse_beacon_block(&p.json, p.root, &forks(Fork::Prague)).is_ok());
+        let amsterdam = ForkSchedule::fixed(Profile::Amsterdam);
+        assert_eq!(
+            parse_beacon_block(&p.json, p.root, &amsterdam).unwrap_err(),
+            PayloadError::UnsupportedFork
+        );
     }
 
     #[test]

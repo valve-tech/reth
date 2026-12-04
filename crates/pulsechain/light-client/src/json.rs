@@ -6,8 +6,9 @@
 //! branch: [`LightClientStore`](crate::sync_committee::LightClientStore) does that.
 
 use crate::sync_committee::{
-    BeaconBlockHeader, ExecutionPayloadHeader, Gindices, LightClientBootstrap, LightClientHeader,
-    LightClientUpdate, Preset, SyncAggregate, SyncCommittee, EXECUTION_BRANCH_DEPTH,
+    BeaconBlockHeader, BlobGas, ExecutionPayloadHeader, Gindices, LightClientBootstrap,
+    LightClientHeader, LightClientUpdate, Preset, SyncAggregate, SyncCommittee,
+    EXECUTION_BRANCH_DEPTH,
 };
 use alloy_primitives::{hex, Address, Bloom, Bytes, FixedBytes, B256, U256};
 use reth_pulsechain_forks::network::{BeaconFork, PulsechainBeacon};
@@ -23,7 +24,7 @@ pub enum JsonError {
     /// The JSON is not what the beacon API sends.
     #[error("malformed light-client JSON")]
     Malformed,
-    /// Light-client data of a fork this crate has no light-client types for, such as Deneb.
+    /// Light-client data of a fork this crate has no light-client types for, such as Gloas.
     #[error("light-client data of an unsupported fork")]
     UnsupportedFork,
 }
@@ -296,6 +297,9 @@ fn fork_of_name(name: &str) -> Result<BeaconFork, JsonError> {
         "altair" => Ok(BeaconFork::Altair),
         "bellatrix" => Ok(BeaconFork::Bellatrix),
         "capella" => Ok(BeaconFork::Capella),
+        "deneb" => Ok(BeaconFork::Deneb),
+        "electra" => Ok(BeaconFork::Electra),
+        "fulu" => Ok(BeaconFork::Fulu),
         _ => Err(JsonError::UnsupportedFork),
     }
 }
@@ -306,7 +310,10 @@ const fn name_of_fork(fork: BeaconFork) -> Result<&'static str, JsonError> {
         BeaconFork::Altair => Ok("altair"),
         BeaconFork::Bellatrix => Ok("bellatrix"),
         BeaconFork::Capella => Ok("capella"),
-        BeaconFork::Phase0 => Err(JsonError::UnsupportedFork),
+        BeaconFork::Deneb => Ok("deneb"),
+        BeaconFork::Electra => Ok("electra"),
+        BeaconFork::Fulu => Ok("fulu"),
+        BeaconFork::Phase0 | BeaconFork::Gloas => Err(JsonError::UnsupportedFork),
     }
 }
 
@@ -343,6 +350,22 @@ mod decimal {
             .then(|| s.parse().ok())
             .flatten()
             .ok_or_else(|| D::Error::custom("not a decimal u64"))
+    }
+}
+
+/// An optional beacon API number: a decimal string, or absent.
+mod decimal_option {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(value: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(value) => decimal::serialize(value, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        decimal::deserialize(d).map(Some)
     }
 }
 
@@ -424,6 +447,12 @@ struct ExecutionJson {
     block_hash: B256,
     transactions_root: B256,
     withdrawals_root: B256,
+    /// Deneb on.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "decimal_option")]
+    blob_gas_used: Option<u64>,
+    /// Deneb on.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "decimal_option")]
+    excess_blob_gas: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -446,10 +475,13 @@ impl HeaderJson {
             state_root: b.state_root,
             body_root: b.body_root,
         };
-        if gindices(fork)?.execution_payload.is_none() {
+        let gindices = gindices(fork)?;
+        if gindices.execution_payload.is_none() {
             return Ok(Self { beacon, execution: None, execution_branch: None });
         }
         let e = &header.execution;
+        // A Deneb form has the two fields, zero for a header from before Deneb.
+        let blob_gas = gindices.blob_gas.then(|| e.blob_gas.unwrap_or_default());
         let execution = ExecutionJson {
             parent_hash: e.parent_hash,
             fee_recipient: e.fee_recipient,
@@ -466,6 +498,8 @@ impl HeaderJson {
             block_hash: e.block_hash,
             transactions_root: e.transactions_root,
             withdrawals_root: e.withdrawals_root,
+            blob_gas_used: blob_gas.map(|g| g.blob_gas_used),
+            excess_blob_gas: blob_gas.map(|g| g.excess_blob_gas),
         };
         Ok(Self {
             beacon,
@@ -484,8 +518,16 @@ impl HeaderJson {
             state_root: b.state_root,
             body_root: b.body_root,
         };
-        match (gindices(fork)?.execution_payload, self.execution, self.execution_branch) {
+        let gindices = gindices(fork)?;
+        match (gindices.execution_payload, self.execution, self.execution_branch) {
             (Some(_), Some(e), Some(nodes)) => {
+                let blob_gas = match (gindices.blob_gas, e.blob_gas_used, e.excess_blob_gas) {
+                    (true, Some(blob_gas_used), Some(excess_blob_gas)) => {
+                        Some(BlobGas { blob_gas_used, excess_blob_gas })
+                    }
+                    (false, None, None) => None,
+                    _ => return Err(JsonError::Malformed),
+                };
                 let execution_branch: [B256; EXECUTION_BRANCH_DEPTH] =
                     nodes.try_into().map_err(|_| JsonError::Malformed)?;
                 // `MAX_EXTRA_DATA_BYTES`, as the SSZ form limits it.
@@ -508,6 +550,7 @@ impl HeaderJson {
                     block_hash: e.block_hash,
                     transactions_root: e.transactions_root,
                     withdrawals_root: e.withdrawals_root,
+                    blob_gas,
                 };
                 Ok(LightClientHeader { beacon, execution, execution_branch })
             }

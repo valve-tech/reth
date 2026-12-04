@@ -934,7 +934,9 @@ mod tests {
         fake.serve_blocks(&chain);
         stalled.stall("/eth/v2/beacon/blocks/64");
         let mut pins = chain.pins;
-        pins.forks[3].epoch = 100;
+        let mut forks = pins.forks.to_vec();
+        forks[3].epoch = 100;
+        pins.forks = forks.leak();
         let beacons = Beacons::new(PRESET, pins, vec![fake.upstream(), stalled.upstream()]);
         assert_eq!(
             beacons.child_at_slot(64, chain.at(64).header().beacon.parent_root, |_| true).await,
@@ -951,7 +953,9 @@ mod tests {
         fake.serve_blocks(&chain);
         let empty = Fake::start(&chain.pins).await;
         let mut pins = chain.pins;
-        pins.forks[3].epoch = 100;
+        let mut forks = pins.forks.to_vec();
+        forks[3].epoch = 100;
+        pins.forks = forks.leak();
         let beacons = Beacons::new(PRESET, pins, vec![fake.upstream(), empty.upstream()]);
         assert_eq!(
             beacons.child_at_slot(64, chain.at(64).header().beacon.parent_root, |_| true).await,

@@ -1,6 +1,7 @@
 # reth-lite
 
-A small verifying PulseChain node for edge boxes. It has no chain database and no Engine API. It
+A small verifying node for edge boxes. It follows PulseChain (369 and 943) and Ethereum mainnet
+and Sepolia (1 and 11155111); see [Ethereum mainnet and Sepolia](#ethereum-mainnet-and-sepolia). It has no chain database and no Engine API. It
 takes the head from beacon REST APIs and, by default, has a static peer confirm it. It fetches
 state on demand over `snap/1` and answers a fixed JSON-RPC method list on loopback. It verifies
 state, code, bodies and receipts against the roots of that head (Merkle proofs, code hashes, body
@@ -40,7 +41,7 @@ trusted peer by its id and keeps it past the inbound limit.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--chain` | `369` | `369` or `943` |
+| `--chain` | `369` | `369` or `943` (PulseChain), `1` or `11155111` (Ethereum mainnet or Sepolia) |
 | `--datadir` | `reth-lite-data` | node key and the on-disk store; with `--head.verify=sync-committee` also `sync-committee.ssz`, the light-client store |
 | `--http.addr` / `--http.port` | `127.0.0.1` / `8545` | JSON-RPC; the address must be loopback or the node exits non-zero |
 | `--http.api` | `eth,net,web3` | namespaces the JSON-RPC port serves, read as reth's `--http.api`: `all`, `none` (or empty), or a comma separated list of `eth`, `net` and `web3`. A method of a namespace left out answers `-32601` `method not served`, as an unlisted one. reth's other modules (`admin`, `txpool`, `debug`, ...) do not exist here, and the node refuses to start when one is named |
@@ -49,7 +50,7 @@ trusted peer by its id and keeps it past the inbound limit.
 | `--beacon.url-file` | none | file with one beacon base URL per line, read in order; blank lines and `#` lines are skipped. Keeps a key out of the command line; use mode `600`. Exclusive with `--beacon.url` |
 | `--beacon.quorum` | a majority (more than half the URLs), or `1` with `--head.verify=sync-committee` | beacons that must agree on a head. Only a majority of the URLs tolerates a hostile minority; a smaller quorum lets that many sources set the head alone, and the node warns at start. With `--head.verify=quorum` and `--head.confirm=none`, a quorum of `1` leaves the first block unconfirmed: see `--head.confirm`. With `--head.verify=sync-committee` the node refuses a value above `1`: the committee's signature decides the head, so a quorum adds no check |
 | `--beacon.poll` | `10s` | poll interval when there is no event stream; at least `1s` |
-| `--finalized.url` | `https://checkpoint.pulsechain.com` on 369; none on 943 | finalized anchor source; on 943 the node refuses to start without it (or `--finalized.url-file`) |
+| `--finalized.url` | `https://checkpoint.pulsechain.com` on 369; `https://mainnet.checkpoint.sigp.io` on 1; `https://checkpoint-sync.sepolia.ethpandaops.io` on 11155111; none on 943 | finalized anchor source; on 943 the node refuses to start without it (or `--finalized.url-file`) |
 | `--finalized.url-file` | none | file holding the one finalized anchor URL; blank lines and `#` lines are skipped. Exclusive with `--finalized.url` |
 | `--finalized.recheck` | `10m` | maximum time between anchor checks; at least `30s` |
 | `--state.on-miss` | `fetch` | `error`, `error-and-warm` or `fetch` |
@@ -57,16 +58,16 @@ trusted peer by its id and keeps it past the inbound limit.
 | `--cache.size` | 25% of memory, `64MB` to `1GB` | in-memory verified cache. The memory found is the process's cgroup memory limit (on cgroup v2 the lower of `memory.max` and `memory.high`, systemd's `MemoryMax=` and `MemoryHigh=`), or physical RAM when no limit is set or the limit is above it; when neither can be read, the default is `1GB`. The fixed budgets are twice the held-body budget (see Notes), 32 MiB of receipts and 256 MiB for the runtime, the network and the EVM. The node counts the cache at its heap bound, 1.2 times the size. A size given here wins, but the node refuses to start when that bound plus the fixed budgets is more than the memory found. The default is cut to fit, so it can be below `64MB`; when the fixed budgets alone do not fit, the default is `0` and the node logs a warning, and only `0` is taken here. The limit counts each value plus 384 bytes of bookkeeping per entry, and the cache's heap stays within about 1.2 times this value, so a `1GB` cache takes at most about 1.2 GiB. `0` turns the memory cache off: every read goes to disk |
 | `--disk.limit` | `3GB` | disk limit for the state store (`<datadir>/store`); at least `16MB`. A bare number is bytes |
 | `--peer` | none | static `snap/1` peer enode, repeatable; always kept and tried before discovered peers. The peer must serve `snap/1` (pulse-reth needs `--pulsechain.snap1`). The node keeps a static peer that does not, and logs a warning when it does not answer the probe (see Notes). The host must be an IP address: a host name is refused. `--head.confirm=peer`, the default with `--head.verify=quorum`, needs at least one |
-| `--discovery` | `on` without `--peer`, `off` with `--peer` | `on` or `off`: discv4 and DNS discovery from the PulseChain boot nodes |
+| `--discovery` | `on` without `--peer`, `off` with `--peer` | `on` or `off`: discv4 and DNS discovery from the chain's boot nodes (PulseChain's, or reth's Ethereum lists) |
 | `--max-peers` | `8` | most discovered peers kept connected. Each static `--peer` has a slot of its own on top; while one is not connected, a discovered peer can take its slot |
 | `--head.confirm` | `peer` with `--head.verify=quorum`, `none` with `--head.verify=sync-committee` | `peer`: a static `--peer` must report a new head's hash before the node follows it, so `peer` needs a `--peer`, in either mode; `none`: the beacon quorum alone decides the head, or with `--head.verify=sync-committee` the committee's signature. With `none`, two starts have nothing but the anchor to confirm the first block, and the node seeds from the anchor alone: `--beacon.quorum 1` in quorum mode, and in sync-committee mode a bootstrap at the anchor's root (no pin, no `--checkpoint` and no saved store). It still starts, but it logs `UNCONFIRMED START` at warn level, logs `UNCONFIRMED SEED` with the block hash when it seeds, and sets `lite_unconfirmed_start` to 1. See the trust model |
 | `--head.verify` | `quorum` | `quorum`: `--beacon.quorum` sources choose the head; `sync-committee`: opt-in light-client verification (see `SYNC-COMMITTEE-DESIGN.md`). It needs a source with lighthouse-pulse `--light-client-server` and refuses to start without one. A head is then a block whose header the sync committee signed, and a verified finality update moves finality. The node keeps its light-client store in `<datadir>/sync-committee.ssz`. It writes the file atomically on a committee change or a finality move, at most once every 10 minutes. A restart uses the file when it is for this chain and its finalized header is at most 30 days old, the checkpoint's limit: the node then catches up with `light_client/updates` and does not bootstrap again. A damaged, stale or wrong-chain file is ignored with a warning, and the node bootstraps. After the seed an anchor that disagrees with the verified chain is logged and counted, and does not halt serving |
-| `--checkpoint` | the root pinned for 369 (slot 11289376); none on 943 | trusted finalized beacon block root (`0x` hex) that the first `--head.verify=sync-committee` bootstrap proves the first committee from. It wins over the pin, and a usable `sync-committee.ssz` wins over both. The node refuses a root or a pin whose block is more than 30 days old; the error says how to get a fresh one. Without a pin or this flag (943 today) the anchor's finalized root decides the first committee, and the node warns. With `--head.confirm=none` too, that is an unconfirmed start: see the trust model. Refused without `--head.verify=sync-committee` |
+| `--checkpoint` | the root pinned for 369 (slot 11289376); none on 943, 1 and 11155111 | trusted finalized beacon block root (`0x` hex) that the first `--head.verify=sync-committee` bootstrap proves the first committee from. It wins over the pin, and a usable `sync-committee.ssz` wins over both. The node refuses a root or a pin whose block is more than 30 days old; the error says how to get a fresh one. Without a pin or this flag (943 today) the anchor's finalized root decides the first committee, and the node warns. With `--head.confirm=none` too, that is an unconfirmed start: see the trust model. Refused without `--head.verify=sync-committee` |
 | `--head.max-age` | `60s` | latest and state reads answer `-32000` `head is stale` when the head is older than this, or has not moved for this long; at least `20s`, and the node warns when it is not above one slot (`10s`) plus `--beacon.poll`, or two slots with `--head.verify=sync-committee` |
 | `--snap.probe-timeout` | `3s` | how long a newly connected `snap/1` peer has to answer its first request, a probe that an honest server answers at once (see Notes). A discovered peer that answers neither the probe nor any other request in this time loses its session; a static `--peer` is kept, with a warning. Above `0` |
 | `--upstream.url` | none | JSON-RPC URL of an upstream state source, repeatable. Opt-in. The node fetches state from it with batched `eth_getProof` and `eth_getCode` at the block named by hash, and verifies every answer against that block's state root, as it does a peer's: see "Upstream state sources" below. The whole URL is a secret, as `--beacon.url`'s: logs and errors show only the scheme and the host. A URL with a fragment is refused |
 | `--upstream.url-file` | none | file with one upstream URL per line, read in order; blank lines and `#` lines are skipped. Keeps a key out of the command line; use mode `600`. Exclusive with `--upstream.url` |
-| `--upstream.mode` | `fallback` with an upstream URL | `fallback`: state comes from peers, and from the upstreams when no state peer is connected or the peers do not serve it; `only`: from the upstreams alone. Refused without an upstream URL. Receipts always come from peers |
+| `--upstream.mode` | `fallback` with an upstream URL on 369 and 943; `only` on 1 and 11155111 | `fallback`: state comes from peers, and from the upstreams when no state peer is connected or the peers do not serve it; `only`: from the upstreams alone. Refused without an upstream URL. Receipts always come from peers |
 | `--rpc.evmtimeout` | `5s` | EVM time limit of one `eth_call` or `eth_estimateGas`; `0` sets no limit. The text and the default are as geth's `--rpc.evmtimeout` for `eth_call`. The limit on `eth_estimateGas` is reth-lite's: geth bounds an estimate by the gas cap only. It covers the EVM time of one run over the state held, not the state fetches between runs, and for `eth_estimateGas` the whole search |
 
 Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same parser. Durations take the forms of pulse-reth's humantime flags, such as `--engine.state-root-task-timeout`:
@@ -236,8 +237,10 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   * `block is not canonical`: a block given by hash with EIP-1898 `requireCanonical: true` is
     held but not on the followed chain.
   * `invalid transaction: <reason>`: the raw transaction does not decode.
-  * `transaction type not supported`: a blob (EIP-4844) or set-code (EIP-7702) transaction,
-    which the chain does not schedule, as geth answers it.
+  * `transaction type not supported`: a blob (EIP-4844) transaction, or on PulseChain a set-code
+    (EIP-7702) transaction, which the chain does not schedule, as geth answers it. On Ethereum a
+    blob transaction is refused too: peers take it only with its blobs, which the node does not
+    relay.
   * `only replay-protected (EIP-155) transactions allowed over RPC`: a transaction that names
     no chain, as geth answers it by default.
   * `invalid chain id for signer: have N, want M`: a transaction signed for another chain.
@@ -302,6 +305,64 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   key can take several trie nodes. `lite_rounds_exhausted_total{method}` counts the requests that
   still missed state after the round limit, 40 runs. The node's own state probe counts in none.
   In `error` and `error-and-warm` modes a request with misses makes one run and fetches nothing.
+
+## Ethereum mainnet and Sepolia
+
+The node follows Ethereum with the same code as PulseChain. These things differ:
+
+* **Head.** Use `--head.verify=sync-committee`. Ethereum has many independent beacon providers, and
+  the sync committee's signature decides the head, so one honest source is enough. The node knows
+  each fork from Altair to Fulu, and Gloas only to refuse it (see below).
+* **Beacon sources.** A source must serve `/eth/v1/beacon/light_client/bootstrap/{root}`,
+  `/updates`, `/finality_update` and `/optimistic_update`, and `/eth/v2/beacon/blocks/{id}`.
+  Lighthouse serves the light-client routes only with `--light-client-server`; Lodestar, Nimbus
+  and Teku serve them by default. On 2026-12-04 these public sources answered them with no key:
+  `https://ethereum-beacon-api.publicnode.com` and `https://lodestar-mainnet.chainsafe.io` on 1,
+  `https://lodestar-sepolia.chainsafe.io` on 11155111. Checkpointz servers
+  (`mainnet.checkpoint.sigp.io`, `sync-mainnet.beaconcha.in`) do not; they serve as the anchor.
+* **Anchor.** The built-in anchor is a Checkpointz server: Sigma Prime's on 1, ethPandaOps' on
+  11155111.
+* **Checkpoint.** No pin ships for Ethereum. Give `--checkpoint`, a finalized root that two
+  independent sources agree on, or `scripts/checkpoint-root.sh` checks:
+
+  ```
+  curl -s https://mainnet.checkpoint.sigp.io/eth/v1/beacon/blocks/finalized/root
+  curl -s https://ethereum-beacon-api.publicnode.com/eth/v1/beacon/blocks/finalized/root
+  ```
+
+  Without it the anchor's finalized root decides the first committee, and the node warns.
+* **State.** Give an `--upstream.url` that answers `eth_getProof` at a recent block. The mode is then
+  `only` by default. Ethereum peers serve little `snap/1` state: geth serves it for about the
+  newest 128 blocks, and reth and most other clients serve none. So peers would miss most reads,
+  and each miss waits for a peer timeout first. `--upstream.mode=fallback` still works. Without an
+  upstream the node starts, warns, and reads only what peers serve. Receipts still come from
+  `eth/68` peers through discovery. `https://eth.drpc.org` answered `eth_getProof` with no key on
+  2026-12-04; `ethereum-rpc.publicnode.com` refuses it.
+* **EVM.** The chain spec is reth's own (`MAINNET`, `SEPOLIA`), so calls run under every fork up to
+  Osaka (CLZ, the new MODEXP and P256VERIFY costs) and its blob-parameter forks.
+* **Fees.** `eth_maxPriorityFeePerGas` runs geth's oracle over the held blocks: the 3 lowest tips
+  of at least 2 wei in each of the last 20 blocks, the 60th percentile, at most 500 gwei.
+* **Sepolia and Gloas.** Sepolia runs Gloas (ePBS, EIP-7732) from epoch 353024 (2026-10-06). A
+  Gloas beacon block carries no execution payload, and the light-client header proves only a block
+  hash. The node does not read either yet, so on 11155111 it refuses to start, and names the fork.
+  Mainnet schedules no Gloas.
+
+Mainnet:
+
+```
+reth-lite --chain=1 --datadir=/var/lib/reth-lite-1 --head.verify=sync-committee \
+  --beacon.url=https://ethereum-beacon-api.publicnode.com \
+  --beacon.url=https://lodestar-mainnet.chainsafe.io \
+  --checkpoint=0x<finalized root> --upstream.url-file=/etc/reth-lite/upstream-urls
+```
+
+Sepolia (it refuses to start while the chain runs Gloas):
+
+```
+reth-lite --chain=11155111 --datadir=/var/lib/reth-lite-11155111 --head.verify=sync-committee \
+  --beacon.url=https://lodestar-sepolia.chainsafe.io \
+  --checkpoint=0x<finalized root> --upstream.url-file=/etc/reth-lite/upstream-urls
+```
 
 ## Upstream state sources
 

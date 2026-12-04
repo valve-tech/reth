@@ -198,6 +198,8 @@ impl LightClientBlock {
             block_hash: B256::from_slice(payload[12]),
             transactions_root: payload_roots[payload_field::TRANSACTIONS],
             withdrawals_root: payload_roots[14],
+            // A Capella payload: the server derives `PulseChain` blocks only.
+            blob_gas: None,
         };
         let header = LightClientHeader {
             beacon: BeaconBlockHeader {
@@ -454,7 +456,7 @@ mod tests {
     use crate::{
         json::{bootstrap_json, parse_bootstrap, parse_update, update_json, UpdateKind},
         sync_committee::{
-            test_utils::{hash, repeated_committee, Real369},
+            test_utils::{change_forks, hash, repeated_committee, Real369},
             LightClientStore, SyncCommitteeError,
         },
     };
@@ -501,8 +503,7 @@ mod tests {
     /// The real block's slot is before Capella under pins that schedule Capella later.
     #[test]
     fn a_block_before_capella_is_refused() {
-        let mut pins = pins_369();
-        pins.forks[3].epoch = u64::MAX;
+        let pins = change_forks(pins_369(), |f| f[3].epoch = u64::MAX);
         assert_eq!(
             LightClientBlock::from_ssz_bytes(REAL_369_BLOCK, Preset::PULSECHAIN, &pins),
             Err(DeriveError::UnsupportedFork { slot: 11_167_808, fork: BeaconFork::Bellatrix })
@@ -867,8 +868,7 @@ mod tests {
     /// A synthetic block whose slot the pins put before Capella.
     #[test]
     fn a_synthetic_block_before_capella_is_refused() {
-        let mut beacon = pins();
-        beacon.forks[3].epoch = PRESET.epoch_at_slot(SLOT_H) + 1;
+        let beacon = change_forks(pins(), |f| f[3].epoch = PRESET.epoch_at_slot(SLOT_H) + 1);
         let bytes = block_ssz(SLOT_H, B256::ZERO, B256::ZERO, &unsigned());
         assert_eq!(
             LightClientBlock::from_ssz_bytes(&bytes, PRESET, &beacon),
@@ -880,8 +880,7 @@ mod tests {
     #[test]
     fn a_state_at_an_unknown_fork_is_refused() {
         let chain = chain();
-        let mut beacon = pins();
-        beacon.forks[3].version = [4, 0, 0, 1];
+        let beacon = change_forks(pins(), |f| f[3].version = [4, 0, 0, 1]);
         assert_eq!(
             CheckedState::new(PRESET, &beacon, &chain.f, &chain.state_f).unwrap_err(),
             DeriveError::UnknownStateFork { version: [3, 0, 0, 1], pinned: [4, 0, 0, 1] }

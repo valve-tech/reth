@@ -131,7 +131,7 @@ impl std::fmt::Debug for ExecCtx {
 }
 
 impl ExecCtx {
-    /// A context for chain `chain_id` (369 or 943).
+    /// A context for chain `chain_id` (369, 943, 1 or 11155111).
     pub fn new(
         chain_id: u64,
         store: Arc<dyn NodeStore>,
@@ -140,15 +140,7 @@ impl ExecCtx {
         mode: OnMiss,
         max_rounds: u32,
     ) -> Option<Self> {
-        let spec = match chain_id {
-            reth_pulsechain_forks::chainspec::PULSECHAIN_MAINNET_CHAIN_ID => {
-                reth_pulsechain_forks::chainspec::PULSECHAIN.clone()
-            }
-            reth_pulsechain_forks::chainspec::PULSECHAIN_TESTNET_V4_CHAIN_ID => {
-                reth_pulsechain_forks::chainspec::PULSECHAIN_TESTNET_V4.clone()
-            }
-            _ => return None,
-        };
+        let spec = crate::config::chain_spec(chain_id)?;
         Some(Self {
             evm: EthEvmConfig::new(spec),
             chain_id,
@@ -1371,17 +1363,50 @@ mod tests {
         panic!("the call never converged");
     }
 
+    /// Chain 1 runs Osaka from 1764798551: CLZ (EIP-7939) counts the leading zero bits, and the
+    /// same code is an invalid opcode one second before.
+    #[tokio::test]
+    async fn mainnet_runs_the_osaka_clz_opcode_from_its_timestamp() {
+        const CLZ: Address = Address::repeat_byte(0xc1);
+        // PUSH1 1 CLZ PUSH1 0 MSTORE PUSH1 0x20 PUSH1 0 RETURN
+        let code = vec![0x60, 1, 0x1e, 0x60, 0, 0x52, 0x60, 0x20, 0x60, 0, 0xf3];
+        let w = Arc::new(world(&[(CLZ, Acct { code, ..Default::default() })]));
+        let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 24));
+        let honest = Arc::new(Honest::new(w.clone(), store.clone()));
+        let ctx = ExecCtx::new(1, store, Arc::new(|_| None), honest, OnMiss::Fetch, 40).unwrap();
+        let at = |timestamp| Header {
+            number: 23_935_694,
+            timestamp,
+            gas_limit: 60_000_000,
+            base_fee_per_gas: Some(1_000),
+            state_root: w.root,
+            excess_blob_gas: Some(0),
+            blob_gas_used: Some(0),
+            withdrawals_root: Some(alloy_consensus::constants::EMPTY_WITHDRAWALS),
+            parent_beacon_block_root: Some(B256::ZERO),
+            requests_hash: Some(alloy_eips::eip7685::EMPTY_REQUESTS_HASH),
+            ..Default::default()
+        };
+        let out = eth_call(&ctx, call_to(CLZ), &at(1_764_798_551)).await.unwrap();
+        assert_eq!(out, CallOutcome::Success(Bytes::from(U256::from(255).to_be_bytes::<32>())));
+        let before = eth_call(&ctx, call_to(CLZ), &at(1_764_798_550)).await;
+        assert!(
+            matches!(&before, Err(CallError::Halted(h)) if h == "invalid opcode"),
+            "{before:?}"
+        );
+    }
+
     #[test]
-    fn a_context_exists_only_for_pulsechain() {
+    fn a_context_exists_only_for_the_followed_chains() {
         let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 10));
         let honest = Arc::new(Honest::new(Arc::new(world(&[])), store.clone()));
         let new = |id| {
             ExecCtx::new(id, store.clone(), Arc::new(|_| None), honest.clone(), OnMiss::Fetch, 4)
         };
-        for id in [1, 5, 942, 944] {
+        for id in [5, 56, 942, 944, 17000] {
             assert!(new(id).is_none(), "{id}");
         }
-        for id in [369, 943] {
+        for id in [369, 943, 1, 11_155_111] {
             let ctx = new(id).unwrap();
             assert_eq!((ctx.chain_id, ctx.evm.chain_spec().chain.id()), (id, id));
         }

@@ -8,6 +8,10 @@
 //! least 3, at most 1,000). It answers the 60th percentile of all samples, capped at 1 PLS. With
 //! no sample it keeps its last answer.
 //!
+//! On Ethereum (1 and 11155111) the oracle is geth's instead ([`Rules::Geth`]): per block the 3
+//! lowest tips of at least 2 wei whose sender is not the coinbase, the block's place taken by the
+//! last answer when it has none, the 60th percentile capped at 500 gwei.
+//!
 //! The same module keeps which transactions erigon's `eth_feeHistory` rewards read on 369: those
 //! with a known sender that is not the coinbase and that are no self-transfer, with no ignore
 //! price ([`BlockTips::kept`]).
@@ -49,6 +53,34 @@ pub(super) const CACHED_BLOCKS: usize = 64;
 /// The blocks outside the window whose tips a fee history keeps: one fee history's worth.
 pub(super) const OTHER_BLOCKS: usize = 32;
 
+/// geth's `IgnorePrice`: tips under 2 wei are ignored.
+const GETH_IGNORE_PRICE: u128 = 2;
+/// geth's `sampleNumber`: the lowest 3 tips of each block.
+const GETH_SAMPLES: usize = 3;
+/// geth's `DefaultMaxPrice`: 500 gwei.
+const GETH_MAX_PRICE: u128 = 500 * GWEI;
+/// geth's first answer, its default miner tip: 0.001 gwei.
+const GETH_INITIAL_TIP: u128 = GWEI / 1000;
+
+/// Whose gas price oracle the node runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Rules {
+    /// erigon-pulse's, as rpc.pulsechain.com answers on 369.
+    Erigon,
+    /// geth's default, on Ethereum.
+    Geth,
+}
+
+impl Rules {
+    /// The highest answer.
+    const fn max_price(self) -> u128 {
+        match self {
+            Self::Erigon => MAX_PRICE,
+            Self::Geth => GETH_MAX_PRICE,
+        }
+    }
+}
+
 /// One transaction as erigon's oracle reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct TxTip {
@@ -89,13 +121,30 @@ pub(super) fn block_samples(txs: impl IntoIterator<Item = TxTip>, coinbase: Addr
     tips
 }
 
-/// The answer over `samples`, or `last` when there is none.
-pub(super) fn answer(mut samples: Vec<u128>, last: u128) -> u128 {
+/// One block's samples as geth's `getBlockValues` takes them: the [`GETH_SAMPLES`] lowest tips of
+/// at least [`GETH_IGNORE_PRICE`] whose sender is known and is not the coinbase, sorted ascending.
+pub(super) fn geth_block_samples(
+    txs: impl IntoIterator<Item = TxTip>,
+    coinbase: Address,
+) -> Vec<u128> {
+    let mut tips: Vec<u128> = txs
+        .into_iter()
+        .filter(|tx| tx.tip >= GETH_IGNORE_PRICE && tx.sender.is_some_and(|s| s != coinbase))
+        .map(|tx| tx.tip)
+        .collect();
+    tips.sort_unstable();
+    tips.truncate(GETH_SAMPLES);
+    tips
+}
+
+/// The answer over `samples`, or `last` when there is none, capped by `rules`.
+pub(super) fn answer(mut samples: Vec<u128>, last: u128, rules: Rules) -> u128 {
+    let max = rules.max_price();
     if samples.is_empty() {
-        return last.min(MAX_PRICE)
+        return last.min(max)
     }
     samples.sort_unstable();
-    samples[(samples.len() - 1) * PERCENTILE / 100].min(MAX_PRICE)
+    samples[(samples.len() - 1) * PERCENTILE / 100].min(max)
 }
 
 /// erigon's `eth_feeHistory` rewards at `percentiles`, from each transaction's tip, gas used and
@@ -136,9 +185,9 @@ pub(super) struct BlockTips {
     pub(super) kept: Box<[bool]>,
 }
 
-/// What the oracle keeps of `b`. It recovers each sender of `b`: the caller runs it off the
-/// async workers, and with no lock held.
-pub(super) fn block_tips(b: &HeldBlock) -> BlockTips {
+/// What the oracle of `rules` keeps of `b`. It recovers each sender of `b`: the caller runs it
+/// off the async workers, and with no lock held.
+pub(super) fn block_tips(b: &HeldBlock, rules: Rules) -> BlockTips {
     let base_fee = b.header.base_fee_per_gas;
     let txs: Vec<TxTip> = b
         .body
@@ -153,7 +202,11 @@ pub(super) fn block_tips(b: &HeldBlock) -> BlockTips {
     let coinbase = b.header.beneficiary;
     BlockTips {
         kept: txs.iter().map(|tx| keeps(tx, coinbase)).collect(),
-        samples: block_samples(txs, coinbase).into(),
+        samples: match rules {
+            Rules::Erigon => block_samples(txs, coinbase),
+            Rules::Geth => geth_block_samples(txs, coinbase),
+        }
+        .into(),
     }
 }
 
@@ -218,21 +271,33 @@ pub(super) struct TipOracle {
     computing: tokio::sync::Mutex<()>,
     /// The senders recovered so far.
     pub(super) recovered: AtomicU64,
+    /// Whose oracle this is.
+    pub(super) rules: Rules,
 }
 
 impl Default for TipOracle {
     fn default() -> Self {
-        Self {
-            window: Mutex::new(BlockCache::new(CACHED_BLOCKS)),
-            others: Mutex::new(BlockCache::new(OTHER_BLOCKS)),
-            last: Mutex::new((B256::ZERO, INITIAL_TIP)),
-            computing: tokio::sync::Mutex::new(()),
-            recovered: AtomicU64::new(0),
-        }
+        Self::new(Rules::Erigon)
     }
 }
 
 impl TipOracle {
+    /// An oracle that runs `rules`, before its first sample.
+    pub(super) fn new(rules: Rules) -> Self {
+        let initial = match rules {
+            Rules::Erigon => INITIAL_TIP,
+            Rules::Geth => GETH_INITIAL_TIP,
+        };
+        Self {
+            window: Mutex::new(BlockCache::new(CACHED_BLOCKS)),
+            others: Mutex::new(BlockCache::new(OTHER_BLOCKS)),
+            last: Mutex::new((B256::ZERO, initial)),
+            computing: tokio::sync::Mutex::new(()),
+            recovered: AtomicU64::new(0),
+            rules,
+        }
+    }
+
     /// The answer at `head`, if the oracle has it.
     pub(super) fn answered(&self, head: &B256) -> Option<u128> {
         let last = self.last.lock();
@@ -260,18 +325,24 @@ impl TipOracle {
     }
 
     /// The tip at `head` over `blocks`, its [`window`], whose tips are cached: computes and
-    /// stores the answer. A block that is no longer cached gives no sample.
+    /// stores the answer. A block that is no longer cached gives no sample. Under geth's rules a
+    /// cached block with no sample gives the last answer, as geth samples an empty block.
+    // shortcut: geth also walks past the 20 blocks (to 40) while blocks give one sample or none;
+    // this walks only the held window, upgrade if answers must match geth's exactly.
     pub(super) fn answer_over(&self, head: &B256, blocks: &[HeldBlock]) -> u128 {
+        let mut last = self.last.lock();
         let samples: Vec<u128> = {
             let window = self.window.lock();
             blocks
                 .iter()
                 .filter_map(|b| window.get(&b.hash))
-                .flat_map(|t| t.samples.to_vec())
+                .flat_map(|t| match (self.rules, t.samples.is_empty()) {
+                    (Rules::Geth, true) => vec![last.1],
+                    _ => t.samples.to_vec(),
+                })
                 .collect()
         };
-        let mut last = self.last.lock();
-        let price = answer(samples, last.1);
+        let price = answer(samples, last.1, self.rules);
         *last = (*head, price);
         price
     }
@@ -311,6 +382,25 @@ mod tests {
         TxTip { tip, sender: Some(Address::repeat_byte(sender)), to: to.map(Address::repeat_byte) }
     }
 
+    /// geth keeps the 3 lowest tips of at least 2 wei not from the coinbase, self-transfers
+    /// included, and caps its answer at 500 gwei.
+    #[test]
+    fn geth_rules_sample_the_three_lowest_tips() {
+        let txs = vec![
+            tx(9, 1, Some(2)),
+            tx(1, 3, Some(4)),
+            TxTip { tip: 2, sender: Some(COINBASE), to: None },
+            tx(5, 5, Some(5)),
+            TxTip { tip: 3, sender: None, to: None },
+            tx(7, 6, None),
+            tx(8, 7, None),
+        ];
+        assert_eq!(geth_block_samples(txs, COINBASE), [5, 7, 8]);
+        assert_eq!(answer(vec![600 * GWEI], 9, Rules::Geth), GETH_MAX_PRICE);
+        assert_eq!(answer(Vec::new(), 9, Rules::Geth), 9);
+        assert_eq!(TipOracle::new(Rules::Geth).last.lock().1, GWEI / 1000);
+    }
+
     #[test]
     fn each_erigon_filter_drops_its_transactions() {
         let txs = vec![
@@ -342,9 +432,9 @@ mod tests {
 
     #[test]
     fn the_answer_is_the_60th_percentile_capped_at_1_pls() {
-        assert_eq!(answer(vec![5, 1, 4, 2, 3], 9), 3);
-        assert_eq!(answer(Vec::new(), 9), 9);
-        assert_eq!(answer(vec![3 * MAX_PRICE], 9), MAX_PRICE);
+        assert_eq!(answer(vec![5, 1, 4, 2, 3], 9, Rules::Erigon), 3);
+        assert_eq!(answer(Vec::new(), 9, Rules::Erigon), 9);
+        assert_eq!(answer(vec![3 * MAX_PRICE], 9, Rules::Erigon), MAX_PRICE);
     }
 
     /// One capture from rpc.pulsechain.com, shared with pulse-reth's oracle tests.
@@ -416,7 +506,7 @@ mod tests {
                 })
                 .collect();
             assert_eq!(
-                U256::from(answer(samples, 0)),
+                U256::from(answer(samples, 0, Rules::Erigon)),
                 capture.max_priority_fee_per_gas,
                 "{}",
                 path.display()

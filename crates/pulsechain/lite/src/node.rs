@@ -166,9 +166,8 @@ fn network_runtime() -> Result<reth_tasks::Runtime, reth_tasks::RuntimeBuildErro
 async fn start_sync_committee(
     cfg: &LiteConfig,
 ) -> Result<(SyncCommitteeStart, SyncCommitteeFile), Box<dyn std::error::Error + Send + Sync>> {
-    let network = reth_pulsechain_forks::network::pulsechain_network(cfg.chain_id).ok_or(
-        "--head.verify=sync-committee needs a PulseChain network with pinned beacon values",
-    )?;
+    let network = reth_pulsechain_forks::network::beacon_network(cfg.chain_id)
+        .ok_or("--head.verify=sync-committee needs a network with pinned beacon values")?;
     let now = std::time::SystemTime::now();
     let file = SyncCommitteeFile::new(&cfg.datadir, cfg.chain_id);
     let saved = match file.load(Preset::PULSECHAIN, network.beacon, now) {
@@ -286,6 +285,32 @@ fn state_fetcher(
     }
 }
 
+/// Refuses to start on a chain whose beacon chain runs, at `now`, a fork whose blocks the node
+/// does not read: Gloas, where the beacon block no longer carries the execution payload. Sepolia
+/// runs it from epoch 353024 (2026-10-06); no other chain the node follows schedules it.
+fn refuse_unreadable_fork(
+    chain_id: u64,
+    now: std::time::SystemTime,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    use reth_pulsechain_forks::network::BeaconFork;
+    let Some(network) = reth_pulsechain_forks::network::beacon_network(chain_id) else {
+        return Ok(());
+    };
+    let beacon = network.beacon;
+    let secs = now.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+    let epoch = secs.saturating_sub(beacon.genesis_time) / beacon.seconds_per_slot / 32;
+    let fork = beacon.fork_at_epoch(epoch);
+    if fork.fork >= BeaconFork::Gloas {
+        return Err(format!(
+            "chain {chain_id} runs {:?} since epoch {}: its beacon blocks carry no execution \
+             payload, and this reth-lite does not read the payload envelopes yet",
+            fork.fork, fork.epoch
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Runs the node until the first message on `signals`, or until its sender is gone, then saves
 /// the memory cache to disk. A second message, or [`FLUSH_DEADLINE`], stops the save.
 pub async fn run(
@@ -293,6 +318,7 @@ pub async fn run(
     metrics: LiteMetrics,
     mut signals: tokio::sync::mpsc::Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    refuse_unreadable_fork(cfg.chain_id, std::time::SystemTime::now())?;
     // Bind first: requests wait in the backlog while the rest starts.
     let listener = tokio::net::TcpListener::bind(cfg.rpc_addr).await?;
     // Owner-only: it holds the node key and the store. An existing directory keeps its mode.
@@ -498,6 +524,21 @@ pub fn init_logging() {
 
 #[cfg(test)]
 mod tests {
+    /// Sepolia runs Gloas from epoch 353024: the node refuses to start there, and starts on a
+    /// chain that has not reached it.
+    #[test]
+    fn a_chain_past_gloas_refuses_to_start() {
+        use std::time::{Duration, UNIX_EPOCH};
+        // Sepolia genesis 1655733600, 12 s slots, 32-slot epochs.
+        let gloas = UNIX_EPOCH + Duration::from_secs(1_655_733_600 + 353_024 * 32 * 12);
+        let err = super::refuse_unreadable_fork(11_155_111, gloas).unwrap_err().to_string();
+        assert!(err.contains("Gloas") && err.contains("353024"), "{err}");
+        assert!(super::refuse_unreadable_fork(11_155_111, gloas - Duration::from_secs(1)).is_ok());
+        for chain in [1, 369, 943] {
+            assert!(super::refuse_unreadable_fork(chain, gloas).is_ok());
+        }
+    }
+
     use super::*;
     use crate::{
         fake_beacon::Fake,

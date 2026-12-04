@@ -30,9 +30,6 @@ pub const REFRESH_HINT: &str = "crates/pulsechain/lite/scripts/checkpoint-root.s
                                 <check-url> in the reth source prints a recent finalized root \
                                 and checks it against a second source";
 
-/// `SECONDS_PER_SLOT` on every `PulseChain` network.
-const SECONDS_PER_SLOT: u64 = 10;
-
 /// A finalized beacon block root that a first store trusts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checkpoint {
@@ -55,7 +52,7 @@ impl Checkpoint {
 /// Returns the age in days, rounded up, of the block at `slot` on the chain of `pins` when it is
 /// older than [`MAX_CHECKPOINT_AGE`] at `now`, and `None` when it is not.
 pub fn stale_days(slot: u64, pins: &PulsechainBeacon, now: SystemTime) -> Option<u64> {
-    let start = pins.genesis_time.saturating_add(slot.saturating_mul(SECONDS_PER_SLOT));
+    let start = pins.genesis_time.saturating_add(slot.saturating_mul(pins.seconds_per_slot));
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let age_secs = now.saturating_sub(start);
     // Rounded up, so a refusal never names an age at the limit.

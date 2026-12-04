@@ -522,7 +522,7 @@ fn preferred_peers(statics: &HashSet<PeerId>, mut connected: Vec<PeerId>) -> Vec
 /// What the network is started with.
 #[derive(Debug, Clone)]
 pub struct NetOptions {
-    /// Chain id: 369 or 943 (anything else is the testnet).
+    /// Chain id: 369, 943, 1 or 11155111 (anything else is the `PulseChain` testnet).
     pub chain_id: u64,
     /// The node key.
     pub key: reth_network::config::SecretKey,
@@ -532,7 +532,7 @@ pub struct NetOptions {
     pub discovery: bool,
     /// Most discovered peers kept connected, plus one per static peer that is not connected.
     pub max_peers: usize,
-    /// Boot nodes; `None` is the chain's own list from the `PulseChain` chain spec.
+    /// Boot nodes; `None` is the chain's own list: `PulseChain`'s, or reth's Ethereum ones.
     pub bootnodes: Option<Vec<NodeRecord>>,
     /// Most inbound connections: 0 in a real run, since this node serves nothing.
     pub max_inbound: usize,
@@ -719,8 +719,11 @@ impl LiteNetwork {
         use reth_pulsechain_forks::chainspec as spec;
 
         let mainnet = opts.chain_id == spec::PULSECHAIN_MAINNET_CHAIN_ID;
-        let chain =
-            if mainnet { spec::PULSECHAIN.clone() } else { spec::PULSECHAIN_TESTNET_V4.clone() };
+        let ethereum = crate::config::is_ethereum(opts.chain_id);
+        let chain = match crate::config::chain_spec(opts.chain_id) {
+            Some(chain) if mainnet || ethereum => chain,
+            _ => spec::PULSECHAIN_TESTNET_V4.clone(),
+        };
         // Present the chain's current fork id: a stale head would advertise the genesis one.
         let head = Head {
             number: u64::MAX,
@@ -764,12 +767,15 @@ impl LiteNetwork {
         // node. hickory cannot parse a scoped nameserver such as `fe80::1%en0`, so run without it.
         let dns = opts.dns && dns_resolver_usable();
         if opts.discovery {
-            let boot = opts.bootnodes.unwrap_or_else(|| {
-                if mainnet {
-                    spec::pulsechain_nodes()
-                } else {
-                    spec::pulsechain_testnet_v4_nodes()
+            let boot = opts.bootnodes.unwrap_or_else(|| match opts.chain_id {
+                reth_pulsechain_forks::network::ETHEREUM_MAINNET_CHAIN_ID => {
+                    reth_network_peers::mainnet_nodes()
                 }
+                reth_pulsechain_forks::network::SEPOLIA_CHAIN_ID => {
+                    reth_network_peers::sepolia_nodes()
+                }
+                _ if mainnet => spec::pulsechain_nodes(),
+                _ => spec::pulsechain_testnet_v4_nodes(),
             });
             builder = builder.discovery_port(0).boot_nodes(boot);
             if let Some(every) = opts.discovery_interval {
@@ -784,7 +790,8 @@ impl LiteNetwork {
             builder = builder.disable_discovery();
         }
         let mut net_cfg = builder.build_with_noop_provider(chain);
-        if opts.discovery && dns {
+        // reth adds an Ethereum chain's own `enrtree://` list when it builds the config.
+        if opts.discovery && dns && !ethereum {
             let link = if mainnet {
                 spec::PULSECHAIN_DNS_NETWORK
             } else {

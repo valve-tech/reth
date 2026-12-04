@@ -1,8 +1,9 @@
-//! The light-client sync protocol's Capella types, Merkle checks and store, with no I/O.
+//! The light-client sync protocol's types, Merkle checks and store, with no I/O.
 //!
-//! This module follows the consensus specs' `altair/light-client/sync-protocol.md` and
-//! `capella/light-client/sync-protocol.md`. It takes the preset and the fork schedule as
-//! parameters, so the spec tests run against the same code as `PulseChain`.
+//! This module follows the consensus specs' `light-client/sync-protocol.md` of Altair, Capella,
+//! Deneb and Electra (Fulu keeps Electra's light-client types). It takes the preset and the fork
+//! schedule as parameters, so the spec tests run against the same code as `PulseChain` and
+//! Ethereum.
 
 use crate::ssz_merkle::container_root;
 use alloy_primitives::{Address, Bloom, Bytes, FixedBytes, B256, U256};
@@ -114,6 +115,8 @@ pub struct Gindices {
     /// `EXECUTION_PAYLOAD_GINDEX`: `execution_payload` in the `BeaconBlockBody`. It is `None`
     /// before Capella, whose light-client headers have no execution part.
     pub execution_payload: Option<u64>,
+    /// Whether the execution payload header has Deneb's `blob_gas_used` and `excess_blob_gas`.
+    pub blob_gas: bool,
 }
 
 impl Gindices {
@@ -123,20 +126,36 @@ impl Gindices {
         current_sync_committee: 54,
         next_sync_committee: 55,
         execution_payload: None,
+        blob_gas: false,
     };
 
     /// The Capella indices.
     const CAPELLA: Self = Self { execution_payload: Some(25), ..Self::ALTAIR };
 
+    /// The Deneb indices: Capella's, with the Deneb execution payload header.
+    const DENEB: Self = Self { blob_gas: true, ..Self::CAPELLA };
+
+    /// The Electra indices. The `BeaconState` has more than 32 fields, so the state branches are
+    /// one level deeper. Fulu keeps them.
+    const ELECTRA: Self = Self {
+        finalized_root: 169,
+        current_sync_committee: 86,
+        next_sync_committee: 87,
+        ..Self::DENEB
+    };
+
     /// Returns the indices for a light-client header at `fork`, or `None` for `Phase0`, which
-    /// has no sync committee.
+    /// has no sync committee, and for Gloas, which the crate does not read.
     ///
     /// A new fork in [`BeaconFork`] does not compile here until it gets its own entry.
     pub const fn for_fork(fork: BeaconFork) -> Option<Self> {
         match fork {
-            BeaconFork::Phase0 => None,
+            // Gloas replaces the execution part of a header with its block hash.
+            BeaconFork::Phase0 | BeaconFork::Gloas => None,
             BeaconFork::Altair | BeaconFork::Bellatrix => Some(Self::ALTAIR),
             BeaconFork::Capella => Some(Self::CAPELLA),
+            BeaconFork::Deneb => Some(Self::DENEB),
+            BeaconFork::Electra | BeaconFork::Fulu => Some(Self::ELECTRA),
         }
     }
 
@@ -161,6 +180,9 @@ pub enum SyncCommitteeError {
     /// A header before Capella carries an execution part.
     #[error("the light-client header at slot {0} is before Capella but has an execution part")]
     ExecutionBeforeCapella(u64),
+    /// A header before Deneb carries blob gas.
+    #[error("the light-client header at slot {0} is before Deneb but has blob gas")]
+    BlobGasBeforeDeneb(u64),
     /// The bootstrap header is not the trusted block.
     #[error("the bootstrap header has root {got}, not the trusted block root {trusted}")]
     BootstrapRoot {
@@ -325,7 +347,17 @@ impl Encode for BeaconBlockHeader {
     }
 }
 
-/// A Capella `ExecutionPayloadHeader`.
+/// Deneb's two fields of the `ExecutionPayloadHeader`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlobGas {
+    /// `blob_gas_used`.
+    pub blob_gas_used: u64,
+    /// `excess_blob_gas`.
+    pub excess_blob_gas: u64,
+}
+
+/// An `ExecutionPayloadHeader` in its Capella form, or its Deneb form with [`BlobGas`]. Electra
+/// and Fulu keep the Deneb form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionPayloadHeader {
     /// The parent execution block hash.
@@ -358,14 +390,21 @@ pub struct ExecutionPayloadHeader {
     pub transactions_root: B256,
     /// The SSZ root of the withdrawal list.
     pub withdrawals_root: B256,
+    /// Deneb's blob gas fields: `None` in the Capella form.
+    pub blob_gas: Option<BlobGas>,
 }
 
 impl ExecutionPayloadHeader {
-    /// Returns `hash_tree_root(self)`.
+    /// Returns `hash_tree_root(self)` in its own form.
     pub fn hash_tree_root(&self) -> B256 {
+        self.root_in_form(self.blob_gas)
+    }
+
+    /// Returns the root in the Deneb form with `blob_gas`, or in the Capella form with `None`.
+    fn root_in_form(&self, blob_gas: Option<BlobGas>) -> B256 {
         // `extra_data` is a `ByteList[32]`: one chunk, with the length mixed in.
         let extra_data = mix_in_length(&merkle_root(&self.extra_data, 1), self.extra_data.len());
-        container_root(&[
+        let mut fields = vec![
             self.parent_hash,
             self.fee_recipient.tree_hash_root(),
             self.state_root,
@@ -381,49 +420,26 @@ impl ExecutionPayloadHeader {
             self.block_hash,
             self.transactions_root,
             self.withdrawals_root,
-        ])
-    }
-}
-
-/// The fixed part of an `ExecutionPayloadHeader`: every field but `extra_data`, and its offset.
-const EXECUTION_PAYLOAD_HEADER_FIXED_LEN: usize = 568;
-
-impl Encode for ExecutionPayloadHeader {
-    fn is_ssz_fixed_len() -> bool {
-        false
+        ];
+        if let Some(gas) = blob_gas {
+            fields.push(gas.blob_gas_used.tree_hash_root());
+            fields.push(gas.excess_blob_gas.tree_hash_root());
+        }
+        container_root(&fields)
     }
 
-    fn ssz_bytes_len(&self) -> usize {
-        EXECUTION_PAYLOAD_HEADER_FIXED_LEN + self.extra_data.len()
+    /// Returns whether every field is zero, as `ExecutionPayloadHeader()` is in any form.
+    fn is_empty(&self) -> bool {
+        Self { blob_gas: None, ..self.clone() } == Self::default() &&
+            self.blob_gas.unwrap_or_default() == BlobGas::default()
     }
 
-    fn ssz_append(&self, buf: &mut Vec<u8>) {
-        let mut encoder = SszEncoder::container(buf, EXECUTION_PAYLOAD_HEADER_FIXED_LEN);
-        encoder.append(&self.parent_hash);
-        encoder.append(&self.fee_recipient);
-        encoder.append(&self.state_root);
-        encoder.append(&self.receipts_root);
-        encoder.append(&self.logs_bloom);
-        encoder.append(&self.prev_randao);
-        encoder.append(&self.block_number);
-        encoder.append(&self.gas_limit);
-        encoder.append(&self.gas_used);
-        encoder.append(&self.timestamp);
-        encoder.append(&self.extra_data);
-        encoder.append(&self.base_fee_per_gas);
-        encoder.append(&self.block_hash);
-        encoder.append(&self.transactions_root);
-        encoder.append(&self.withdrawals_root);
-        encoder.finalize();
-    }
-}
-
-impl Decode for ExecutionPayloadHeader {
-    fn is_ssz_fixed_len() -> bool {
-        false
+    /// Decodes the SSZ form of `fork`: Deneb's from Deneb on, else Capella's.
+    pub fn from_ssz_bytes_at(bytes: &[u8], fork: BeaconFork) -> Result<Self, DecodeError> {
+        Self::decode(bytes, fork >= BeaconFork::Deneb)
     }
 
-    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+    fn decode(bytes: &[u8], deneb: bool) -> Result<Self, DecodeError> {
         let mut builder = SszDecoderBuilder::new(bytes);
         builder.register_type::<B256>()?;
         builder.register_type::<Address>()?;
@@ -440,6 +456,10 @@ impl Decode for ExecutionPayloadHeader {
         builder.register_type::<B256>()?;
         builder.register_type::<B256>()?;
         builder.register_type::<B256>()?;
+        if deneb {
+            builder.register_type::<u64>()?;
+            builder.register_type::<u64>()?;
+        }
         let mut decoder = builder.build()?;
         let header = Self {
             parent_hash: decoder.decode_next()?,
@@ -457,6 +477,14 @@ impl Decode for ExecutionPayloadHeader {
             block_hash: decoder.decode_next()?,
             transactions_root: decoder.decode_next()?,
             withdrawals_root: decoder.decode_next()?,
+            blob_gas: if deneb {
+                Some(BlobGas {
+                    blob_gas_used: decoder.decode_next()?,
+                    excess_blob_gas: decoder.decode_next()?,
+                })
+            } else {
+                None
+            },
         };
         if header.extra_data.len() > MAX_EXTRA_DATA_BYTES {
             return Err(DecodeError::BytesInvalid(format!(
@@ -466,12 +494,71 @@ impl Decode for ExecutionPayloadHeader {
         }
         Ok(header)
     }
+
+    /// The length of the fixed part: every field but `extra_data`, and its offset.
+    const fn fixed_len(&self) -> usize {
+        if self.blob_gas.is_some() {
+            EXECUTION_PAYLOAD_HEADER_FIXED_LEN + 16
+        } else {
+            EXECUTION_PAYLOAD_HEADER_FIXED_LEN
+        }
+    }
 }
 
-/// A Capella `LightClientHeader`.
+/// The fixed part of a Capella `ExecutionPayloadHeader`: every field but `extra_data`, and its
+/// offset.
+const EXECUTION_PAYLOAD_HEADER_FIXED_LEN: usize = 568;
+
+impl Encode for ExecutionPayloadHeader {
+    fn is_ssz_fixed_len() -> bool {
+        false
+    }
+
+    fn ssz_bytes_len(&self) -> usize {
+        self.fixed_len() + self.extra_data.len()
+    }
+
+    fn ssz_append(&self, buf: &mut Vec<u8>) {
+        let mut encoder = SszEncoder::container(buf, self.fixed_len());
+        encoder.append(&self.parent_hash);
+        encoder.append(&self.fee_recipient);
+        encoder.append(&self.state_root);
+        encoder.append(&self.receipts_root);
+        encoder.append(&self.logs_bloom);
+        encoder.append(&self.prev_randao);
+        encoder.append(&self.block_number);
+        encoder.append(&self.gas_limit);
+        encoder.append(&self.gas_used);
+        encoder.append(&self.timestamp);
+        encoder.append(&self.extra_data);
+        encoder.append(&self.base_fee_per_gas);
+        encoder.append(&self.block_hash);
+        encoder.append(&self.transactions_root);
+        encoder.append(&self.withdrawals_root);
+        if let Some(gas) = self.blob_gas {
+            encoder.append(&gas.blob_gas_used);
+            encoder.append(&gas.excess_blob_gas);
+        }
+        encoder.finalize();
+    }
+}
+
+/// The Capella form.
+impl Decode for ExecutionPayloadHeader {
+    fn is_ssz_fixed_len() -> bool {
+        false
+    }
+
+    fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode(bytes, false)
+    }
+}
+
+/// A `LightClientHeader` from Capella to Fulu.
 ///
 /// An Altair or Bellatrix header has only `beacon`. The node holds it in this shape with the
-/// default `execution` and a zero branch, as the spec's `upgrade_lc_header_to_capella` does.
+/// default `execution` and a zero branch, as the spec's `upgrade_lc_header_to_capella` does. The
+/// execution part keeps the form it was read in: Capella's, or Deneb's from Deneb on.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LightClientHeader {
     /// The beacon block header.
@@ -492,15 +579,39 @@ impl LightClientHeader {
         ])
     }
 
+    /// Returns whether this is the default `LightClientHeader()` in any form: all zero.
+    pub fn is_empty(&self) -> bool {
+        self.beacon == BeaconBlockHeader::default() &&
+            self.execution.is_empty() &&
+            self.execution_branch == [B256::ZERO; EXECUTION_BRANCH_DEPTH]
+    }
+
+    /// The spec's `get_lc_execution_root` for a header at `fork`, the fork of its slot: the root
+    /// of the execution payload header in that fork's form, zero before Capella.
+    pub fn execution_root(&self, fork: BeaconFork) -> B256 {
+        match Gindices::for_fork(fork) {
+            Some(g) if g.blob_gas => {
+                self.execution.root_in_form(Some(self.execution.blob_gas.unwrap_or_default()))
+            }
+            Some(g) if g.execution_payload.is_some() => self.execution.root_in_form(None),
+            _ => B256::ZERO,
+        }
+    }
+
     /// Checks `is_valid_light_client_header` for a header at `fork`, the fork of its slot.
     ///
-    /// From Capella on, the execution branch must prove `execution` into `beacon.body_root`.
-    /// Before Capella, `execution` and the branch must be empty.
+    /// From Capella on, the execution branch must prove the execution root into
+    /// `beacon.body_root`. Before Deneb the blob gas must be zero, and before Capella the
+    /// execution part and the branch must be empty.
     pub fn validate(&self, fork: BeaconFork) -> Result<(), SyncCommitteeError> {
-        match Gindices::require(fork)?.execution_payload {
+        let gindices = Gindices::require(fork)?;
+        if !gindices.blob_gas && self.execution.blob_gas.is_some_and(|g| g != BlobGas::default()) {
+            return Err(SyncCommitteeError::BlobGasBeforeDeneb(self.beacon.slot));
+        }
+        match gindices.execution_payload {
             Some(gindex) => {
                 if is_valid_merkle_branch(
-                    self.execution.hash_tree_root(),
+                    self.execution_root(fork),
                     &self.execution_branch,
                     gindex,
                     self.beacon.body_root,
@@ -510,7 +621,7 @@ impl LightClientHeader {
                     Err(SyncCommitteeError::ExecutionBranch(self.beacon.body_root))
                 }
             }
-            None if self.execution == ExecutionPayloadHeader::default() &&
+            None if self.execution.is_empty() &&
                 self.execution_branch == [B256::ZERO; EXECUTION_BRANCH_DEPTH] =>
             {
                 Ok(())
@@ -524,7 +635,7 @@ impl LightClientHeader {
     /// An Altair or Bellatrix header is a bare `BeaconBlockHeader`; see the type docs.
     pub fn from_ssz_bytes_at(bytes: &[u8], fork: BeaconFork) -> Result<Self, DecodeError> {
         if has_execution(fork)? {
-            Self::from_ssz_bytes(bytes)
+            Self::decode(bytes, fork)
         } else {
             Ok(Self { beacon: BeaconBlockHeader::from_ssz_bytes(bytes)?, ..Default::default() })
         }
@@ -543,11 +654,12 @@ impl LightClientHeader {
     }
 }
 
-/// The fixed part of a Capella `LightClientHeader`: the beacon header, the execution offset and
-/// the execution branch.
+/// The fixed part of a `LightClientHeader` from Capella to Fulu: the beacon header, the execution
+/// offset and the execution branch.
 const LIGHT_CLIENT_HEADER_FIXED_LEN: usize = 112 + 4 + EXECUTION_BRANCH_DEPTH * 32;
 
-/// The Capella form, which the node holds every header in.
+/// The form with an execution part, which the node holds every header in: Capella's, or Deneb's
+/// when the execution part has blob gas.
 impl Encode for LightClientHeader {
     fn is_ssz_fixed_len() -> bool {
         false
@@ -566,12 +678,20 @@ impl Encode for LightClientHeader {
     }
 }
 
+/// The Capella form.
 impl Decode for LightClientHeader {
     fn is_ssz_fixed_len() -> bool {
         false
     }
 
     fn from_ssz_bytes(bytes: &[u8]) -> Result<Self, DecodeError> {
+        Self::decode(bytes, BeaconFork::Capella)
+    }
+}
+
+impl LightClientHeader {
+    /// Decodes the form with an execution part at `fork`, Capella or later.
+    fn decode(bytes: &[u8], fork: BeaconFork) -> Result<Self, DecodeError> {
         let mut builder = SszDecoderBuilder::new(bytes);
         builder.register_type::<BeaconBlockHeader>()?;
         builder.register_type::<ExecutionPayloadHeader>()?;
@@ -579,7 +699,8 @@ impl Decode for LightClientHeader {
         let mut decoder = builder.build()?;
         Ok(Self {
             beacon: decoder.decode_next()?,
-            execution: decoder.decode_next()?,
+            execution: decoder
+                .decode_next_with(|b| ExecutionPayloadHeader::from_ssz_bytes_at(b, fork))?,
             // The builder hands over exactly `EXECUTION_BRANCH_DEPTH * 32` bytes.
             execution_branch: decoder.decode_next_with(|bytes| {
                 Ok(std::array::from_fn(|i| B256::from_slice(&bytes[i * 32..(i + 1) * 32])))
@@ -713,7 +834,7 @@ impl SyncAggregate {
     }
 }
 
-/// A Capella `LightClientBootstrap`: the trusted header and the committee of its period.
+/// A `LightClientBootstrap`: the trusted header and the committee of its period.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LightClientBootstrap {
     /// The header of the trusted block.
@@ -751,7 +872,7 @@ impl LightClientBootstrap {
     }
 }
 
-/// The Capella form, which the node holds every header in.
+/// Each header in its own form (see [`LightClientHeader`]).
 impl Encode for LightClientBootstrap {
     fn is_ssz_fixed_len() -> bool {
         false
@@ -772,7 +893,7 @@ impl Encode for LightClientBootstrap {
     }
 }
 
-/// A Capella `LightClientUpdate`.
+/// A `LightClientUpdate`.
 ///
 /// An update without finality has a default `finalized_header` and a zero `finality_branch`. An
 /// update without a next committee has an empty `next_sync_committee` and a zero branch.
@@ -848,7 +969,7 @@ impl LightClientUpdate {
     }
 }
 
-/// The Capella form, which the node holds every header in.
+/// Each header in its own form (see [`LightClientHeader`]).
 impl Encode for LightClientUpdate {
     fn is_ssz_fixed_len() -> bool {
         false
@@ -1047,7 +1168,7 @@ impl LightClientStore {
                 got: root,
             });
         }
-        if !is_valid_merkle_branch(
+        if !is_valid_normalized_merkle_branch(
             bootstrap.current_sync_committee.hash_tree_root(),
             &bootstrap.current_sync_committee_branch,
             Gindices::require(fork)?.current_sync_committee,
@@ -1188,7 +1309,7 @@ impl LightClientStore {
         if update.is_finality_update() {
             let finalized_root = if finalized_slot == 0 {
                 // The spec proves a zero root for a genesis checkpoint.
-                if update.finalized_header != LightClientHeader::default() {
+                if !update.finalized_header.is_empty() {
                     return Err(SyncCommitteeError::UnexpectedFinalizedHeader);
                 }
                 B256::ZERO
@@ -1196,7 +1317,7 @@ impl LightClientStore {
                 update.finalized_header.validate(self.fork_at_slot(finalized_slot))?;
                 update.finalized_header.beacon.hash_tree_root()
             };
-            if !is_valid_merkle_branch(
+            if !is_valid_normalized_merkle_branch(
                 finalized_root,
                 &update.finality_branch,
                 gindices.finalized_root,
@@ -1204,7 +1325,7 @@ impl LightClientStore {
             ) {
                 return Err(SyncCommitteeError::FinalityBranch(attested.state_root));
             }
-        } else if update.finalized_header != LightClientHeader::default() {
+        } else if !update.finalized_header.is_empty() {
             return Err(SyncCommitteeError::UnexpectedFinalizedHeader);
         }
 
@@ -1215,7 +1336,7 @@ impl LightClientStore {
             {
                 return Err(SyncCommitteeError::NextCommitteeChanged);
             }
-            if !is_valid_merkle_branch(
+            if !is_valid_normalized_merkle_branch(
                 update.next_sync_committee.hash_tree_root(),
                 &update.next_sync_committee_branch,
                 gindices.next_sync_committee,
@@ -1335,6 +1456,21 @@ pub fn is_valid_merkle_branch(leaf: B256, branch: &[B256], gindex: u64, root: B2
     computed == root
 }
 
+/// The spec's `is_valid_normalized_merkle_branch`, from Electra on: a branch of a later fork's
+/// type may be longer than the depth of `gindex`, and its extra leading nodes must be zero. A
+/// branch of exactly that depth is checked as [`is_valid_merkle_branch`] checks it.
+pub fn is_valid_normalized_merkle_branch(
+    leaf: B256,
+    branch: &[B256],
+    gindex: u64,
+    root: B256,
+) -> bool {
+    let Some(depth) = gindex.checked_ilog2() else { return false };
+    let Some(extra) = branch.len().checked_sub(depth as usize) else { return false };
+    branch[..extra].iter().all(B256::is_zero) &&
+        is_valid_merkle_branch(leaf, &branch[extra..], gindex, root)
+}
+
 /// Returns `sha256(left ++ right)`, a parent node.
 pub(crate) fn hash_pair(left: &B256, right: &B256) -> B256 {
     B256::from(<[u8; 32]>::from(Sha256::new().chain_update(left).chain_update(right).finalize()))
@@ -1418,6 +1554,120 @@ mod tests {
         assert_eq!(g.next_sync_committee, proof("next_sync_committee_merkle_proof").1);
         assert_eq!(g.finalized_root, proof("finality_root_merkle_proof").1);
         assert_eq!(g.execution_payload.unwrap().ilog2() as usize, EXECUTION_BRANCH_DEPTH);
+    }
+
+    /// The mainnet `single_merkle_proof` vectors and `ssz_static` objects of the later forks
+    /// (consensus-spec-tests v1.7.0-beta.5, see `derive_sync.py`).
+    fn later_forks() -> Value {
+        serde_json::from_str(include_str!("../testdata/sync_committee/later_forks.json")).unwrap()
+    }
+
+    /// Deneb keeps Capella's indices. Electra's state has more than 32 fields, so its state
+    /// branches are a level deeper, and Fulu keeps Electra's. Each vector's branch has the depth
+    /// of its index.
+    #[test]
+    fn deneb_electra_and_fulu_gindices_match_the_spec_vectors() {
+        let vectors = later_forks();
+        for (name, fork) in [
+            ("deneb", BeaconFork::Deneb),
+            ("electra", BeaconFork::Electra),
+            ("fulu", BeaconFork::Fulu),
+        ] {
+            let proofs = &vectors["single_merkle_proof"][name];
+            let g = Gindices::for_fork(fork).unwrap();
+            for (case, gindex) in [
+                ("execution_merkle_proof", g.execution_payload.unwrap()),
+                ("current_sync_committee_merkle_proof", g.current_sync_committee),
+                ("next_sync_committee_merkle_proof", g.next_sync_committee),
+                ("finality_root_merkle_proof", g.finalized_root),
+            ] {
+                let proof = &proofs[case];
+                assert_eq!(proof["leaf_index"].as_u64(), Some(gindex), "{name} {case}");
+                let depth = proof["branch"].as_array().unwrap().len();
+                assert_eq!(depth, gindex.ilog2() as usize, "{name} {case}");
+            }
+            assert!(g.blob_gas, "{name}");
+        }
+        assert_eq!(Gindices::for_fork(BeaconFork::Electra).unwrap().finalized_root, 169);
+        // Gloas (EIP-7732) moves every index and proves an execution block hash, not a payload
+        // header. The crate does not read it yet, so it has no indices.
+        let gloas = &vectors["single_merkle_proof"]["gloas"];
+        for (case, gindex) in [
+            ("execution_block_hash_merkle_proof", 2856),
+            ("current_sync_committee_merkle_proof", 2945),
+            ("next_sync_committee_merkle_proof", 2946),
+            ("finality_root_merkle_proof", 735),
+        ] {
+            assert_eq!(gloas[case]["leaf_index"].as_u64(), Some(gindex), "gloas {case}");
+        }
+        assert!(Gindices::for_fork(BeaconFork::Gloas).is_none());
+    }
+
+    /// The Deneb and Electra `ssz_static` objects decode in their fork's form, hash to the spec's
+    /// roots where the crate hashes the type, and encode back to the spec's bytes.
+    #[test]
+    fn deneb_and_electra_ssz_static_objects_match_the_spec() {
+        let vectors = later_forks();
+        let mut checked = 0;
+        for case in vectors["ssz_static"].as_array().unwrap() {
+            let ssz = bytes(&case["ssz"]);
+            let root = hash(&case["root"]);
+            let what = format!("{} {} {}", case["fork"], case["type"], case["case"]);
+            match (case["fork"].as_str().unwrap(), case["type"].as_str().unwrap()) {
+                ("deneb", "ExecutionPayloadHeader") => {
+                    let header =
+                        ExecutionPayloadHeader::from_ssz_bytes_at(&ssz, BeaconFork::Deneb).unwrap();
+                    assert!(header.blob_gas.is_some());
+                    assert_eq!(header.hash_tree_root(), root, "{what}");
+                    assert_eq!(header.as_ssz_bytes(), ssz.as_ref(), "{what}");
+                }
+                ("deneb", "LightClientHeader") => {
+                    let header =
+                        LightClientHeader::from_ssz_bytes_at(&ssz, BeaconFork::Deneb).unwrap();
+                    assert_eq!(header.hash_tree_root(), root, "{what}");
+                    assert_eq!(header.as_ssz_bytes(), ssz.as_ref(), "{what}");
+                }
+                ("electra", "LightClientBootstrap") => {
+                    let bootstrap = LightClientBootstrap::from_ssz_bytes(
+                        &ssz,
+                        Preset::MAINNET,
+                        BeaconFork::Electra,
+                    )
+                    .unwrap();
+                    assert_eq!(bootstrap.current_sync_committee_branch.len(), 6, "{what}");
+                    assert_eq!(bootstrap.as_ssz_bytes(), ssz.as_ref(), "{what}");
+                }
+                ("electra", "LightClientUpdate") => {
+                    let update = LightClientUpdate::from_ssz_bytes(
+                        &ssz,
+                        Preset::MAINNET,
+                        BeaconFork::Electra,
+                    )
+                    .unwrap();
+                    assert_eq!(update.finality_branch.len(), 7, "{what}");
+                    assert_eq!(update.next_sync_committee_branch.len(), 6, "{what}");
+                    assert_eq!(update.as_ssz_bytes(), ssz.as_ref(), "{what}");
+                }
+                other => panic!("no check for {other:?}"),
+            }
+            checked += 1;
+        }
+        assert_eq!(checked, 6);
+    }
+
+    /// A normalized branch may carry extra leading zero nodes, never other extra nodes, and is
+    /// never shorter than the depth.
+    #[test]
+    fn a_normalized_branch_takes_only_zero_padding() {
+        let (leaf, gindex, branch, root) = proof("finality_root_merkle_proof");
+        assert!(is_valid_normalized_merkle_branch(leaf, &branch, gindex, root));
+        let padded: Vec<B256> = std::iter::once(B256::ZERO).chain(branch.iter().copied()).collect();
+        assert!(is_valid_normalized_merkle_branch(leaf, &padded, gindex, root));
+        assert!(!is_valid_merkle_branch(leaf, &padded, gindex, root));
+        let dirty: Vec<B256> =
+            std::iter::once(B256::repeat_byte(1)).chain(branch.iter().copied()).collect();
+        assert!(!is_valid_normalized_merkle_branch(leaf, &dirty, gindex, root));
+        assert!(!is_valid_normalized_merkle_branch(leaf, &branch[1..], gindex, root));
     }
 
     /// `Phase0` has no light-client data. Altair and Bellatrix share Capella's state indices and
@@ -1707,26 +1957,39 @@ mod tests {
 
     // The `light_client/sync` spec vectors (minimal preset).
 
-    /// Checks a store header against a step's `checks` entry. The spec's `execution_root` is zero
-    /// before Capella.
+    /// Checks a store header against a step's `checks` entry: the spec's `get_lc_execution_root`,
+    /// zero before Capella, is the root in the form of the header's slot.
     fn check_header(store: &LightClientStore, header: &LightClientHeader, check: &Value) {
         assert_eq!(header.beacon.slot, check["slot"].as_u64().unwrap());
         assert_eq!(header.beacon.hash_tree_root(), hash(&check["beacon_root"]));
         if let Some(root) = check.get("execution_root") {
-            let expected = if store.fork_at_slot(header.beacon.slot) >= BeaconFork::Capella {
-                header.execution.hash_tree_root()
-            } else {
-                B256::ZERO
-            };
-            assert_eq!(expected, hash(root));
+            let fork = store.fork_at_slot(header.beacon.slot);
+            assert_eq!(header.execution_root(fork), hash(root));
         }
+    }
+
+    /// The fork of a case's data: by name in the files of later releases, whose digests mix in
+    /// the blob parameters from Fulu on, else by digest.
+    fn data_fork(
+        beacon: &PulsechainBeacon,
+        name: Option<&Value>,
+        digest_hex: &Value,
+    ) -> BeaconFork {
+        let Some(name) = name else { return fork_of_digest(beacon, digest(digest_hex)).unwrap() };
+        let fork = *FORK_ORDER
+            .iter()
+            .find(|f| format!("{f:?}").eq_ignore_ascii_case(name.as_str().unwrap()))
+            .unwrap();
+        // The name must be a fork the case schedules.
+        assert!(beacon.forks.iter().any(|f| f.fork == fork), "{name}");
+        fork
     }
 
     /// Runs one `light_client/sync` case and returns the number of updates it processed.
     fn run_sync_case(json: &str) -> usize {
         let case: Value = serde_json::from_str(json).unwrap();
         let beacon = case_beacon(&case);
-        let fork = fork_of_digest(&beacon, digest(&case["bootstrap_fork_digest"])).unwrap();
+        let fork = data_fork(&beacon, case.get("bootstrap_fork"), &case["bootstrap_fork_digest"]);
         let bootstrap =
             LightClientBootstrap::from_ssz_bytes(&bytes(&case["bootstrap"]), Preset::MINIMAL, fork)
                 .unwrap();
@@ -1737,7 +2000,7 @@ mod tests {
         let mut updates = 0;
         for (i, step) in steps.iter().enumerate() {
             if let Some(step) = step.get("process_update") {
-                let fork = fork_of_digest(&beacon, digest(&step["update_fork_digest"])).unwrap();
+                let fork = data_fork(&beacon, step.get("update_fork"), &step["update_fork_digest"]);
                 let update = LightClientUpdate::from_ssz_bytes(
                     &bytes(&step["update"]),
                     Preset::MINIMAL,
@@ -1756,7 +2019,8 @@ mod tests {
                 // The node makes no forced update, so `derive_sync.py` ends the case here.
                 assert_eq!(i, steps.len() - 1);
             } else {
-                // The store holds every header in the Capella form, so an upgrade changes nothing.
+                // The store keeps each header in the form it was read in and checks it at the
+                // fork of its slot, so an upgrade of the store's form changes nothing.
                 assert!(step.get("upgrade_store").is_some(), "{step}");
             }
         }
@@ -1799,6 +2063,60 @@ mod tests {
     sync_case!(
         spec_capella_advance_finality_without_sync_committee,
         "sync_capella_advance_finality_without_sync_committee.json",
+        5
+    );
+
+    // consensus-spec-tests v1.7.0-beta.5: Deneb, Electra and Fulu, and the fork transitions and
+    // the stores that hold data of an older fork.
+    sync_case!(spec_capella_deneb_fork, "sync_capella_deneb_fork.json", 7);
+    sync_case!(spec_capella_deneb_electra_fork, "sync_capella_deneb_electra_fork.json", 1);
+    sync_case!(
+        spec_capella_deneb_store_with_legacy_data,
+        "sync_capella_deneb_store_with_legacy_data.json",
+        1
+    );
+    sync_case!(
+        spec_capella_electra_store_with_legacy_data,
+        "sync_capella_electra_store_with_legacy_data.json",
+        1
+    );
+    sync_case!(spec_deneb_light_client_sync, "sync_deneb_light_client_sync.json", 5);
+    sync_case!(
+        spec_deneb_supply_sync_committee_from_past_update,
+        "sync_deneb_supply_sync_committee_from_past_update.json",
+        1
+    );
+    sync_case!(
+        spec_deneb_advance_finality_without_sync_committee,
+        "sync_deneb_advance_finality_without_sync_committee.json",
+        5
+    );
+    sync_case!(spec_deneb_electra_fork, "sync_deneb_electra_fork.json", 7);
+    sync_case!(
+        spec_deneb_electra_store_with_legacy_data,
+        "sync_deneb_electra_store_with_legacy_data.json",
+        1
+    );
+    sync_case!(spec_electra_light_client_sync, "sync_electra_light_client_sync.json", 5);
+    sync_case!(
+        spec_electra_supply_sync_committee_from_past_update,
+        "sync_electra_supply_sync_committee_from_past_update.json",
+        1
+    );
+    sync_case!(
+        spec_electra_advance_finality_without_sync_committee,
+        "sync_electra_advance_finality_without_sync_committee.json",
+        5
+    );
+    sync_case!(spec_fulu_light_client_sync, "sync_fulu_light_client_sync.json", 5);
+    sync_case!(
+        spec_fulu_supply_sync_committee_from_past_update,
+        "sync_fulu_supply_sync_committee_from_past_update.json",
+        1
+    );
+    sync_case!(
+        spec_fulu_advance_finality_without_sync_committee,
+        "sync_fulu_advance_finality_without_sync_committee.json",
         5
     );
 
@@ -1853,14 +2171,18 @@ mod tests {
     /// A schedule with the minimal config's versions and Capella from `capella_epoch`.
     fn beacon(altair_epoch: u64, capella_epoch: u64) -> PulsechainBeacon {
         let epochs = [0, altair_epoch, altair_epoch, capella_epoch];
-        PulsechainBeacon {
-            genesis_validators_root: GVR,
-            genesis_time: 0,
-            forks: std::array::from_fn(|i| BeaconForkActivation {
+        let forks: Vec<_> = (0..4)
+            .map(|i| BeaconForkActivation {
                 fork: FORK_ORDER[i],
                 version: [i as u8, 0, 0, 1],
                 epoch: epochs[i],
-            }),
+            })
+            .collect();
+        PulsechainBeacon {
+            genesis_validators_root: GVR,
+            genesis_time: 0,
+            seconds_per_slot: 6,
+            forks: Box::leak(forks.into_boxed_slice()),
         }
     }
 

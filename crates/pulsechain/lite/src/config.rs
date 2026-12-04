@@ -20,7 +20,7 @@ use clap::{
 use humantime::parse_duration;
 use reth_cli_util::parse_byte_size;
 use reth_network_peers::NodeRecord;
-use reth_pulsechain_forks::network::pulsechain_network;
+use reth_pulsechain_forks::network::{beacon_network, ETHEREUM_MAINNET_CHAIN_ID, SEPOLIA_CHAIN_ID};
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -32,10 +32,52 @@ use url::Url;
 const GIB: u64 = 1 << 30;
 const MIB: u64 = 1 << 20;
 /// The shortest `--beacon.poll`: a shorter one hammers the beacon (or spins on a refused loopback
-/// connection) for no gain with 10 s slots.
+/// connection) for no gain with 10 s or 12 s slots.
 const MIN_POLL: Duration = Duration::from_secs(1);
-/// The slot length.
-pub(crate) const SLOT: Duration = Duration::from_secs(10);
+/// The chains the node follows, for the `--chain` help and errors.
+const CHAINS: &str = "369, 943, 1 or 11155111";
+
+/// The slot length of chain `chain_id`: 10 s on `PulseChain`, 12 s on Ethereum.
+pub(crate) fn slot_of(chain_id: u64) -> Duration {
+    Duration::from_secs(beacon_network(chain_id).map_or(12, |n| n.beacon.seconds_per_slot))
+}
+
+/// The execution chain spec of chain `chain_id`: `PulseChain`'s own, or reth's Ethereum mainnet
+/// and Sepolia specs, whose fork lists reach Osaka with its blob-parameter forks, and Amsterdam on
+/// Sepolia. `None` for a chain the node does not follow.
+pub fn chain_spec(chain_id: u64) -> Option<std::sync::Arc<reth_chainspec::ChainSpec>> {
+    use reth_pulsechain_forks::chainspec as pulse;
+    Some(match chain_id {
+        pulse::PULSECHAIN_MAINNET_CHAIN_ID => pulse::PULSECHAIN.clone(),
+        pulse::PULSECHAIN_TESTNET_V4_CHAIN_ID => pulse::PULSECHAIN_TESTNET_V4.clone(),
+        ETHEREUM_MAINNET_CHAIN_ID => reth_chainspec::MAINNET.clone(),
+        SEPOLIA_CHAIN_ID => reth_chainspec::SEPOLIA.clone(),
+        _ => return None,
+    })
+}
+
+/// Whether `chain_id` is Ethereum mainnet or Sepolia, not a `PulseChain` network.
+pub(crate) const fn is_ethereum(chain_id: u64) -> bool {
+    matches!(chain_id, ETHEREUM_MAINNET_CHAIN_ID | SEPOLIA_CHAIN_ID)
+}
+
+/// The built-in finalized anchor of chain `chain_id`, a Checkpointz server, or `None` (943).
+///
+/// * 369: `checkpoint.pulsechain.com`, the network's own server.
+/// * 1: `mainnet.checkpoint.sigp.io`, Sigma Prime's (the Lighthouse team).
+/// * 11155111: `checkpoint-sync.sepolia.ethpandaops.io`, the Ethereum Foundation's ethPandaOps.
+///
+/// Each serves `blocks/finalized`, `blocks/{root}`, `finality_checkpoints`, `genesis` and
+/// `fork_schedule` (checked 2026-12-04).
+pub(crate) fn default_anchor(chain_id: u64) -> Option<Url> {
+    let url = match chain_id {
+        369 => "https://checkpoint.pulsechain.com",
+        ETHEREUM_MAINNET_CHAIN_ID => "https://mainnet.checkpoint.sigp.io",
+        SEPOLIA_CHAIN_ID => "https://checkpoint-sync.sepolia.ethpandaops.io",
+        _ => return None,
+    };
+    Some(Url::parse(url).expect("valid"))
+}
 /// The shortest `--head.max-age`: the held head is up to one slot old, plus delivery, before the
 /// next one arrives, so a shorter limit marks a healthy head stale.
 const MIN_HEAD_MAX_AGE: Duration = Duration::from_secs(20);
@@ -377,17 +419,17 @@ fn warn_if_open(path: &Path, flag: &str) {
 fn warn_if_open(_path: &Path, _flag: &str) {}
 
 fn parse_chain(s: &str) -> Result<u64, String> {
-    let id: u64 = s.parse().map_err(|_| format!("bad --chain `{s}` (369 or 943)"))?;
-    pulsechain_network(id)
+    let id: u64 = s.parse().map_err(|_| format!("bad --chain `{s}` ({CHAINS})"))?;
+    beacon_network(id)
         .map(|n| n.chain_id)
-        .ok_or_else(|| format!("unsupported --chain {id} (369 or 943)"))
+        .ok_or_else(|| format!("unsupported --chain {id} ({CHAINS})"))
 }
 
 /// The `reth-lite` command line.
 #[derive(Parser)]
-#[command(name = "reth-lite", about = "A small verifying PulseChain node", version = env!("RETH_LITE_VERSION"))]
+#[command(name = "reth-lite", about = "A small verifying node for PulseChain and Ethereum", version = env!("RETH_LITE_VERSION"))]
 pub struct LiteArgs {
-    /// Chain id: 369 or 943.
+    /// Chain id: 369 or 943 (`PulseChain`), 1 or 11155111 (Ethereum mainnet or Sepolia).
     #[arg(long = "chain", value_parser = parse_chain, default_value = "369")]
     pub chain: u64,
     /// Data directory.
@@ -426,8 +468,10 @@ pub struct LiteArgs {
     /// Poll interval when there is no SSE. At least 1s.
     #[arg(long = "beacon.poll", value_parser = parse_duration, default_value = "10s")]
     pub beacon_poll: Duration,
-    /// Finalized anchor source. Default on 369: `https://checkpoint.pulsechain.com`. 943 has no
-    /// default: give this flag or `--finalized.url-file`.
+    /// Finalized anchor source. Default on 369: `https://checkpoint.pulsechain.com`; on 1:
+    /// `https://mainnet.checkpoint.sigp.io`; on 11155111:
+    /// `https://checkpoint-sync.sepolia.ethpandaops.io`. 943 has no default: give this flag or
+    /// `--finalized.url-file`.
     // Kept as text and validated in `LiteArgs::into_config`: clap echoes a rejected value in its
     // error, which would leak a key.
     #[arg(long = "finalized.url")]
@@ -477,8 +521,8 @@ pub struct LiteArgs {
     #[arg(long = "upstream.url-file")]
     pub upstream_url_file: Option<PathBuf>,
     /// Where state comes from with upstream URLs: `fallback` (peers first, the upstreams when no
-    /// peer serves the state) or `only` (the upstreams alone). Default: `fallback`. Refused
-    /// without an upstream URL.
+    /// peer serves the state) or `only` (the upstreams alone). Default: `fallback` on 369 and
+    /// 943, `only` on 1 and 11155111. Refused without an upstream URL.
     #[arg(long = "upstream.mode", value_name = "UPSTREAM_MODE")]
     pub upstream_mode: Option<UpstreamMode>,
     /// Static `snap/1` peer enode, repeatable. Always kept and preferred over discovered peers.
@@ -797,7 +841,7 @@ fn show_size(bytes: u64) -> String {
 /// `Debug` shows the URLs as `scheme://host` only, and hides a `datadir` that looks like a URL.
 #[derive(Clone)]
 pub struct LiteConfig {
-    /// Chain id (369 or 943).
+    /// Chain id (369, 943, 1 or 11155111).
     pub chain_id: u64,
     /// Data directory.
     pub datadir: PathBuf,
@@ -1050,7 +1094,7 @@ impl LiteArgs {
             (Some(_), false) => return Err(ConfigError::CheckpointWithoutSyncCommittee),
             (Some(root), true) => Some(Checkpoint::Flag(root)),
             (None, true) => {
-                pulsechain_network(self.chain).and_then(|n| n.checkpoint).map(Checkpoint::Pinned)
+                beacon_network(self.chain).and_then(|n| n.checkpoint).map(Checkpoint::Pinned)
             }
             (None, false) => None,
         };
@@ -1117,11 +1161,8 @@ impl LiteArgs {
                 }
                 urls.remove(0)
             }
-            // The built-in anchor serves chain 369 only.
-            (None, None) if self.chain == LiteConfig::default().chain_id => {
-                LiteConfig::default().anchor_url
-            }
-            (None, None) => return Err(ConfigError::NoDefaultAnchor { chain: self.chain }),
+            (None, None) => default_anchor(self.chain)
+                .ok_or(ConfigError::NoDefaultAnchor { chain: self.chain })?,
         };
         // Warnings only after every refusal: a config that never runs warns about nothing.
         let n = beacon_urls.len();
@@ -1140,8 +1181,9 @@ impl LiteArgs {
             tracing::warn!("two beacon URLs are on the same host: they are one source, not two");
         }
         // A sync-committee head is a slot older: its signature comes in the next block.
+        let slot = slot_of(self.chain);
         if sync_committee {
-            if self.head_max_age <= SLOT * 2 + self.beacon_poll {
+            if self.head_max_age <= slot * 2 + self.beacon_poll {
                 tracing::warn!(
                     head_max_age = ?self.head_max_age,
                     beacon_poll = ?self.beacon_poll,
@@ -1150,7 +1192,7 @@ impl LiteArgs {
                      between updates"
                 );
             }
-        } else if self.head_max_age <= SLOT + self.beacon_poll {
+        } else if self.head_max_age <= slot + self.beacon_poll {
             tracing::warn!(
                 head_max_age = ?self.head_max_age,
                 beacon_poll = ?self.beacon_poll,
@@ -1163,6 +1205,14 @@ impl LiteArgs {
                 host = %crate::beacon::host_label(&anchor_url),
                 "the finalized anchor is on the same host as a beacon URL: it is not an \
                  independent check of that beacon"
+            );
+        }
+        if is_ethereum(self.chain) && upstream_urls.is_empty() {
+            tracing::warn!(
+                chain = self.chain,
+                "no --upstream.url: state comes from snap/1 peers alone. On Ethereum geth serves \
+                 snap/1 for about the newest 128 blocks and reth serves none, so reads can miss; \
+                 give an --upstream.url that answers eth_getProof"
             );
         }
         if !self.metrics_addr.ip().is_loopback() {
@@ -1198,7 +1248,14 @@ impl LiteArgs {
             evm_timeout: self.rpc_evmtimeout,
             snap_probe_timeout: self.snap_probe_timeout,
             upstream_urls,
-            upstream_mode: self.upstream_mode.unwrap_or_default(),
+            // Ethereum peers serve little snap/1 state (see the README), so the upstreams alone.
+            upstream_mode: self.upstream_mode.unwrap_or_else(|| {
+                if is_ethereum(self.chain) {
+                    UpstreamMode::Only
+                } else {
+                    UpstreamMode::Fallback
+                }
+            }),
             ..LiteConfig::default()
         })
     }
@@ -1371,7 +1428,7 @@ mod tests {
             let args: Vec<&str> = sc.iter().chain(extra).copied().collect();
             parse_exact(&args).unwrap().into_config().unwrap().checkpoint
         };
-        let pin = pulsechain_network(369).unwrap().checkpoint.unwrap();
+        let pin = beacon_network(369).unwrap().checkpoint.unwrap();
         assert_eq!(checkpoint(&[]), Some(Checkpoint::Pinned(pin)));
         let root = B256::repeat_byte(0xab);
         assert_eq!(checkpoint(&[&format!("--checkpoint={root}")]), Some(Checkpoint::Flag(root)));
@@ -1676,16 +1733,52 @@ mod tests {
 
     #[test]
     fn chains_resolve_from_the_network_table() {
-        for id in ["369", "943"] {
+        for id in ["369", "943", "1", "11155111"] {
             let cfg =
                 parse(&["--chain", id, "--beacon.url=https://a", "--finalized.url=https://t"])
                     .unwrap()
                     .into_config()
                     .unwrap();
-            assert!(pulsechain_network(cfg.chain_id).is_some());
+            assert!(beacon_network(cfg.chain_id).is_some());
+            assert!(chain_spec(cfg.chain_id).is_some());
         }
-        assert!(parse(&["--chain=1"]).is_err());
+        assert!(parse(&["--chain=56"]).is_err());
         assert!(parse(&["--chain=abc"]).is_err());
+    }
+
+    /// Ethereum chains get a built-in anchor, 12 s slots, no checkpoint pin, and the upstreams
+    /// alone as their state source. `PulseChain` keeps its own values.
+    #[test]
+    fn ethereum_chains_take_their_own_defaults() {
+        let cfg = |args: &[&str]| {
+            let mut all = vec!["--beacon.url=https://a", "--head.confirm=none"];
+            all.extend_from_slice(args);
+            parse_exact(&all).unwrap().into_config().unwrap()
+        };
+        for (chain, anchor) in [
+            ("1", "https://mainnet.checkpoint.sigp.io/"),
+            ("11155111", "https://checkpoint-sync.sepolia.ethpandaops.io/"),
+            ("369", "https://checkpoint.pulsechain.com/"),
+        ] {
+            let c = cfg(&[&format!("--chain={chain}")]);
+            assert_eq!(c.anchor_url.as_str(), anchor);
+        }
+        assert_eq!(slot_of(1), Duration::from_secs(12));
+        assert_eq!(slot_of(11_155_111), Duration::from_secs(12));
+        assert_eq!(slot_of(369), Duration::from_secs(10));
+        assert_eq!(slot_of(943), Duration::from_secs(10));
+        let up = "--upstream.url=https://up.example/k";
+        assert_eq!(cfg(&["--chain=1", up]).upstream_mode, UpstreamMode::Only);
+        assert_eq!(cfg(&["--chain=11155111", up]).upstream_mode, UpstreamMode::Only);
+        assert_eq!(cfg(&["--chain=369", up]).upstream_mode, UpstreamMode::Fallback);
+        let fallback = cfg(&["--chain=1", up, "--upstream.mode=fallback"]);
+        assert_eq!(fallback.upstream_mode, UpstreamMode::Fallback);
+        // No pin ships for Ethereum: the first store is at `--checkpoint` or the anchor.
+        let sc = ["--chain=1", "--head.verify=sync-committee"];
+        assert_eq!(cfg(&sc).checkpoint, None);
+        let root = format!("--checkpoint=0x{}", "ab".repeat(32));
+        let c = cfg(&[sc[0], sc[1], &root]);
+        assert_eq!(c.checkpoint, Some(Checkpoint::Flag(B256::repeat_byte(0xab))));
     }
 
     #[test]
@@ -2147,7 +2240,11 @@ mod tests {
                 "a majority (more than half the URLs), or `1` with `--head.verify=sync-committee`"
                     .to_owned(),
             ),
-            ("upstream.mode", "`fallback` with an upstream URL".to_owned()),
+            (
+                "upstream.mode",
+                "`fallback` with an upstream URL on 369 and 943; `only` on 1 and 11155111"
+                    .to_owned(),
+            ),
             (
                 "discovery",
                 format!("{} without `--peer`, {} with `--peer`", toggle(&[]), toggle(&[peer])),
@@ -2171,19 +2268,24 @@ mod tests {
             (
                 "checkpoint",
                 format!(
-                    "the root pinned for {} (slot {}); none on 943",
+                    "the root pinned for {} (slot {}); none on 943, 1 and 11155111",
                     d.chain_id,
-                    pulsechain_network(d.chain_id).unwrap().checkpoint.unwrap().slot
+                    beacon_network(d.chain_id).unwrap().checkpoint.unwrap().slot
                 ),
             ),
-            (
-                "finalized.url",
+            ("finalized.url", {
+                let at = |chain| {
+                    let url = default_anchor(chain).unwrap();
+                    format!("`{}` on {chain}", url.as_str().trim_end_matches('/'))
+                };
+                assert_eq!(default_anchor(d.chain_id), Some(d.anchor_url.clone()));
                 format!(
-                    "`{}` on {}; none on 943",
-                    d.anchor_url.as_str().trim_end_matches('/'),
-                    d.chain_id
-                ),
-            ),
+                    "{}; {}; {}; none on 943",
+                    at(d.chain_id),
+                    at(ETHEREUM_MAINNET_CHAIN_ID),
+                    at(SEPOLIA_CHAIN_ID)
+                )
+            }),
         ];
         let readme = include_str!("../README.md");
         let cell =
@@ -2441,8 +2543,8 @@ mod tests {
         clap_err(&["--head.verify=bls", "--head.confirm=none"], invalid, want);
         clap_err(&["--discovery=maybe"], invalid, "unknown value `maybe` (on|off)");
         clap_err(&["--max-peers=0"], invalid, "--max-peers must be a number of at least 1");
-        clap_err(&["--chain=1"], invalid, "unsupported --chain 1 (369 or 943)");
-        clap_err(&["--chain=abc"], invalid, "bad --chain `abc` (369 or 943)");
+        clap_err(&["--chain=56"], invalid, "unsupported --chain 56 (369, 943, 1 or 11155111)");
+        clap_err(&["--chain=abc"], invalid, "bad --chain `abc` (369, 943, 1 or 11155111)");
         clap_err(&["--cache.size=3TiB"], invalid, "Invalid unit: TIB. Use B, KB, MB, GB, or TB.");
         clap_err(&["--beacon.poll=10x"], invalid, "unknown time unit \"x\"");
         clap_err(&["--metrics.addr=localhost:9001"], invalid, "invalid socket address");

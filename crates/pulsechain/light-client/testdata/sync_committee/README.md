@@ -46,6 +46,43 @@ forced update, so the steps end at the first `force_update`; the checks after it
 | `capella` `light_client_sync`, `advance_finality_without_sync_committee` | Capella | 5 each |
 | `capella` `supply_sync_committee_from_past_update` | Capella | 1 |
 
+### Later forks (v1.7.0-beta.5)
+
+The Deneb, Electra and Fulu cases come from release **v1.7.0-beta.5**, `minimal.tar.gz`. The same
+script made them, with the release as a third argument:
+
+```sh
+python -I derive_sync.py <dir that holds tests/minimal> <out dir> v1.7.0-beta.5
+```
+
+These cases name the fork of the bootstrap and of each update (`bootstrap_fork`, `update_fork`).
+The files keep the names, and the tests read them. The fork digests also hold Fulu's blob
+parameters (`BLOB_SCHEDULE`); the script computes them as the spec's `compute_fork_digest` does.
+
+| Case | Forks | Updates |
+|---|---|---|
+| `capella` `deneb_fork` | Capella to Deneb | 7 |
+| `capella` `deneb_electra_fork` | Capella to Deneb to Electra | 1 |
+| `capella` `deneb_store_with_legacy_data`, `electra_store_with_legacy_data` | Capella with a later fork | 1 each |
+| `deneb` `light_client_sync`, `advance_finality_without_sync_committee` | Deneb | 5 each |
+| `deneb` `supply_sync_committee_from_past_update`, `electra_store_with_legacy_data` | Deneb | 1 each |
+| `deneb` `electra_fork` | Deneb to Electra | 7 |
+| `electra` `light_client_sync`, `advance_finality_without_sync_committee` | Electra | 5 each |
+| `electra` `supply_sync_committee_from_past_update` | Electra | 1 |
+| `fulu` `light_client_sync`, `advance_finality_without_sync_committee` | Fulu | 5 each |
+| `fulu` `supply_sync_committee_from_past_update` | Fulu | 1 |
+
+The Gloas cases are left out: the crate does not read Gloas light-client data yet.
+
+`later_forks.json` holds, from `mainnet.tar.gz` of the same release:
+
+* `single_merkle_proof`: the `leaf_index` and branch of each proof of Deneb, Electra, Fulu and
+  Gloas (`light_client/single_merkle_proof/*/*/proof.yaml`).
+* `ssz_static`: the Deneb `ExecutionPayloadHeader` and `LightClientHeader` cases 0 and 1, and the
+  Electra `LightClientBootstrap` and `LightClientUpdate` case 0, as hex SSZ with the spec's root.
+
+The `update_ranking` vectors are not used: the node keeps no best update to rank.
+
 ## Real PulseChain 369 block
 
 The `real_369*` files come from `https://checkpoint.pulsechain.com` (Checkpointz v0.24.0) on
