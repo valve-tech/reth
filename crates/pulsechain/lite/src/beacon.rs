@@ -374,7 +374,7 @@ impl BeaconClient {
     pub async fn block(&self, id: &str) -> Result<Value, SourceError> {
         let v = self.beacon_block(id).await?;
         if v.get("version").and_then(Value::as_str) == Some("gloas") {
-            return self.gloas_block(&v).await;
+            return self.gloas_block(&v, GLOAS_WALK).await;
         }
         Ok(v)
     }
@@ -385,19 +385,41 @@ impl BeaconClient {
         self.get_json(&path, MAX_BEACON_BODY, SMALL_TIMEOUT, BLOCK_TIMEOUT, &BLOCK_SHAPE).await
     }
 
+    /// `path` as `shape` keeps it, within one fetch's limits and what is `left` of a walk's
+    /// bytes. The bytes read are taken from `left`.
+    async fn walk_get(
+        &self,
+        path: &str,
+        left: &mut usize,
+        shape: &'static Shape,
+    ) -> Result<Value, SourceError> {
+        let limit = (*left).min(MAX_BEACON_BODY);
+        let body = self.get_body(path, None, limit, SMALL_TIMEOUT, BLOCK_TIMEOUT).await?;
+        *left -= body.len();
+        shape.parse(&body)
+    }
+
     /// The execution block that the Gloas block `v` builds on, in the shape of a block answer.
     ///
     /// A Gloas block commits in its bid to the hash of the execution block it builds on
     /// (`parent_block_hash`). That block's payload came in the envelope of the latest ancestor
     /// whose bid named it (`block_hash`); ancestors between them had no payload. The walk goes
-    /// up `parent_root` to that ancestor, at most [`MAX_EMPTY_SLOTS`] blocks, and each block it
-    /// passes must build on the same hash. Before Gloas the ancestor's own payload is the block.
+    /// up `parent_root` to that ancestor, reading at most [`MAX_EMPTY_SLOTS`] blocks, and each
+    /// block it passes must build on the same hash. Before Gloas the ancestor's own payload is
+    /// the block. The whole walk has one deadline and one byte budget, `limits`.
     ///
     /// The answer names the ancestor as `parent_root`, so the execution parent is the block that
     /// the ancestor builds on. It holds the envelope's payload and requests, and the beacon root
     /// the payload was built on as `parent_beacon_block_root`. [`parse_beacon_block`] checks the
     /// payload against its hash; the caller checks the hash against what it expects.
-    async fn gloas_block(&self, v: &Value) -> Result<Value, SourceError> {
+    async fn gloas_block(&self, v: &Value, limits: WalkLimits) -> Result<Value, SourceError> {
+        tokio::time::timeout(limits.deadline, self.gloas_walk(v, limits.bytes))
+            .await
+            .map_err(|_| SourceError::Timeout)?
+    }
+
+    /// The walk of [`Self::gloas_block`], reading at most `left` bytes.
+    async fn gloas_walk(&self, v: &Value, mut left: usize) -> Result<Value, SourceError> {
         let text = |v: &Value, path: &[&str]| -> Result<String, SourceError> {
             path.iter()
                 .try_fold(v, |v, key| v.get(key))
@@ -410,7 +432,8 @@ impl BeaconClient {
         let want = text(v, &[&BID[..], &["parent_block_hash"]].concat())?;
         let mut at = text(v, &["data", "message", "parent_root"])?;
         for _ in 0..MAX_EMPTY_SLOTS {
-            let b = self.beacon_block(&at).await?;
+            let path = format!("/eth/v2/beacon/blocks/{at}");
+            let b = self.walk_get(&path, &mut left, &BLOCK_SHAPE).await?;
             if b.get("version").and_then(Value::as_str) != Some("gloas") {
                 let hash = ["data", "message", "body", "execution_payload", "block_hash"];
                 if text(&b, &hash)? != want {
@@ -419,7 +442,8 @@ impl BeaconClient {
                 return Ok(b);
             }
             if text(&b, &[&BID[..], &["block_hash"]].concat())? == want {
-                let env = self.envelope(&at).await?;
+                let path = format!("/eth/v1/beacon/execution_payload_envelopes/{at}");
+                let env = self.walk_get(&path, &mut left, &ENVELOPE_SHAPE).await?;
                 let message =
                     env.get("data").and_then(|d| d.get("message")).ok_or(SourceError::Body)?;
                 if text(message, &["beacon_block_root"])? != at {
@@ -448,12 +472,6 @@ impl BeaconClient {
             at = text(&b, &["data", "message", "parent_root"])?;
         }
         Err(SourceError::Body)
-    }
-
-    /// The Gloas execution payload envelope of the block `root`.
-    async fn envelope(&self, root: &str) -> Result<Value, SourceError> {
-        let path = format!("/eth/v1/beacon/execution_payload_envelopes/{root}");
-        self.get_json(&path, MAX_BEACON_BODY, SMALL_TIMEOUT, BLOCK_TIMEOUT, &ENVELOPE_SHAPE).await
     }
 
     /// The finalized beacon block, as [`Self::block`], unless the source marks it not finalized.
@@ -510,9 +528,29 @@ impl BeaconClient {
     }
 }
 
-/// The most Gloas blocks without a payload that a block walks past to the payload it builds on
-/// (see [`BeaconClient::gloas_block`]): two epochs.
+/// Whether verified finality `v` rules out re-seeding at an anchor block (`number`, `hash`) that
+/// the store did not prove finalized: `v` names another block at or above `number`. `held` is the
+/// number of `v`'s block in the held chain. A Gloas header carries no number, so when the chain
+/// does not hold its block either, the anchor cannot be shown above it: that is a contradiction.
+fn verified_contradicts(v: &sync::Verified, held: Option<u64>, number: u64, hash: B256) -> bool {
+    v.block_hash != hash && v.number.or(held).is_none_or(|n| n >= number)
+}
+
+/// The most blocks a Gloas walk reads on its way to the payload a block builds on (see
+/// [`BeaconClient::gloas_block`]): two epochs.
 const MAX_EMPTY_SLOTS: usize = 64;
+
+/// The time and bytes one Gloas walk may take in all.
+#[derive(Debug, Clone, Copy)]
+struct WalkLimits {
+    deadline: Duration,
+    bytes: usize,
+}
+
+/// A walk past a few empty slots reads a few blocks and one envelope. These bound a source that
+/// sends every one of [`MAX_EMPTY_SLOTS`] blocks slowly or at full size: one and a half block
+/// timeouts, and two full bodies.
+const GLOAS_WALK: WalkLimits = WalkLimits { deadline: Duration::from_secs(90), bytes: 64 << 20 };
 
 /// The JSON a beacon answer may hold. A field the shape does not name is skipped while
 /// parsing, never built: a parsed `Value` of small maps costs about 100 times its text.
@@ -2531,10 +2569,8 @@ impl Follower {
         let contradicts = finalized.is_some_and(|f| number < f) ||
             !sync.confirms(hash) &&
                 verified.is_some_and(|v| {
-                    let at = v
-                        .number
-                        .or_else(|| self.chain.by_hash(&v.block_hash).map(|b| b.header.number));
-                    at.is_some_and(|n| n >= number) && v.block_hash != hash
+                    let held = self.chain.by_hash(&v.block_hash).map(|b| b.header.number);
+                    verified_contradicts(&v, held, number, hash)
                 });
         if !contradicts &&
             self.anchor_recent(&block) &&
@@ -3210,8 +3246,12 @@ impl Follower {
             if pending.len() >= MAX_ANCESTORS {
                 return Err(AdvanceError::Gap);
             }
-            // Only the head's parent root was agreed by a quorum or signed by the committee.
-            let trusted = pending.is_empty() && (self.cfg.quorum >= 2 || self.sync.is_some());
+            // Only the head's parent root was agreed by a quorum or signed by the committee. A
+            // Gloas (Amsterdam) head's parent root names the block whose envelope held its
+            // payload, which the walk past empty slots found, so no one signed it.
+            let gloas = cur.block.header.slot_number.is_some();
+            let trusted =
+                pending.is_empty() && !gloas && (self.cfg.quorum >= 2 || self.sync.is_some());
             // A source that was slow on the last ancestor is asked last for the next one.
             self.sort_sources(&mut order);
             order.sort_by_key(|i| last.contains(i));
@@ -8593,5 +8633,79 @@ mod tests {
             parse_beacon_block(&v, child_root.parse().unwrap(), &forks).unwrap_err(),
             PayloadError::HashMismatch
         );
+    }
+
+    /// A Gloas verified header has no block number. When the held chain has diverged and does
+    /// not hold its block either, an anchor on another branch at any number is a contradiction:
+    /// the node cannot show the anchor is above verified finality, so it must not re-seed there.
+    #[test]
+    fn an_unplaced_gloas_finality_contradicts_an_anchor_on_another_branch() {
+        let gloas = sync::Verified {
+            root: B256::repeat_byte(1),
+            block_hash: B256::repeat_byte(2),
+            number: None,
+            parent_root: None,
+        };
+        let other = B256::repeat_byte(3);
+        for anchor_number in [0, 99, 100, u64::MAX] {
+            assert!(verified_contradicts(&gloas, None, anchor_number, other), "{anchor_number}");
+        }
+        // The verified block itself is no contradiction.
+        assert!(!verified_contradicts(&gloas, None, 100, gloas.block_hash));
+        // Held at 100: an anchor at or below it on another branch contradicts; above it does not.
+        assert!(verified_contradicts(&gloas, Some(100), 100, other));
+        assert!(!verified_contradicts(&gloas, Some(100), 101, other));
+        // A pre-Gloas header carries its number.
+        let capella = sync::Verified { number: Some(100), ..gloas };
+        assert!(verified_contradicts(&capella, None, 99, other));
+        assert!(!verified_contradicts(&capella, None, 101, other));
+    }
+
+    /// The whole Gloas walk has one deadline and one byte budget: each fetch stays within its
+    /// own limits, but a walk past slow empty slots, or one that reads too much, stops.
+    #[tokio::test]
+    async fn a_gloas_walk_has_one_deadline_and_one_byte_budget() {
+        let fx: Value =
+            serde_json::from_str(include_str!("../testdata/sepolia_gloas_block.json")).unwrap();
+        let parent_root = fx["parent_root"].as_str().unwrap();
+        let beacon = Fake::start(false, false).await;
+        let serve = |root: &str, v: &Value| {
+            beacon.answer(&format!("/eth/v2/beacon/blocks/{root}"), "200 OK", v.to_string())
+        };
+        serve(parent_root, &fx["parent"]);
+        let envelope = format!("/eth/v1/beacon/execution_payload_envelopes/{parent_root}");
+        beacon.answer(&envelope, "200 OK", fx["envelope"].to_string());
+        // Four empty slots between the child and the parent.
+        let mut below = parent_root.to_owned();
+        for i in 0..4u8 {
+            let root = format!("{:#x}", B256::repeat_byte(0xe0 + i));
+            let mut empty = fx["child"].clone();
+            empty["data"]["message"]["parent_root"] = serde_json::json!(below);
+            empty["data"]["message"]["body"]["signed_execution_payload_bid"]["message"]
+                ["block_hash"] = serde_json::json!(format!("{:#x}", B256::repeat_byte(0x11)));
+            serve(&root, &empty);
+            below = root;
+        }
+        let mut child = fx["child"].clone();
+        child["data"]["message"]["parent_root"] = serde_json::json!(below);
+        let client = BeaconClient::new(beacon.beacon_url());
+        let walk = |deadline: Duration, bytes: usize| {
+            let (client, child) = (client.clone(), child.clone());
+            async move { client.gloas_block(&child, WalkLimits { deadline, bytes }).await }
+        };
+        assert!(walk(Duration::from_secs(10), 1 << 20).await.is_ok());
+        // The envelope alone is about 89 KB.
+        assert_eq!(
+            walk(Duration::from_secs(10), 64 << 10).await.err(),
+            Some(SourceError::TooLarge)
+        );
+        // Each block answer waits 100 ms: five of them pass a 300 ms deadline.
+        beacon.state.lock().block_delay = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        assert_eq!(
+            walk(Duration::from_millis(300), 1 << 20).await.err(),
+            Some(SourceError::Timeout)
+        );
+        assert!(started.elapsed() < Duration::from_millis(450), "{:?}", started.elapsed());
     }
 }

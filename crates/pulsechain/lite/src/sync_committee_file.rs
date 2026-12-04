@@ -14,7 +14,7 @@
 //! a valid point would make every signature fail, and the head would go stale for good.
 
 use crate::{
-    light_client::MAX_CHECKPOINT_AGE,
+    light_client::max_checkpoint_age,
     sync_committee::{
         committee_len, LightClientHeader, LightClientStore, Preset, SyncCommittee,
         SyncCommitteeError, GLOAS_HEADER_LEN,
@@ -34,10 +34,6 @@ use std::{
 pub const FILE_NAME: &str = "sync-committee.ssz";
 /// The layout version this binary writes and reads.
 const FORMAT_VERSION: u64 = 1;
-/// A saved finalized header older than this is not used. It is the checkpoint's limit, so the
-/// node never drops a store it verified itself for an older checkpoint, and the catch-up has the
-/// same bound (see [`MAX_CHECKPOINT_AGE`]).
-pub const MAX_AGE: Duration = MAX_CHECKPOINT_AGE;
 /// The largest file read. A `PulseChain` store is about 50 KB.
 const MAX_FILE_BYTES: u64 = 1 << 20;
 /// The length of the trailing checksum.
@@ -79,8 +75,12 @@ pub enum LoadError {
         want: B256,
     },
     /// The saved finalized header is too old.
-    #[error("the saved finalized header at slot {slot} is {age_secs} s old, more than {} s", MAX_AGE.as_secs())]
+    #[error(
+        "the saved finalized header at slot {slot} is {age_secs} s old, more than {max_secs} s"
+    )]
     Stale {
+        /// The chain's limit: [`max_checkpoint_age`].
+        max_secs: u64,
         /// The header's slot.
         slot: u64,
         /// Its age by the wall clock.
@@ -234,8 +234,11 @@ impl SyncCommitteeFile {
                 beacon.genesis_time.saturating_add(slot.saturating_mul(beacon.seconds_per_slot)),
             );
         let age = now.duration_since(slot_time).unwrap_or_default();
-        if age > MAX_AGE {
-            return Err(LoadError::Stale { slot, age_secs: age.as_secs() });
+        // A saved store has the checkpoint's limit, so the node never drops a store it verified
+        // itself for an older checkpoint, and the catch-up has the same bound.
+        let max = max_checkpoint_age(&beacon);
+        if age > max {
+            return Err(LoadError::Stale { slot, age_secs: age.as_secs(), max_secs: max.as_secs() });
         }
         Ok(LightClientStore::restore(preset, beacon, finalized_header, current, next)?)
     }
@@ -425,7 +428,8 @@ mod tests {
         let age_secs = days(30).as_secs() + 1;
         assert!(matches!(
             decode(days(30) + Duration::from_secs(1)),
-            Err(LoadError::Stale { slot: s, age_secs: a }) if s == slot && a == age_secs
+            Err(LoadError::Stale { slot: s, age_secs: a, max_secs }) if s == slot && a == age_secs &&
+                max_secs == days(30).as_secs()
         ));
     }
 

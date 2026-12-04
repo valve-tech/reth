@@ -13,7 +13,7 @@ use crate::{
 };
 use reth_pulsechain_forks::network::{pulsechain_network, PulsechainBeacon};
 use reth_pulsechain_light_client::{
-    checkpoint::{shipped_bootstrap, stale_days, Checkpoint, MAX_CHECKPOINT_AGE, REFRESH_HINT},
+    checkpoint::{max_checkpoint_age, shipped_bootstrap, stale_days, Checkpoint, REFRESH_HINT},
     derive::CheckedState,
     sync_committee::{LightClientBootstrap, LightClientStore, Preset},
 };
@@ -67,8 +67,8 @@ pub enum RunError {
     /// no checkpoint and the server would serve nothing new.
     #[error(transparent)]
     NotChained(SelfCheckError),
-    /// The checkpoint's block is older than [`MAX_CHECKPOINT_AGE`].
-    #[error("{}", stale_checkpoint(.checkpoint, *.slot, *.age_days))]
+    /// The checkpoint's block is older than [`max_checkpoint_age`].
+    #[error("{}", stale_checkpoint(.checkpoint, *.slot, *.age_days, *.max_days))]
     StaleCheckpoint {
         /// The checkpoint.
         checkpoint: Checkpoint,
@@ -76,6 +76,8 @@ pub enum RunError {
         slot: u64,
         /// Its block's age in days, rounded up.
         age_days: u64,
+        /// The chain's limit in days: [`max_checkpoint_age`].
+        max_days: u64,
     },
     /// The API address did not bind.
     #[error("cannot listen on {addr}: {source}")]
@@ -323,7 +325,7 @@ async fn build_bootstrap(
     Ok(checked.bootstrap())
 }
 
-/// Refuses `checkpoint` when the block at `slot` is older than [`MAX_CHECKPOINT_AGE`] at `now`.
+/// Refuses `checkpoint` when the block at `slot` is older than [`max_checkpoint_age`] at `now`.
 fn check_age(
     checkpoint: Checkpoint,
     slot: u64,
@@ -332,13 +334,17 @@ fn check_age(
 ) -> Result<(), RunError> {
     match stale_days(slot, pins, now) {
         None => Ok(()),
-        Some(age_days) => Err(RunError::StaleCheckpoint { checkpoint, slot, age_days }),
+        Some(age_days) => Err(RunError::StaleCheckpoint {
+            checkpoint,
+            slot,
+            age_days,
+            max_days: max_checkpoint_age(pins).as_secs() / 86_400,
+        }),
     }
 }
 
 /// The text of [`RunError::StaleCheckpoint`].
-fn stale_checkpoint(checkpoint: &Checkpoint, slot: u64, age_days: u64) -> String {
-    let max = MAX_CHECKPOINT_AGE.as_secs() / 86_400;
+fn stale_checkpoint(checkpoint: &Checkpoint, slot: u64, age_days: u64, max: u64) -> String {
     match checkpoint {
         Checkpoint::Pinned(pin) => format!(
             "the checkpoint pinned for this chain (slot {slot}, taken {}) is {age_days} days old, \
@@ -401,7 +407,7 @@ mod tests {
     };
     use alloy_primitives::B256;
     use reth_pulsechain_forks::network::BeaconCheckpoint;
-    use reth_pulsechain_light_client::json::PinError;
+    use reth_pulsechain_light_client::{checkpoint::MAX_CHECKPOINT_AGE, json::PinError};
     use std::time::UNIX_EPOCH;
     use url::Url;
 

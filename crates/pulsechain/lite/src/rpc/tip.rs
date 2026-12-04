@@ -329,13 +329,15 @@ impl TipOracle {
         }
     }
 
-    /// The tip at `head` over `blocks`, its [`window`], whose tips are cached: computes and
-    /// stores the answer. A block that is no longer cached gives no sample.
+    /// The tip at `head` over `blocks`, its [`window`], from their cached tips: computes and
+    /// stores the answer.
     ///
-    /// Under geth's rules (`SuggestTipCap`) a block with no sample gives the last answer, and
-    /// each block that gives one value reads one more block, while the values taken, this one
-    /// and the blocks still to read stay under 40. geth reads its blocks in parallel; this reads
-    /// them from the head down, the order a sequential geth would take.
+    /// Under Erigon's rules a block that is no longer cached gives no sample. Under geth's rules
+    /// (`SuggestTipCap`) a block with no value, or no longer cached, gives the last answer as its
+    /// one value. Each block that gives one value reads one more block, while one is left in
+    /// `blocks` and the values taken so far, one more and the blocks still to read stay under
+    /// 40. geth reads its blocks in parallel; this reads them from the head down, the order a
+    /// sequential geth would take.
     pub(super) fn answer_over(&self, head: &B256, blocks: &[HeldBlock]) -> u128 {
         let mut last = self.last.lock();
         let samples: Vec<u128> = {

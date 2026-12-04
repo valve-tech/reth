@@ -560,12 +560,13 @@ pub struct LiteArgs {
     pub head_verify: HeadVerify,
     /// Trusted finalized beacon block root (`0x` hex) that the first
     /// `--head.verify=sync-committee` bootstrap proves the first committee from. Default: the root
-    /// pinned for the chain. 943 has no pin, so there the anchor's finalized root decides the
-    /// first committee.
+    /// pinned for the chain. 943 and Sepolia have no pin, so there the anchor's finalized root
+    /// decides the first committee.
     ///
     /// This flag wins over the pin, and a usable store file wins over both. The node refuses a
-    /// root or a pin whose block is more than 30 days old. The flag is refused without
-    /// `--head.verify=sync-committee`.
+    /// root or a pin whose block is older than the chain's limit: 30 days on `PulseChain`, and
+    /// inside the weak-subjectivity period on Ethereum (14 days on 1, 1 day on 11155111). The
+    /// flag is refused without `--head.verify=sync-committee`.
     #[arg(long = "checkpoint", value_name = "ROOT")]
     pub checkpoint: Option<B256>,
     /// Latest and state reads answer -32000 "head is stale" when the head block is older than
@@ -2269,14 +2270,16 @@ mod tests {
                     MAX_CACHE_BYTES >> 30
                 ),
             ),
-            (
-                "checkpoint",
+            ("checkpoint", {
+                let slot = |chain| beacon_network(chain).unwrap().checkpoint.unwrap().slot;
                 format!(
-                    "the root pinned for {} (slot {}); none on 943, 1 and 11155111",
+                    "the root pinned for {} (slot {}) and 1 (slot {}); none on 943 and \
+                         11155111",
                     d.chain_id,
-                    beacon_network(d.chain_id).unwrap().checkpoint.unwrap().slot
-                ),
-            ),
+                    slot(d.chain_id),
+                    slot(ETHEREUM_MAINNET_CHAIN_ID)
+                )
+            }),
             ("finalized.url", {
                 let at = |chain| {
                     let url = default_anchor(chain).unwrap();

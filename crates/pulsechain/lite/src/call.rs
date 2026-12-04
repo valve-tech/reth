@@ -210,20 +210,32 @@ fn build_tx(
     }
     // From Prague on the call runs as an EIP-7702 transaction, as geth's does: the EVM checks
     // each authorization's chain, nonce and signature against the state, and skips a bad one.
-    let authorizations = req.authorization_list.clone().filter(|l| !l.is_empty());
-    if authorizations.is_some() &&
-        !ctx.evm.chain_spec().is_prague_active_at_timestamp(header.timestamp)
-    {
-        return Err(CallError::Invalid("authorizationList is not supported".into()));
-    }
+    // As geth's preCheck, any list is checked from Prague on, an empty one too.
+    let prague = ctx.evm.chain_spec().is_prague_active_at_timestamp(header.timestamp);
+    let authorizations = match req.authorization_list.clone() {
+        Some(list) if prague => Some(list),
+        Some(list) if !list.is_empty() => {
+            return Err(CallError::Invalid("authorizationList is not supported".into()))
+        }
+        _ => None,
+    };
     let gas_price = effective_gas_price(req, header.base_fee_per_gas)?;
     let input = req.input.input.clone().or_else(|| req.input.data.clone()).unwrap_or_default();
     let to = req.to.unwrap_or(TxKind::Create);
     let value = req.value.unwrap_or(U256::ZERO);
     let tx = if let Some(authorization_list) = authorizations {
+        // geth's CheckSetCodeTx, with its errors and the sender.
+        let sender = req.from.unwrap_or_default();
         let TxKind::Call(to) = to else {
-            return Err(CallError::Invalid("set code tx can't be a create transaction".into()));
+            return Err(CallError::Invalid(format!(
+                "EIP-7702 transaction cannot be used to create contract (sender {sender})"
+            )));
         };
+        if authorization_list.is_empty() {
+            return Err(CallError::Invalid(format!(
+                "EIP-7702 transaction with empty auth list (sender {sender})"
+            )));
+        }
         // As geth's ToMessage: `gasPrice` is both the fee cap and the tip, else a missing fee
         // field is zero.
         let (max_fee_per_gas, max_priority_fee_per_gas) = match req.gas_price {
@@ -1214,7 +1226,7 @@ mod tests {
 
     /// On Ethereum from Prague on, an authorization list runs: a signed authorization makes its
     /// authority's code a delegation to `VIEW`, and one with a wrong nonce is skipped. A create
-    /// cannot carry one.
+    /// cannot carry one, and an empty list is refused, with geth's errors.
     #[tokio::test]
     async fn an_authorization_list_delegates_on_ethereum() {
         use alloy_eips::eip7702::Authorization;
@@ -1247,10 +1259,20 @@ mod tests {
             TransactionRequest { authorization_list: Some(vec![sign(5)]), ..to_authority() };
         assert_eq!(eth_call(&ctx, stale, &h).await.unwrap(), CallOutcome::Success(Bytes::new()));
         let create = TransactionRequest { to: None, ..delegated };
+        let sender = Address::ZERO;
         assert_eq!(
             eth_call(&ctx, create, &h).await.unwrap_err(),
-            CallError::Invalid("set code tx can't be a create transaction".into())
+            CallError::Invalid(format!(
+                "EIP-7702 transaction cannot be used to create contract (sender {sender})"
+            ))
         );
+        // An empty list is refused, as geth's ErrEmptyAuthList.
+        let empty = TransactionRequest { authorization_list: Some(Vec::new()), ..to_authority() };
+        let want = CallError::Invalid(format!(
+            "EIP-7702 transaction with empty auth list (sender {sender})"
+        ));
+        assert_eq!(eth_call(&ctx, empty.clone(), &h).await.unwrap_err(), want);
+        assert_eq!(eth_estimate_gas(&ctx, empty, &h).await.unwrap_err(), want);
     }
 
     /// The BASEFEE, GASPRICE and BALANCE(origin) that `FEE_READER` reports.

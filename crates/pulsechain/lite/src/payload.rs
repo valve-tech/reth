@@ -278,8 +278,8 @@ pub fn parse_beacon_block(
     let gloas = p.get("block_access_list").is_some() || p.get("slot_number").is_some();
     let ok = match profile {
         Profile::Paris => false,
-        Profile::Shanghai => !has_blobs && !has_requests,
-        Profile::Cancun => has_blobs && !has_requests,
+        Profile::Shanghai => !has_blobs && !has_requests && !gloas,
+        Profile::Cancun => has_blobs && !has_requests && !gloas,
         Profile::Prague => has_blobs && has_requests && !gloas,
         Profile::Amsterdam => has_blobs && has_requests && gloas,
     };
@@ -472,6 +472,17 @@ mod tests {
             parse_beacon_block(&p.json, p.root, &forks(Fork::Cancun)).unwrap_err(),
             PayloadError::ForkMismatch
         );
+        // A payload with an Amsterdam field reads only at Amsterdam.
+        for fork in [Fork::Shanghai, Fork::Cancun, Fork::Prague] {
+            let mut b = make(fork, 5, B256::repeat_byte(1), B256::repeat_byte(2), "");
+            b.json["data"]["message"]["body"]["execution_payload"]["slot_number"] =
+                serde_json::json!("7");
+            assert_eq!(
+                parse_beacon_block(&b.json, b.root, &forks(fork)).unwrap_err(),
+                PayloadError::ForkMismatch,
+                "{fork:?}"
+            );
+        }
         // PulseChain runs Shanghai, with no Cancun: its schedule refuses the blob fields.
         for id in [369, 943] {
             let s = ForkSchedule::for_chain(id).unwrap();

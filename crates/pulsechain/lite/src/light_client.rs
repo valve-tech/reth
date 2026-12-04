@@ -18,13 +18,13 @@ use crate::{
 use alloy_primitives::B256;
 use reth_pulsechain_forks::network::PulsechainBeacon;
 pub(crate) use reth_pulsechain_light_client::json::UpdateKind;
+pub use reth_pulsechain_light_client::{
+    checkpoint::{max_checkpoint_age, Checkpoint, MAX_CHECKPOINT_AGE},
+    json::{Genesis, ScheduledFork},
+};
 use reth_pulsechain_light_client::{
     checkpoint::{shipped_bootstrap, stale_days, REFRESH_HINT},
     json::{self, JsonError},
-};
-pub use reth_pulsechain_light_client::{
-    checkpoint::{Checkpoint, MAX_CHECKPOINT_AGE},
-    json::{Genesis, ScheduledFork},
 };
 use serde::Deserialize;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -52,7 +52,7 @@ pub const MAX_UPDATES: usize = 16;
 /// How a source or the anchor differs from the pinned chain values, or why it did not answer.
 pub type PinError = json::PinError<SourceError>;
 
-/// Refuses `checkpoint` when the block at `slot` is older than [`MAX_CHECKPOINT_AGE`] at `now`.
+/// Refuses `checkpoint` when the block at `slot` is older than [`max_checkpoint_age`] at `now`.
 fn check_age(
     checkpoint: Checkpoint,
     slot: u64,
@@ -61,9 +61,12 @@ fn check_age(
 ) -> Result<(), SyncCommitteeStartError> {
     match stale_days(slot, pins, now) {
         None => Ok(()),
-        Some(age_days) => {
-            Err(SyncCommitteeStartError::StaleCheckpoint { checkpoint, slot, age_days })
-        }
+        Some(age_days) => Err(SyncCommitteeStartError::StaleCheckpoint {
+            checkpoint,
+            slot,
+            age_days,
+            max_days: max_checkpoint_age(pins).as_secs() / 86_400,
+        }),
     }
 }
 
@@ -115,8 +118,8 @@ pub enum SyncCommitteeStartError {
         /// Each source's host label and how it differs.
         sources: String,
     },
-    /// The checkpoint's block is older than [`MAX_CHECKPOINT_AGE`].
-    #[error("{}", stale_checkpoint(.checkpoint, *.slot, *.age_days))]
+    /// The checkpoint's block is older than [`max_checkpoint_age`].
+    #[error("{}", stale_checkpoint(.checkpoint, *.slot, *.age_days, *.max_days))]
     StaleCheckpoint {
         /// The checkpoint.
         checkpoint: Checkpoint,
@@ -124,6 +127,8 @@ pub enum SyncCommitteeStartError {
         slot: u64,
         /// Its block's age in days, rounded up.
         age_days: u64,
+        /// The chain's limit in days: [`max_checkpoint_age`].
+        max_days: u64,
     },
     /// No source served a usable bootstrap at a [`Checkpoint`] root.
     #[error("{}", checkpoint_not_served(.checkpoint, .sources))]
@@ -148,8 +153,7 @@ pub enum SyncCommitteeStartError {
 }
 
 /// The text of [`SyncCommitteeStartError::StaleCheckpoint`].
-fn stale_checkpoint(checkpoint: &Checkpoint, slot: u64, age_days: u64) -> String {
-    let max = MAX_CHECKPOINT_AGE.as_secs() / 86_400;
+fn stale_checkpoint(checkpoint: &Checkpoint, slot: u64, age_days: u64, max: u64) -> String {
     match checkpoint {
         Checkpoint::Pinned(pin) => format!(
             "the checkpoint pinned for this chain (slot {slot}, taken {}) is {age_days} days old, \
@@ -393,7 +397,7 @@ pub async fn check_quorum_start(
 /// source for good. At least one source must match.
 ///
 /// The first store comes from `from`. A saved store (from [`crate::sync_committee_file`]) is used
-/// as it is. A [`Checkpoint`] must be at most [`MAX_CHECKPOINT_AGE`] old at `now`, and one source
+/// as it is. A [`Checkpoint`] must be at most [`max_checkpoint_age`] old at `now`, and one source
 /// must serve a bootstrap at its root that [`LightClientStore::bootstrap`] accepts. In both cases
 /// the anchor is not asked anything. With [`StartFrom::Anchor`] the anchor must match the pins
 /// too, and the bootstrap is at its finalized root. One source must then serve `updates` for the
@@ -873,6 +877,7 @@ pub(crate) mod tests {
                 checkpoint: Checkpoint::Flag(root),
                 slot: 11_167_808,
                 age_days: 45,
+                max_days: 30,
             }
         );
         assert_eq!(

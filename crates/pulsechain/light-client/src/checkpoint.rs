@@ -7,10 +7,13 @@ use crate::{
     sync_committee::{LightClientBootstrap, Preset},
 };
 use alloy_primitives::B256;
-use reth_pulsechain_forks::network::{BeaconCheckpoint, PulsechainBeacon};
+use reth_pulsechain_forks::network::{
+    beacon_network, BeaconCheckpoint, PulsechainBeacon, ETHEREUM_MAINNET_CHAIN_ID, SEPOLIA_CHAIN_ID,
+};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The oldest [`Checkpoint`] a first store starts from, by its slot.
+/// The oldest [`Checkpoint`] a first store starts from on `PulseChain`, by its slot. See
+/// [`max_checkpoint_age`] for every chain.
 ///
 /// An old root is a risk. The older it is, the more past committees a hostile source can choose
 /// from to sign a made-up chain of rotations, and sync-committee members are not slashed for
@@ -24,6 +27,34 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// each period with no pruning, but only for periods it imported with `--light-client-server`
 /// on, so the catch-up needs a source whose server ran since the checkpoint's period.
 pub const MAX_CHECKPOINT_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// The oldest checkpoint, or saved store, a first store of the chain of `pins` starts from.
+///
+/// On Ethereum it is inside the weak-subjectivity period of the Electra spec
+/// (`compute_weak_subjectivity_period`): `256 + SAFETY_DECAY * T // (2 * delta * 100)` epochs,
+/// where `T` is the total active balance and `delta = max(128 ETH, T // 65536)` is the churn
+/// limit.
+/// * Mainnet: about 34M ETH, so `delta = T // 65536` and the period is `256 + 10 * 65536 // 200 =
+///   3532` epochs of 384 s, 15.7 days. The limit is 14 days.
+/// * Sepolia: 60,918 ETH in 1873 active validators (finalized state, 2026-12-04), so `delta = 128
+///   ETH` and the period is `256 + 609,180 // 25,600 = 279` epochs, 1.24 days. The limit is 1 day.
+///
+/// `PulseChain` keeps [`MAX_CHECKPOINT_AGE`] (30 days). It runs Capella, where the phase0
+/// formula applies. With 46,540 active validators near 32M PLS each (369's finalized state,
+/// 2026-12-04) and the mainnet churn constants, that formula gives about 833 epochs of 320 s
+/// (3.1 days). This is a known gap that the owner decides on.
+pub fn max_checkpoint_age(pins: &PulsechainBeacon) -> Duration {
+    const DAY: u64 = 24 * 60 * 60;
+    let ethereum = |chain_id| beacon_network(chain_id).map(|n| n.beacon.genesis_validators_root);
+    let root = Some(pins.genesis_validators_root);
+    if root == ethereum(ETHEREUM_MAINNET_CHAIN_ID) {
+        Duration::from_secs(14 * DAY)
+    } else if root == ethereum(SEPOLIA_CHAIN_ID) {
+        Duration::from_secs(DAY)
+    } else {
+        MAX_CHECKPOINT_AGE
+    }
+}
 
 /// What an operator runs to get a fresh checkpoint root.
 pub const REFRESH_HINT: &str = "crates/pulsechain/lite/scripts/checkpoint-root.sh <beacon-url> \
@@ -50,13 +81,13 @@ impl Checkpoint {
 }
 
 /// Returns the age in days, rounded up, of the block at `slot` on the chain of `pins` when it is
-/// older than [`MAX_CHECKPOINT_AGE`] at `now`, and `None` when it is not.
+/// older than [`max_checkpoint_age`] at `now`, and `None` when it is not.
 pub fn stale_days(slot: u64, pins: &PulsechainBeacon, now: SystemTime) -> Option<u64> {
     let start = pins.genesis_time.saturating_add(slot.saturating_mul(pins.seconds_per_slot));
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let age_secs = now.saturating_sub(start);
     // Rounded up, so a refusal never names an age at the limit.
-    (age_secs > MAX_CHECKPOINT_AGE.as_secs()).then(|| age_secs.div_ceil(86_400))
+    (age_secs > max_checkpoint_age(pins).as_secs()).then(|| age_secs.div_ceil(86_400))
 }
 
 /// The bootstrap that ships with the binary at `root`, if one does.
@@ -136,5 +167,14 @@ mod tests {
         assert_eq!(stale_days(10, &pins, at(45 * 86_400)), Some(45));
         // A clock before the block is not an age.
         assert_eq!(stale_days(10, &pins, UNIX_EPOCH), None);
+        // Ethereum's limits stay inside the weak-subjectivity period.
+        for (chain_id, days) in [(1, 14), (11_155_111, 1)] {
+            let pins = beacon_network(chain_id).unwrap().beacon;
+            assert_eq!(max_checkpoint_age(&pins), Duration::from_secs(days * 86_400));
+            let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(pins.genesis_time + 120 + secs);
+            assert_eq!(stale_days(10, &pins, at(days * 86_400)), None);
+            assert_eq!(stale_days(10, &pins, at(days * 86_400 + 1)), Some(days + 1));
+        }
+        assert_eq!(max_checkpoint_age(&pins), MAX_CHECKPOINT_AGE);
     }
 }
