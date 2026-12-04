@@ -252,7 +252,8 @@ pub const SEPOLIA_CHAIN_ID: u64 = 11_155_111;
 /// (2026-10-06). A new fork is one new entry here, and a source that schedules a fork the entry
 /// lacks fails the start checks.
 ///
-/// Neither chain has a checkpoint pin: give `--checkpoint` (see the reth-lite README).
+/// Mainnet has a checkpoint pin; refresh it as [`PulsechainNetwork::checkpoint`] says. Sepolia has
+/// none: give `--checkpoint` (see the reth-lite README).
 pub const ETHEREUM_NETWORKS: [BeaconNetwork; 2] = [
     BeaconNetwork {
         chain_id: ETHEREUM_MAINNET_CHAIN_ID,
@@ -296,7 +297,17 @@ pub const ETHEREUM_NETWORKS: [BeaconNetwork; 2] = [
                 },
             ],
         },
-        checkpoint: None,
+        // Made by `checkpoint-root.sh -o light-client/checkpoints/1.json
+        // https://mainnet.checkpoint.sigp.io https://ethereum-beacon-api.publicnode.com` on
+        // 2026-12-04: Sigma Prime's Checkpointz gave the finalized root, and publicnode called it
+        // finalized and canonical with the same header and served the bootstrap, whose header
+        // hashes to the root. `lodestar-mainnet.chainsafe.io` serves the same bootstrap, and a
+        // public RPC gives its execution block hash (block 26554900).
+        checkpoint: Some(BeaconCheckpoint {
+            root: b256!("0x900aa46287a00997ec0d6369a9c16e42f69db8f6974004e41452227c28d3a205"),
+            slot: 15_795_040,
+            taken: "2026-12-04",
+        }),
     },
     BeaconNetwork {
         chain_id: SEPOLIA_CHAIN_ID,
@@ -469,8 +480,8 @@ mod tests {
         era * 146_097 + doe - 719_468
     }
 
-    /// Each pin is a Capella block, and it was taken on or after the day of its slot, within a
-    /// week: a later date would hide its real age.
+    /// Each pin is a Capella block on `PulseChain` and a Fulu block on Ethereum, and it was taken
+    /// on or after the day of its slot, within a week: a later date would hide its real age.
     #[test]
     fn checkpoints_are_capella_blocks_taken_on_their_day() {
         assert_eq!(days_from_civil("1970-01-01"), 0);
@@ -487,7 +498,15 @@ mod tests {
             assert!((day..day + 7).contains(&taken), "chain {}: {}", network.chain_id, pin.taken);
         }
         assert_eq!(pinned, 1, "369 has a pin; 943 has none yet");
-        assert!(ETHEREUM_NETWORKS.iter().all(|n| n.checkpoint.is_none()));
+        let ethereum: Vec<_> =
+            ETHEREUM_NETWORKS.iter().filter(|n| n.checkpoint.is_some()).collect();
+        assert_eq!(ethereum.len(), 1, "mainnet has a pin; Sepolia has none yet");
+        for network in ethereum {
+            let (pin, beacon) = (network.checkpoint.unwrap(), network.beacon);
+            assert_eq!(beacon.fork_at_epoch(pin.slot / 32).fork, BeaconFork::Fulu);
+            let day = i64::try_from((beacon.genesis_time + pin.slot * 12) / 86_400).unwrap();
+            assert!((day..day + 7).contains(&days_from_civil(pin.taken)));
+        }
     }
 
     /// The upstream crates that cannot see this table ask

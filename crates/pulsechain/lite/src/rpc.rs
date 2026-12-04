@@ -2075,9 +2075,9 @@ fn warm_key(method: &str, p: &Value) -> (B256, usize) {
 }
 
 /// Refuses call fields that change gas or execution but that the call does not model. An access
-/// list is modelled (the call runs as an EIP-2930 or EIP-1559 transaction); blobs and
-/// authorizations are not: `PulseChain` schedules neither Cancun nor Prague, and the call does
-/// not model them on Ethereum.
+/// list is modelled (the call runs as an EIP-2930 or EIP-1559 transaction), and on Ethereum so
+/// are authorizations (an EIP-7702 transaction, from Prague on). Blobs are not: `PulseChain`
+/// schedules neither Cancun nor Prague, and the call does not model blobs on Ethereum.
 fn check_call_fields(req: &TransactionRequest, chain_id: u64) -> Result<(), RpcError> {
     // As geth's `checkBlobFeeCap`, before any other check.
     let hashes = req.blob_versioned_hashes.as_ref();
@@ -2091,7 +2091,9 @@ fn check_call_fields(req: &TransactionRequest, chain_id: u64) -> Result<(), RpcE
     if hashes.is_some() || req.sidecar.is_some() {
         return Err(RpcError::params("blob transactions are not supported by the lite node"));
     }
-    if req.authorization_list.as_ref().is_some_and(|l| !l.is_empty()) {
+    if !crate::config::is_ethereum(chain_id) &&
+        req.authorization_list.as_ref().is_some_and(|l| !l.is_empty())
+    {
         return Err(RpcError::params("authorizationList is not supported by the lite node"));
     }
     if let Some(have) = req.chain_id.filter(|id| *id != chain_id) {

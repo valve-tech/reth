@@ -23,7 +23,7 @@ use crate::{
 use alloy_consensus::{
     constants::KECCAK_EMPTY,
     transaction::{Recovered, Transaction},
-    Header, TxEip1559, TxEip2930, TxLegacy,
+    Header, TxEip1559, TxEip2930, TxEip7702, TxLegacy,
 };
 use alloy_primitives::{Address, Bytes, TxKind, U256};
 use alloy_rpc_types_eth::TransactionRequest;
@@ -34,7 +34,7 @@ use evm2::{
     registry::HandlerError,
     EvmFeatures, EvmTypesHost, ExecutionError, Inspector, InspectorConfig, OpcodeSet,
 };
-use reth_chainspec::ChainSpec;
+use reth_chainspec::{ChainSpec, EthereumHardforks};
 use reth_evm::{ConfigureEvm, EvmEnv, EvmEnvFor};
 use reth_evm_ethereum::EthEvmConfig;
 use std::{
@@ -208,14 +208,44 @@ fn build_tx(
     if req.blob_versioned_hashes.as_ref().is_some_and(|h| !h.is_empty()) {
         return Err(CallError::Invalid("blobVersionedHashes are not supported".into()));
     }
-    if req.authorization_list.as_ref().is_some_and(|l| !l.is_empty()) {
+    // From Prague on the call runs as an EIP-7702 transaction, as geth's does: the EVM checks
+    // each authorization's chain, nonce and signature against the state, and skips a bad one.
+    let authorizations = req.authorization_list.clone().filter(|l| !l.is_empty());
+    if authorizations.is_some() &&
+        !ctx.evm.chain_spec().is_prague_active_at_timestamp(header.timestamp)
+    {
         return Err(CallError::Invalid("authorizationList is not supported".into()));
     }
     let gas_price = effective_gas_price(req, header.base_fee_per_gas)?;
     let input = req.input.input.clone().or_else(|| req.input.data.clone()).unwrap_or_default();
     let to = req.to.unwrap_or(TxKind::Create);
     let value = req.value.unwrap_or(U256::ZERO);
-    let tx = if req.max_fee_per_gas.is_some() || req.max_priority_fee_per_gas.is_some() {
+    let tx = if let Some(authorization_list) = authorizations {
+        let TxKind::Call(to) = to else {
+            return Err(CallError::Invalid("set code tx can't be a create transaction".into()));
+        };
+        // As geth's ToMessage: `gasPrice` is both the fee cap and the tip, else a missing fee
+        // field is zero.
+        let (max_fee_per_gas, max_priority_fee_per_gas) = match req.gas_price {
+            Some(price) => (price, price),
+            None => (req.max_fee_per_gas.unwrap_or(0), req.max_priority_fee_per_gas.unwrap_or(0)),
+        };
+        TxEnvelope::Eip7702(
+            TxEip7702 {
+                chain_id: ctx.chain_id,
+                nonce: 0,
+                gas_limit: gas,
+                max_fee_per_gas,
+                max_priority_fee_per_gas,
+                to,
+                value,
+                access_list: req.access_list.clone().unwrap_or_default(),
+                authorization_list,
+                input,
+            }
+            .into(),
+        )
+    } else if req.max_fee_per_gas.is_some() || req.max_priority_fee_per_gas.is_some() {
         // The 1559 form checks the balance against the fee cap, as geth's buyGas does.
         TxEnvelope::Eip1559(TxEip1559 {
             chain_id: ctx.chain_id,
@@ -1180,6 +1210,47 @@ mod tests {
         ctx.chain_id = 1;
         let out = eth_call(&ctx, call_to(DELEGATED), &h).await.unwrap();
         assert_eq!(out, CallOutcome::Success(Bytes::from(U256::from(0x2a).to_be_bytes::<32>())));
+    }
+
+    /// On Ethereum from Prague on, an authorization list runs: a signed authorization makes its
+    /// authority's code a delegation to `VIEW`, and one with a wrong nonce is skipped. A create
+    /// cannot carry one.
+    #[tokio::test]
+    async fn an_authorization_list_delegates_on_ethereum() {
+        use alloy_eips::eip7702::Authorization;
+        let (mut ctx, h, _) = setup(OnMiss::Fetch);
+        ctx.evm = EthEvmConfig::new(reth_chainspec::MAINNET.clone());
+        ctx.chain_id = 1;
+        let key = secp256k1::SecretKey::from_secret_bytes([0x42; 32]).unwrap();
+        let public = key.public_key().serialize_uncompressed();
+        let authority = Address::from_raw_public_key(&public[1..]);
+        let sign = |nonce: u64| {
+            let auth = Authorization { chain_id: U256::from(1), address: VIEW, nonce };
+            let msg = secp256k1::Message::from_digest(auth.signature_hash().0);
+            let (id, rs) =
+                secp256k1::ecdsa::RecoverableSignature::sign_ecdsa_recoverable(msg, &key)
+                    .serialize_compact();
+            let sig = alloy_primitives::Signature::from_bytes_and_parity(&rs, u8::from(id) == 1);
+            auth.into_signed(sig)
+        };
+        let to_authority = || call_to(authority);
+        assert_eq!(
+            eth_call(&ctx, to_authority(), &h).await.unwrap(),
+            CallOutcome::Success(Bytes::new())
+        );
+        let delegated =
+            TransactionRequest { authorization_list: Some(vec![sign(0)]), ..to_authority() };
+        let want = CallOutcome::Success(Bytes::from(U256::from(0x2a).to_be_bytes::<32>()));
+        assert_eq!(eth_call(&ctx, delegated.clone(), &h).await.unwrap(), want);
+        assert!(eth_estimate_gas(&ctx, delegated.clone(), &h).await.is_ok());
+        let stale =
+            TransactionRequest { authorization_list: Some(vec![sign(5)]), ..to_authority() };
+        assert_eq!(eth_call(&ctx, stale, &h).await.unwrap(), CallOutcome::Success(Bytes::new()));
+        let create = TransactionRequest { to: None, ..delegated };
+        assert_eq!(
+            eth_call(&ctx, create, &h).await.unwrap_err(),
+            CallError::Invalid("set code tx can't be a create transaction".into())
+        );
     }
 
     /// The BASEFEE, GASPRICE and BALANCE(origin) that `FEE_READER` reports.

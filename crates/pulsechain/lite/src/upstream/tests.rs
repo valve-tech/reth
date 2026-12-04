@@ -1527,8 +1527,49 @@ async fn replay(fixture: Arc<Value>) -> Url {
 /// aggregator).
 #[tokio::test]
 async fn mainnet_calls_after_osaka_run_on_proved_state() {
-    use reth_chainspec::EthereumHardforks;
     let fixture: Arc<Value> = Arc::new(serde_json::from_str(MAINNET_CALLS).unwrap());
+    let (ctx, header) = mainnet_ctx(fixture.clone()).await;
+    for call in fixture["calls"].as_array().unwrap() {
+        let want: Bytes = serde_json::from_value(call["result"].clone()).unwrap();
+        let got = crate::call::eth_call(&ctx, mainnet_call(call), &header).await.unwrap();
+        assert_eq!(got, crate::call::CallOutcome::Success(want), "{}", call["to"]);
+    }
+}
+
+/// On chain 1 an upstream that lies is refused like one on 369: a changed storage value or
+/// account balance no longer proves against the block's state root, so the call fails and
+/// returns nothing the upstream made up.
+#[tokio::test]
+async fn a_mainnet_upstream_that_lies_in_a_proof_is_refused() {
+    let honest: Value = serde_json::from_str(MAINNET_CALLS).unwrap();
+    let call = &honest["calls"][0];
+    // The proof of the called contract, whose storage the call reads.
+    let to = call["to"].as_str().unwrap().to_ascii_lowercase();
+    let lie = |edit: &dyn Fn(&mut Value)| {
+        let mut fixture = honest.clone();
+        let proof = &mut fixture["proofs"][&to];
+        assert!(proof["storageProof"].as_array().is_some_and(|s| !s.is_empty()));
+        edit(proof);
+        Arc::new(fixture)
+    };
+    let slot_lie = lie(&|p| p["storageProof"][0]["value"] = json!("0x1234"));
+    let balance_lie = lie(&|p| p["balance"] = json!("0xde0b6b3a7640000"));
+    for fixture in [slot_lie, balance_lie] {
+        let (ctx, header) = mainnet_ctx(fixture).await;
+        let got = crate::call::eth_call(&ctx, mainnet_call(call), &header).await;
+        assert!(got.is_err(), "a lie was answered: {got:?}");
+    }
+}
+
+/// The `eth_call` request of a recorded mainnet call.
+fn mainnet_call(call: &Value) -> alloy_rpc_types_eth::TransactionRequest {
+    serde_json::from_value(json!({"from": call["from"], "to": call["to"], "input": call["data"]}))
+        .unwrap()
+}
+
+/// A chain-1 call context whose one upstream replays `fixture`, and the fixture's block header.
+async fn mainnet_ctx(fixture: Arc<Value>) -> (crate::call::ExecCtx, alloy_consensus::Header) {
+    use reth_chainspec::EthereumHardforks;
     let rpc: alloy_rpc_types_eth::Header =
         serde_json::from_value(fixture["block"].clone()).unwrap();
     let header = rpc.inner;
@@ -1544,7 +1585,7 @@ async fn mainnet_calls_after_osaka_run_on_proved_state() {
         body: Arc::default(),
     });
     let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 26));
-    let upstreams = Upstreams::new(vec![replay(fixture.clone()).await]);
+    let upstreams = Upstreams::new(vec![replay(fixture).await]);
     let fetcher = UpstreamFetcher::new(upstreams, chain, store.clone(), LiteMetrics::new());
     let ctx = crate::call::ExecCtx::new(
         1,
@@ -1555,13 +1596,5 @@ async fn mainnet_calls_after_osaka_run_on_proved_state() {
         40,
     )
     .unwrap();
-    for call in fixture["calls"].as_array().unwrap() {
-        let req: alloy_rpc_types_eth::TransactionRequest = serde_json::from_value(json!({
-            "from": call["from"], "to": call["to"], "input": call["data"],
-        }))
-        .unwrap();
-        let want: Bytes = serde_json::from_value(call["result"].clone()).unwrap();
-        let got = crate::call::eth_call(&ctx, req, &header).await.unwrap();
-        assert_eq!(got, crate::call::CallOutcome::Success(want), "{}", call["to"]);
-    }
+    (ctx, header)
 }

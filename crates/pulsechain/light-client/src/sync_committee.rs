@@ -719,6 +719,20 @@ impl LightClientHeader {
         }
     }
 
+    /// This header in the form of `fork`, its slot's fork: the blob gas is `None` before Deneb
+    /// and `Some` from Deneb on. A header in the other form passes [`Self::validate`] when its
+    /// blob gas is zero, and the store keeps it in its slot's form, so it saves and loads back
+    /// the same way. A header in the Gloas form keeps it.
+    fn in_slot_form(&self, fork: BeaconFork) -> Self {
+        let mut header = self.clone();
+        if header.gloas.is_none() {
+            let deneb = Gindices::for_fork(fork).is_some_and(|g| g.blob_gas);
+            header.execution.blob_gas =
+                deneb.then(|| header.execution.blob_gas.unwrap_or_default());
+        }
+        header
+    }
+
     /// The spec's Gloas `is_valid_light_client_header`: the block hash proves into
     /// `beacon.body_root` at the gindex of the slot's fork, as a normalized branch. Before Capella
     /// the hash and the branch must be zero.
@@ -1224,7 +1238,9 @@ fn fork_data_root(version: [u8; 4], genesis_validators_root: B256) -> B256 {
     hash_pair(&version_chunk, &genesis_validators_root)
 }
 
-/// Returns `compute_fork_digest(version, genesis_validators_root)`.
+/// Returns `compute_fork_digest(version, genesis_validators_root)` as the spec defines it before
+/// Fulu. From Fulu on, the network's digest also mixes in the blob parameters (EIP-7892); see the
+/// `ethereum_fork_digests_match_the_networks` test.
 pub fn fork_digest(version: [u8; 4], genesis_validators_root: B256) -> [u8; 4] {
     let mut digest = [0; 4];
     digest.copy_from_slice(&fork_data_root(version, genesis_validators_root)[..4]);
@@ -1233,8 +1249,10 @@ pub fn fork_digest(version: [u8; 4], genesis_validators_root: B256) -> [u8; 4] {
 
 /// Returns the fork in `beacon`'s pinned schedule whose fork digest is `digest`.
 ///
-/// A source names the fork of light-client data with this digest (or the fork's name), and the
-/// SSZ form depends on it. A digest of a fork the binary does not know, such as Deneb, is refused.
+/// The spec vectors name the fork of some data with this digest. A digest of a fork the schedule
+/// does not have is refused. Test-only: it ignores Fulu's blob parameters, and the node reads the
+/// fork from a source's `version` name.
+#[cfg(test)]
 pub fn fork_of_digest(
     beacon: &PulsechainBeacon,
     digest: [u8; 4],
@@ -1363,13 +1381,14 @@ impl LightClientStore {
         ) {
             return Err(SyncCommitteeError::CurrentCommitteeBranch(header.beacon.state_root));
         }
+        let header = header.in_slot_form(fork);
         Ok(Self {
             preset,
             beacon,
             finalized_header: header.clone(),
             current_sync_committee: CommitteeKeys::new(bootstrap.current_sync_committee.clone())?,
             next_sync_committee: None,
-            optimistic_header: header.clone(),
+            optimistic_header: header,
         })
     }
 
@@ -1386,9 +1405,9 @@ impl LightClientStore {
         current_sync_committee: SyncCommittee,
         next_sync_committee: Option<SyncCommittee>,
     ) -> Result<Self, SyncCommitteeError> {
-        finalized_header.validate(
-            beacon.fork_at_epoch(preset.epoch_at_slot(finalized_header.beacon.slot)).fork,
-        )?;
+        let fork = beacon.fork_at_epoch(preset.epoch_at_slot(finalized_header.beacon.slot)).fork;
+        finalized_header.validate(fork)?;
+        let finalized_header = finalized_header.in_slot_form(fork);
         Ok(Self {
             preset,
             beacon,
@@ -1585,7 +1604,8 @@ impl LightClientStore {
                 None
             };
         if attested_slot > self.optimistic_header.beacon.slot {
-            self.optimistic_header = update.attested_header.clone();
+            self.optimistic_header =
+                update.attested_header.in_slot_form(self.fork_at_slot(attested_slot));
         }
         if !apply {
             return Ok(());
@@ -1603,7 +1623,8 @@ impl LightClientStore {
         if finalized_slot > self.finalized_header.beacon.slot {
             // The optimistic header is already at or after the attested slot, so it does not fall
             // behind the new finalized header.
-            self.finalized_header = update.finalized_header.clone();
+            self.finalized_header =
+                update.finalized_header.in_slot_form(self.fork_at_slot(finalized_slot));
         }
         Ok(())
     }
@@ -2005,6 +2026,62 @@ mod tests {
         );
     }
 
+    /// A Capella header with non-zero blob gas is refused; with zero blob gas it passes.
+    #[test]
+    fn blob_gas_before_deneb_is_refused() {
+        let mut changed = header();
+        changed.execution.blob_gas = Some(BlobGas { blob_gas_used: 1, excess_blob_gas: 0 });
+        assert_eq!(
+            changed.validate(BeaconFork::Capella),
+            Err(SyncCommitteeError::BlobGasBeforeDeneb(100))
+        );
+        changed.execution.blob_gas = Some(BlobGas { blob_gas_used: 0, excess_blob_gas: 2 });
+        assert_eq!(
+            changed.validate(BeaconFork::Capella),
+            Err(SyncCommitteeError::BlobGasBeforeDeneb(100))
+        );
+        changed.execution.blob_gas = Some(BlobGas::default());
+        assert_eq!(changed.validate(BeaconFork::Capella), Ok(()));
+    }
+
+    /// A header labelled with the other side of Deneb, with zero blob gas, passes validation.
+    /// The store keeps it in its slot's form, so it encodes and decodes back the same.
+    #[test]
+    fn a_mislabelled_header_is_kept_in_its_slot_form() {
+        for (name, fork, mislabel) in [
+            ("sync_capella_light_client_sync", BeaconFork::Capella, Some(BlobGas::default())),
+            ("sync_deneb_light_client_sync", BeaconFork::Deneb, None),
+        ] {
+            let path =
+                format!("{}/testdata/sync_committee/{name}.json", env!("CARGO_MANIFEST_DIR"));
+            let case: Value =
+                serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            let beacon = case_beacon(&case);
+            let raw = bytes(&case["bootstrap"]);
+            let mut bootstrap =
+                LightClientBootstrap::from_ssz_bytes(&raw, Preset::MINIMAL, fork).unwrap();
+            let want = bootstrap.header.clone();
+            bootstrap.header.execution.blob_gas = mislabel;
+            let trusted = hash(&case["trusted_block_root"]);
+            let store =
+                LightClientStore::bootstrap(Preset::MINIMAL, beacon, trusted, &bootstrap).unwrap();
+            assert_eq!(store.finalized_header(), &want, "{name}");
+            assert_eq!(store.optimistic_header(), &want, "{name}");
+            let encoded = store.finalized_header().as_ssz_bytes();
+            let decoded = LightClientHeader::from_ssz_bytes_at(&encoded, fork).unwrap();
+            assert_eq!(&decoded, &want, "{name}");
+            let restored = LightClientStore::restore(
+                Preset::MINIMAL,
+                beacon,
+                bootstrap.header.clone(),
+                store.current_sync_committee().clone(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(restored.finalized_header(), &want, "{name}");
+        }
+    }
+
     /// Before Capella a header must have an empty execution part, and `Phase0` has no headers.
     #[test]
     fn a_header_before_capella_must_have_no_execution_part() {
@@ -2372,6 +2449,45 @@ mod tests {
             fork_of_digest(&beacon, other_chain),
             Err(SyncCommitteeError::UnknownForkDigest(other_chain))
         );
+    }
+
+    /// The Ethereum pins give the fork digests the networks use. Capella to Electra are the
+    /// digests in gossip topics. From Fulu on the digest mixes in the blob parameters in effect
+    /// (EIP-7892). On 2026-12-04 the `eth2` field of public beacon nodes' ENRs held mainnet's
+    /// Fulu digest and Sepolia's Gloas digest, both under the latest blob schedule entry (21
+    /// blobs). Sepolia's Fulu digest is the same sum under the same entry.
+    #[test]
+    fn ethereum_fork_digests_match_the_networks() {
+        use reth_pulsechain_forks::network::beacon_network;
+        fn with_blobs(digest: [u8; 4], epoch: u64, max_blobs: u64) -> [u8; 4] {
+            let mut params = [0u8; 16];
+            params[..8].copy_from_slice(&epoch.to_le_bytes());
+            params[8..].copy_from_slice(&max_blobs.to_le_bytes());
+            let mask: [u8; 32] = Sha256::digest(params).into();
+            std::array::from_fn(|i| digest[i] ^ mask[i])
+        }
+        let digest = |chain: u64, fork: BeaconFork| {
+            let beacon = beacon_network(chain).unwrap().beacon;
+            let version = beacon.forks.iter().find(|f| f.fork == fork).unwrap().version;
+            fork_digest(version, beacon.genesis_validators_root)
+        };
+        for (chain, fork, want) in [
+            (1, BeaconFork::Capella, 0xbba4da96u32),
+            (1, BeaconFork::Deneb, 0x6a95a1a9),
+            (1, BeaconFork::Electra, 0xad532ceb),
+            (11_155_111, BeaconFork::Capella, 0x47eb72b3),
+            (11_155_111, BeaconFork::Deneb, 0xd31f6191),
+            (11_155_111, BeaconFork::Electra, 0x14045b5a),
+        ] {
+            assert_eq!(digest(chain, fork), want.to_be_bytes(), "{chain} {fork:?}");
+        }
+        // BPO2: epoch 419072 on mainnet, 275712 on Sepolia.
+        let fulu = with_blobs(digest(1, BeaconFork::Fulu), 419_072, 21);
+        assert_eq!(fulu, 0x8c9f62fe_u32.to_be_bytes());
+        let fulu = with_blobs(digest(11_155_111, BeaconFork::Fulu), 275_712, 21);
+        assert_eq!(fulu, 0x74d01459_u32.to_be_bytes());
+        let gloas = with_blobs(digest(11_155_111, BeaconFork::Gloas), 275_712, 21);
+        assert_eq!(gloas, 0x669e6c11_u32.to_be_bytes());
     }
 
     #[test]

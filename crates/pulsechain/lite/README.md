@@ -323,15 +323,19 @@ The node follows Ethereum with the same code as PulseChain. These things differ:
   (`mainnet.checkpoint.sigp.io`, `sync-mainnet.beaconcha.in`) do not; they serve as the anchor.
 * **Anchor.** The built-in anchor is a Checkpointz server: Sigma Prime's on 1, ethPandaOps' on
   11155111.
-* **Checkpoint.** No pin ships for Ethereum. Give `--checkpoint`, a finalized root that two
-  independent sources agree on, or `scripts/checkpoint-root.sh` checks:
+* **Checkpoint.** Mainnet ships a pin with its bootstrap, as 369 does; like 369's, it expires 30
+  days after its block, so each release refreshes it. Sepolia ships none. On Sepolia, or with an
+  expired pin, give `--checkpoint`: a finalized root that two independent sources agree on. A
+  beacon source that serves the light-client bootstrap must be the second one, because
+  `scripts/checkpoint-root.sh` takes the bootstrap from it:
 
   ```
-  curl -s https://mainnet.checkpoint.sigp.io/eth/v1/beacon/blocks/finalized/root
-  curl -s https://ethereum-beacon-api.publicnode.com/eth/v1/beacon/blocks/finalized/root
+  scripts/checkpoint-root.sh https://mainnet.checkpoint.sigp.io \
+    https://ethereum-beacon-api.publicnode.com
   ```
 
-  Without it the anchor's finalized root decides the first committee, and the node warns.
+  Without a pin or `--checkpoint`, the anchor's finalized root decides the first committee, and
+  the node warns.
 * **State.** Give an `--upstream.url` that answers `eth_getProof` at a recent block. The mode is then
   `only` by default. Ethereum peers serve little `snap/1` state: geth serves it for about the
   newest 128 blocks, and reth and most other clients serve none. So peers would miss most reads,
@@ -340,7 +344,10 @@ The node follows Ethereum with the same code as PulseChain. These things differ:
   `eth/68` peers through discovery. `https://eth.drpc.org` answered `eth_getProof` with no key on
   2026-12-04; `ethereum-rpc.publicnode.com` refuses it.
 * **EVM.** The chain spec is reth's own (`MAINNET`, `SEPOLIA`), so calls run under every fork up to
-  Osaka (CLZ, the new MODEXP and P256VERIFY costs) and its blob-parameter forks.
+  Osaka (CLZ, the new MODEXP and P256VERIFY costs) and its blob-parameter forks. `eth_call` and
+  `eth_estimateGas` run a call with an `authorizationList` as an EIP-7702 transaction, as geth
+  does: the EVM checks each authorization against the state and skips a bad one. A call with
+  blobs is still refused.
 * **Fees.** `eth_maxPriorityFeePerGas` runs geth's oracle over the held blocks: the 3 lowest tips
   of at least 2 wei in each of the last 20 blocks, one block more for each block that gives
   one tip or none (up to 40), the 60th percentile, at most 500 gwei. The first answer is 0.001
@@ -362,7 +369,7 @@ Mainnet:
 reth-lite --chain=1 --datadir=/var/lib/reth-lite-1 --head.verify=sync-committee \
   --beacon.url=https://ethereum-beacon-api.publicnode.com \
   --beacon.url=https://lodestar-mainnet.chainsafe.io \
-  --checkpoint=0x<finalized root> --upstream.url-file=/etc/reth-lite/upstream-urls
+  --upstream.url-file=/etc/reth-lite/upstream-urls
 ```
 
 Sepolia:

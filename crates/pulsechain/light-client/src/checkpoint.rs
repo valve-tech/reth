@@ -75,29 +75,31 @@ pub fn shipped_bootstrap(root: B256, preset: Preset) -> Option<LightClientBootst
 }
 
 /// The bootstraps at the pins of the network table, as the beacon API gives them.
-const SHIPPED_BOOTSTRAPS: [&str; 1] = [include_str!("../checkpoints/369.json")];
+const SHIPPED_BOOTSTRAPS: [&str; 2] =
+    [include_str!("../checkpoints/369.json"), include_str!("../checkpoints/1.json")];
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sync_committee::LightClientStore;
-    use reth_pulsechain_forks::network::{pulsechain_network, PULSECHAIN_NETWORKS};
+    use reth_pulsechain_forks::network::{
+        beacon_network, pulsechain_network, ETHEREUM_NETWORKS, PULSECHAIN_NETWORKS,
+    };
 
     /// Each pin in the network table ships with its bootstrap, and the bootstrap proves a
     /// committee into the pinned root.
     #[test]
     fn every_pin_ships_a_bootstrap_that_proves_its_root() {
-        for network in &PULSECHAIN_NETWORKS {
-            let Some(pin) = network.checkpoint else { continue };
-            let bootstrap = shipped_bootstrap(pin.root, Preset::PULSECHAIN)
-                .unwrap_or_else(|| panic!("chain {} ships no bootstrap", network.chain_id));
-            let store = LightClientStore::bootstrap(
-                Preset::PULSECHAIN,
-                network.beacon,
-                pin.root,
-                &bootstrap,
-            )
-            .unwrap();
+        let networks = PULSECHAIN_NETWORKS
+            .iter()
+            .map(|n| (n.chain_id, n.beacon, n.checkpoint))
+            .chain(ETHEREUM_NETWORKS.iter().map(|n| (n.chain_id, n.beacon, n.checkpoint)));
+        for (chain_id, beacon, pin) in networks {
+            let Some(pin) = pin else { continue };
+            let bootstrap = shipped_bootstrap(pin.root, Preset::MAINNET)
+                .unwrap_or_else(|| panic!("chain {chain_id} ships no bootstrap"));
+            let store =
+                LightClientStore::bootstrap(Preset::MAINNET, beacon, pin.root, &bootstrap).unwrap();
             assert_eq!(store.finalized_header().beacon.slot, pin.slot);
         }
         // The 369 pin's execution block, as a public RPC gives it.
@@ -108,6 +110,16 @@ mod tests {
             execution.execution.block_hash,
             alloy_primitives::b256!(
                 "0xecbcf1038e372061316aa64215fbd37dca7cdc9208339884ca0b1e671d2df237"
+            )
+        );
+        // The mainnet pin's execution block, as a public RPC gives it.
+        let pin = beacon_network(1).unwrap().checkpoint.unwrap();
+        let execution = shipped_bootstrap(pin.root, Preset::MAINNET).unwrap().header.execution;
+        assert_eq!(execution.block_number, 26_554_900);
+        assert_eq!(
+            execution.block_hash,
+            alloy_primitives::b256!(
+                "0x00575905ca03763ac075734122a4ad496b77e73ddc3389e584dcf75d34ed2b1a"
             )
         );
         assert!(shipped_bootstrap(B256::repeat_byte(7), Preset::PULSECHAIN).is_none());

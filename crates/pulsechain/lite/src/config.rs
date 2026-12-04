@@ -1773,9 +1773,13 @@ mod tests {
         assert_eq!(cfg(&["--chain=369", up]).upstream_mode, UpstreamMode::Fallback);
         let fallback = cfg(&["--chain=1", up, "--upstream.mode=fallback"]);
         assert_eq!(fallback.upstream_mode, UpstreamMode::Fallback);
-        // No pin ships for Ethereum: the first store is at `--checkpoint` or the anchor.
+        // Mainnet's first store is at its pin unless `--checkpoint` names a root. Sepolia has no
+        // pin: its first store is at `--checkpoint` or the anchor.
         let sc = ["--chain=1", "--head.verify=sync-committee"];
-        assert_eq!(cfg(&sc).checkpoint, None);
+        let pin = beacon_network(1).unwrap().checkpoint.unwrap();
+        assert_eq!(cfg(&sc).checkpoint, Some(Checkpoint::Pinned(pin)));
+        let sepolia = cfg(&["--chain=11155111", "--head.verify=sync-committee"]);
+        assert_eq!(sepolia.checkpoint, None);
         let root = format!("--checkpoint=0x{}", "ab".repeat(32));
         let c = cfg(&[sc[0], sc[1], &root]);
         assert_eq!(c.checkpoint, Some(Checkpoint::Flag(B256::repeat_byte(0xab))));

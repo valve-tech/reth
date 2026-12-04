@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Prints a fresh finalized checkpoint for the PulseChain network table
+# Prints a fresh finalized checkpoint for the network table
 # (crates/pulsechain/hardforks/src/network.rs) from one beacon source, checks it against a second,
-# independent source, and builds its light-client bootstrap.
+# independent source, and builds or fetches its light-client bootstrap.
 #
 # Usage: checkpoint-root.sh [-o <bootstrap.json>] <beacon-url> [<check-url>]
 #        checkpoint-root.sh [-o <bootstrap.json>] - [-] < url-file
@@ -24,6 +24,11 @@
 # the state's body root and the finalized root, and builds the bootstrap at the root. With -o it
 # writes the bootstrap there: a release ships it as
 # crates/pulsechain/light-client/checkpoints/<chain>.json.
+#
+# On Ethereum (1, 11155111) the state is too large to hash here, and beacon nodes serve the
+# bootstrap. So the <check-url> must also serve /eth/v1/beacon/light_client/bootstrap/{root}: its
+# header must hash to the root and match the block. The committee branch is checked in Rust when
+# the bootstrap loads (every_pin_ships_a_bootstrap_that_proves_its_root, and each start).
 # Needs curl, jq and python3.
 set -euo pipefail
 
@@ -100,11 +105,20 @@ gvr=$(jq -r .data.genesis_validators_root "$work/genesis.json")
 genesis_time=$(jq -r .data.genesis_time "$work/genesis.json")
 need_hash beacon genesis_validators_root "$gvr"
 need_number beacon genesis_time "$genesis_time"
+slot_secs=10
+ethereum=
 case $gvr in
   0x3357ba0018a2582aeabe4ae847aa17d50a3a99aaeb66293c01f80a83aecd0c90) chain=369 ;;
   0xd81664ba97279a6fa0832041b4aee6009172b4750a99467ff670a9faf3a34e64) chain=943 ;;
-  *) echo "genesis_validators_root $gvr is not a PulseChain network" >&2; exit 1 ;;
+  0x4b363db94e286120d76eb905340fdd4e54bfe9f06bf33ff6cf5ad27f511bfe95) chain=1 ethereum=1 ;;
+  0xd8ea171f3c94aea21ebc42a1ed61052acf3f9209c00e4efbaaddac09ed9b8078) chain=11155111 ethereum=1 ;;
+  *) echo "genesis_validators_root $gvr is not a network of the table" >&2; exit 1 ;;
 esac
+if [[ -n $ethereum ]]; then
+  slot_secs=12
+  [[ -n $check ]] ||
+    { echo "an Ethereum checkpoint needs a <check-url> that serves the bootstrap" >&2; exit 2; }
+fi
 
 need /eth/v1/beacon/blocks/finalized/root "$work/root.json"
 root=$(jq -r .data.root "$work/root.json")
@@ -121,6 +135,36 @@ need_number beacon "block proposer_index" "$proposer"
 need_hash beacon "block parent_root" "$parent"
 need_hash beacon "block state_root" "$state_root"
 
+if [[ -n $ethereum ]]; then
+  get "/eth/v1/beacon/light_client/bootstrap/$root" "$work/bootstrap.json" application/json \
+    "$check" ||
+    { echo "the check source did not answer /eth/v1/beacon/light_client/bootstrap/{root}" >&2
+      exit 1; }
+  body_root=$(jq -r .data.header.beacon.body_root "$work/bootstrap.json")
+  need_hash check "bootstrap body_root" "$body_root"
+  got=$(jq -r '.data.header.beacon | [.slot, .proposer_index, .parent_root, .state_root]
+    | map(tostring) | join(" ")' "$work/bootstrap.json")
+  if [[ $got != "$slot $proposer $parent $state_root" ]]; then
+    echo "the check source's bootstrap header is not the block's header: do not pin it" >&2
+    exit 1
+  fi
+  # BeaconBlockHeader's hash_tree_root: five leaves, padded to eight.
+  header_root=$(python3 -I -c '
+import sys
+from hashlib import sha256
+slot, proposer, parent, state, body = sys.argv[1:]
+leaves = [int(slot).to_bytes(32, "little"), int(proposer).to_bytes(32, "little")]
+leaves += [bytes.fromhex(h[2:]) for h in (parent, state, body)] + [bytes(32)] * 3
+while len(leaves) > 1:
+    leaves = [sha256(leaves[i] + leaves[i + 1]).digest() for i in range(0, len(leaves), 2)]
+print("0x" + leaves[0].hex())
+' "$slot" "$proposer" "$parent" "$state_root" "$body_root")
+  if [[ $header_root != "$root" ]]; then
+    echo "the check source's bootstrap header does not hash to $root: do not pin it" >&2
+    exit 1
+  fi
+  proved="the bootstrap header hashes to the root"
+else
 need /eth/v2/debug/beacon/states/finalized "$work/state.ssz" application/octet-stream
 # BeaconState: genesis_time (8), genesis_validators_root (32), slot (8), fork (16), then
 # latest_block_header (slot 8, proposer 8, parent 32, state 32, body 32).
@@ -143,6 +187,8 @@ python3 -I "$here/checkpoint-bootstrap.py" "$root" "$work/block.json" "$work/sta
   echo "the source's block and state do not prove $root: do not pin it" >&2
   exit 1
 }
+proved="the state, the body and the header hash to the root"
+fi
 checked="not checked against a second source"
 if [[ -n $check ]]; then
   get /eth/v1/beacon/genesis "$work/check-genesis.json" application/json "$check" ||
@@ -176,11 +222,11 @@ if [[ -n $out ]]; then
 fi
 
 taken=$(date -u +%Y-%m-%d)
-block_time=$((genesis_time + slot * 10))
+block_time=$((genesis_time + slot * slot_secs))
 age=$(($(date -u +%s) - block_time))
 cat <<OUT
 chain $chain: finalized root $root at slot $slot (epoch $((slot / 32)), ${age}s old)
-the state, the body and the header hash to the root; $checked; $kept
+$proved; $checked; $kept
 
         checkpoint: Some(BeaconCheckpoint {
             root: b256!("$root"),
