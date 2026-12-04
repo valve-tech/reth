@@ -56,6 +56,8 @@ const MAX_STREAM_STRIKES: u32 = 5;
 pub(super) struct Verified {
     /// The beacon block root.
     pub(super) root: B256,
+    /// The beacon slot.
+    pub(super) slot: u64,
     /// The execution block hash. From Gloas on it is the block the beacon block builds on.
     pub(super) block_hash: B256,
     /// The execution block number, which a Gloas header does not carry.
@@ -71,6 +73,7 @@ impl Verified {
         let gloas = header.gloas.is_some();
         Self {
             root: header.beacon.hash_tree_root(),
+            slot: header.beacon.slot,
             block_hash: header.block_hash(),
             number: header.block_number(),
             parent_root: (!gloas).then_some(header.beacon.parent_root),
@@ -144,11 +147,12 @@ struct Inner {
     unsaved: bool,
     /// The chain's weak-subjectivity estimate ([`ws_estimate`]).
     ws: Duration,
-    /// Whether a finality move replaced a root older than `ws`, and the anchor has not
-    /// confirmed the store since. Only the anchor clears it: an old committee can sign a move.
-    latched: bool,
-    /// The store's finalized root when the anchor last confirmed the store.
-    vouched: Option<B256>,
+    /// Set when a finality move or a new committee came over a finalized root older than `ws`:
+    /// the lowest slot an anchor root must have to clear it. Only the anchor clears it, as an
+    /// old committee can sign the update.
+    latched: Option<u64>,
+    /// The root the anchor last confirmed, and when.
+    vouched: Option<(B256, SystemTime)>,
 }
 
 impl Inner {
@@ -168,6 +172,16 @@ impl Inner {
                 beacon.genesis_time.saturating_add(slot.saturating_mul(beacon.seconds_per_slot)),
             );
         now.duration_since(at).unwrap_or_default()
+    }
+
+    /// The slot of `root`, when it is the store's finalized root or one of the last
+    /// [`MAX_FINALIZED`] that updates proved.
+    fn proven_slot(&self, root: B256) -> Option<u64> {
+        let header = &self.store.finalized_header().beacon;
+        if header.hash_tree_root() == root {
+            return Some(header.slot);
+        }
+        self.finalized.iter().find(|v| v.root == root).map(|v| v.slot)
     }
 
     fn saved_state(&self) -> (u64, u64, bool) {
@@ -196,9 +210,9 @@ impl SyncFollow {
             last_save: None,
             unsaved: false,
             ws,
-            latched: false,
+            latched: None,
             // A bootstrap is at the anchor's own root.
-            vouched: (!from_store).then_some(anchor.root),
+            vouched: (!from_store).then_some((anchor.root, SystemTime::now())),
         };
         // A saved finalized header counts as one a signed update proved. The run that saved it
         // verified it: that run applies updates only after its seed passed the anchor checks,
@@ -223,17 +237,17 @@ impl SyncFollow {
     }
 
     /// Why serving waits for the anchor to confirm the store at `now`, if it does: a finality
-    /// move from a root older than the weak-subjectivity estimate, or a finalized root older
-    /// than it that the anchor has not confirmed. A bootstrap is confirmed: it is at the
-    /// anchor's own root.
+    /// move or a new committee over a root older than the weak-subjectivity estimate, or a
+    /// finalized root older than it without an anchor confirmation of a proven root within it.
+    /// A bootstrap is confirmed at start: it is at the anchor's own root.
     pub(super) fn ws_hold(&self, now: SystemTime) -> Option<&'static str> {
         let g = self.inner.lock();
-        let header = g.store.finalized_header();
-        if g.latched {
-            Some("finality moved from a root older than the weak-subjectivity estimate")
-        } else if g.age(header.beacon.slot, now) > g.ws &&
-            g.vouched != Some(header.beacon.hash_tree_root())
-        {
+        let confirmed = g.vouched.is_some_and(|(root, at)| {
+            now.duration_since(at).unwrap_or_default() <= g.ws && g.proven_slot(root).is_some()
+        });
+        if g.latched.is_some() {
+            Some("an update came over a finalized root older than the weak-subjectivity estimate")
+        } else if g.age(g.store.finalized_header().beacon.slot, now) > g.ws && !confirmed {
             Some("the finalized root is older than the weak-subjectivity estimate")
         } else {
             None
@@ -245,18 +259,20 @@ impl SyncFollow {
         self.inner.lock().store.finalized_header().beacon.hash_tree_root()
     }
 
-    /// Notes the anchor's finalized `root`. Returns whether it confirms the store: it is the
-    /// store's finalized root or one of the last [`MAX_FINALIZED`] that updates proved, as an
-    /// anchor may lag an epoch behind. A confirmation clears the hold.
-    pub(super) fn vouch(&self, root: B256) -> bool {
+    /// Notes the anchor's finalized `root` at `now`. Returns whether it confirms the store: it
+    /// is the store's finalized root or one of the last [`MAX_FINALIZED`] that updates proved,
+    /// as an anchor may lag an epoch behind. While latched, only a root at or after the
+    /// latching update confirms: a stale anchor still at the root from before it must not.
+    pub(super) fn vouch(&self, root: B256, now: SystemTime) -> bool {
         let mut g = self.inner.lock();
-        let current = g.store.finalized_header().beacon.hash_tree_root();
-        if root != current && !g.finalized.iter().any(|v| v.root == root) {
-            return false;
+        match g.proven_slot(root) {
+            Some(slot) if g.latched.is_none_or(|min| slot >= min) => {
+                g.latched = None;
+                g.vouched = Some((root, now));
+                true
+            }
+            _ => false,
         }
-        g.latched = false;
-        g.vouched = Some(current);
-        true
     }
 
     /// Whether source `idx` matches the pinned chain values, so it may be used.
@@ -273,8 +289,8 @@ impl SyncFollow {
     fn replace_bootstrap(&self, store: LightClientStore) {
         let mut g = self.inner.lock();
         g.anchor = Verified::of(store.finalized_header());
-        g.vouched = Some(g.anchor.root);
-        g.latched = false;
+        g.vouched = Some((g.anchor.root, SystemTime::now()));
+        g.latched = None;
         g.store = store;
         g.heads.clear();
         g.finalized.clear();
@@ -363,9 +379,10 @@ impl SyncFollow {
             }
             g.finalized.push_back(v);
         }
-        // The move may come from an old committee: only the anchor may confirm it.
-        if header.beacon.slot > before.0 && g.age(before.0, SystemTime::now()) > g.ws {
-            g.latched = true;
+        // A finality move or a new committee over an old root may come from an old committee:
+        // only the anchor may confirm it, with a root newer than that old one.
+        if g.saved_state() != before && g.age(before.0, SystemTime::now()) > g.ws {
+            g.latched.get_or_insert(before.0 + 1);
         }
         g.unsaved |= g.saved_state() != before;
         let save = match &self.file {
@@ -500,7 +517,7 @@ impl Follower {
         let store = sync.finalized_root();
         let reported = anchor.finalized_root().await;
         if let Ok(root) = reported &&
-            sync.vouch(root)
+            sync.vouch(root, SystemTime::now())
         {
             if self.chain.set_ws_hold(false) {
                 tracing::warn!(%root, "the finalized anchor confirms the light-client store; serving");
@@ -1860,6 +1877,79 @@ mod tests {
         assert_eq!(sync.accept(&signed.update(&a, UpdateKind::Full), t0).unwrap().save, None);
     }
 
+    /// A store at `a`'s root from a checkpoint, without the next committee, and with a
+    /// weak-subjectivity estimate of one day. The rig's blocks are about 45 hours old by the
+    /// wall clock, so the store's finalized root is older than the estimate.
+    fn old_checkpoint_store(signed: &Signed) -> SyncFollow {
+        let a = signed.anchor().clone();
+        let store = LightClientStore::bootstrap(
+            Preset::PULSECHAIN,
+            signed.pins,
+            a.root(),
+            &signed.bootstrap(),
+        )
+        .unwrap();
+        let sync = SyncFollow::new(store, StoreOrigin::Checkpoint { root: a.root() }, None);
+        sync.set_ws_estimate(Duration::from_secs(86_400));
+        sync
+    }
+
+    /// The reviewer's case: the sources go quiet past the estimate, an anchor stays stuck at
+    /// the root from before the silence (R0), and a finality move to Rx follows. R0 does not
+    /// lift the hold the move set; a root at or after the move does, also one that lags.
+    #[test]
+    fn an_anchor_stuck_at_the_root_before_the_silence_does_not_lift_the_latch() {
+        let mut signed = Signed::new();
+        let r0 = signed.anchor().root();
+        let sync = old_checkpoint_store(&signed);
+        let now = SystemTime::now();
+        assert!(sync.ws_hold(now).is_some(), "an old checkpoint start is held");
+        assert!(sync.vouch(r0, now));
+        assert_eq!(sync.ws_hold(now), None);
+
+        let b: Vec<_> = (0..6).map(|_| signed.push()).collect();
+        let t = Instant::now();
+        sync.accept(&signed.update(&b[2], UpdateKind::Finality), t).unwrap();
+        assert!(sync.ws_hold(now).is_some(), "a move from an old root is held");
+        assert!(!sync.vouch(r0, now), "the root from before the move lifted the latch");
+        assert!(sync.ws_hold(now).is_some());
+
+        // A second move; the anchor names the first move's root, one move behind.
+        sync.accept(&signed.update(&b[5], UpdateKind::Finality), t).unwrap();
+        assert!(!sync.vouch(r0, now));
+        assert!(sync.vouch(b[0].root(), now));
+        assert_eq!(sync.ws_hold(now), None);
+    }
+
+    /// Once the anchor confirmed a stalled old root, the hold comes back when that confirmation
+    /// is older than the estimate too.
+    #[test]
+    fn an_old_root_is_held_again_once_the_anchor_confirmation_is_older_than_the_estimate() {
+        let signed = Signed::new();
+        let sync = old_checkpoint_store(&signed);
+        let now = SystemTime::now();
+        assert!(sync.vouch(signed.anchor().root(), now));
+        assert_eq!(sync.ws_hold(now + Duration::from_secs(3_600)), None);
+        assert!(sync.ws_hold(now + Duration::from_secs(86_401)).is_some());
+    }
+
+    /// An update that installs the next committee over an old finalized root, without a
+    /// finality move, latches the hold: an old committee can sign it. The unmoved root does
+    /// not lift it.
+    #[test]
+    fn a_committee_installed_over_an_old_finalized_root_latches_the_hold() {
+        let signed = Signed::new();
+        let a = signed.anchor().clone();
+        let sync = old_checkpoint_store(&signed);
+        let now = SystemTime::now();
+        assert!(sync.vouch(a.root(), now));
+        let accepted = sync.accept(&signed.update(&a, UpdateKind::Full), Instant::now()).unwrap();
+        assert!(accepted.finalized.is_none(), "finality moved");
+        assert!(sync.inner.lock().store.next_sync_committee().is_some(), "no committee installed");
+        assert!(sync.ws_hold(now).is_some());
+        assert!(!sync.vouch(a.root(), now));
+    }
+
     /// A restart with the saved store seeds from the sources at the saved finalized block. The
     /// anchor is not asked for it, so an anchor that lies about it cannot stop the restart.
     #[tokio::test]
@@ -2091,8 +2181,13 @@ mod tests {
     #[tokio::test]
     async fn a_start_older_than_the_ws_estimate_serves_once_the_anchor_agrees() {
         let logs = crate::testing::logs::capture(tracing::Level::WARN);
-        let setup =
-            Setup { checkpoint: true, ws_estimate: Some(Duration::ZERO), ..Default::default() };
+        // Without the next committee at start: one would latch the hold over the old root.
+        let setup = Setup {
+            checkpoint: true,
+            next_committee: false,
+            ws_estimate: Some(Duration::from_secs(3_600)),
+            ..Default::default()
+        };
         let mut r = Rig::start_with(setup, |_, anchor, _| {
             let body = json!({"data": {"finalized": {"epoch": "1", "root": B256::repeat_byte(9)}}});
             anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());
@@ -2119,8 +2214,13 @@ mod tests {
     /// holds serving, and only the anchor lifts the hold. The update's own new root does not.
     #[tokio::test]
     async fn a_finality_update_after_silence_past_the_ws_estimate_holds_until_the_anchor_agrees() {
-        // The rig's blocks are about two periods old by the wall clock: older than 500 ms.
-        let setup = Setup { ws_estimate: Some(Duration::from_millis(500)), ..Default::default() };
+        // The rig's blocks are about two periods old by the wall clock: older than an hour. A
+        // real bootstrap root is fresh, so the start installs no committee over an old root.
+        let setup = Setup {
+            next_committee: false,
+            ws_estimate: Some(Duration::from_secs(3_600)),
+            ..Default::default()
+        };
         let mut r = Rig::start_with(setup, |_, anchor, _| {
             let body = json!({"data": {"finalized": {"epoch": "1", "root": B256::repeat_byte(9)}}});
             anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());
@@ -2148,7 +2248,7 @@ mod tests {
     /// root lifts the hold too.
     #[tokio::test]
     async fn an_anchor_that_reports_an_earlier_verified_finalized_root_lifts_the_hold() {
-        let setup = Setup { ws_estimate: Some(Duration::from_millis(500)), ..Default::default() };
+        let setup = Setup { ws_estimate: Some(Duration::from_secs(3_600)), ..Default::default() };
         let mut r = Rig::start_with(setup, |_, anchor, _| {
             let body = json!({"data": {"finalized": {"epoch": "1", "root": B256::repeat_byte(9)}}});
             anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());

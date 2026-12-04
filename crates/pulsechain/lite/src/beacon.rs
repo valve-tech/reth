@@ -1022,6 +1022,7 @@ pub fn trust_label(cfg: &FollowConfig) -> String {
 pub fn shared_operators(urls: &[Url], anchor: &Url) -> Vec<String> {
     let anchor = host_label(anchor);
     let mut shared: Vec<String> = urls.iter().map(host_label).filter(|h| *h == anchor).collect();
+    shared.sort();
     shared.dedup();
     shared
 }
@@ -8665,6 +8666,7 @@ mod tests {
     fn an_unplaced_gloas_finality_contradicts_an_anchor_on_another_branch() {
         let gloas = sync::Verified {
             root: B256::repeat_byte(1),
+            slot: 0,
             block_hash: B256::repeat_byte(2),
             number: None,
             parent_root: None,
