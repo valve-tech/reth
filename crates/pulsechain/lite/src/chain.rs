@@ -238,6 +238,9 @@ pub enum HaltReason {
     AnchorMismatch,
     /// The finalized anchor is above the head, and no source checks the head against it.
     BehindAnchor,
+    /// The light-client store's finalized root is older than the weak-subjectivity estimate,
+    /// and the finalized anchor has not reported it yet. Heads are still followed.
+    WeakSubjectivity,
 }
 
 impl HaltReason {
@@ -246,6 +249,7 @@ impl HaltReason {
             None => 0,
             Some(Self::AnchorMismatch) => 1,
             Some(Self::BehindAnchor) => 2,
+            Some(Self::WeakSubjectivity) => 3,
         }
     }
 
@@ -253,6 +257,7 @@ impl HaltReason {
         match code {
             0 => None,
             1 => Some(Self::AnchorMismatch),
+            3 => Some(Self::WeakSubjectivity),
             _ => Some(Self::BehindAnchor),
         }
     }
@@ -266,6 +271,9 @@ pub struct HeaderChain {
     body_budget: u64,
     /// [`HaltReason::code`] of the halt.
     halted: AtomicU8,
+    /// Whether serving waits for the anchor to confirm the light-client store
+    /// ([`HaltReason::WeakSubjectivity`]). Apart from the halt: the follower does not see it.
+    ws_hold: AtomicBool,
     /// Whether the head has moved since the last seed: a seeded anchor alone is not served.
     live: AtomicBool,
     /// When the head last moved.
@@ -293,6 +301,7 @@ impl HeaderChain {
             inner: RwLock::default(),
             body_budget,
             halted: AtomicU8::default(),
+            ws_hold: AtomicBool::default(),
             live: AtomicBool::default(),
             moved_at: parking_lot::Mutex::default(),
             epoch: std::sync::atomic::AtomicU64::default(),
@@ -758,6 +767,18 @@ impl HeaderChain {
     /// Why the node is halted, if it is.
     pub fn halt_reason(&self) -> Option<HaltReason> {
         HaltReason::from_code(self.halted.load(Ordering::SeqCst))
+    }
+
+    /// Sets whether serving waits for the anchor to confirm the light-client store. Returns the
+    /// value before.
+    pub fn set_ws_hold(&self, hold: bool) -> bool {
+        self.ws_hold.swap(hold, Ordering::SeqCst)
+    }
+
+    /// Why the node does not serve, if it does not: the halt, else the weak-subjectivity hold.
+    pub fn refusal(&self) -> Option<HaltReason> {
+        self.halt_reason()
+            .or_else(|| self.ws_hold.load(Ordering::SeqCst).then_some(HaltReason::WeakSubjectivity))
     }
 }
 

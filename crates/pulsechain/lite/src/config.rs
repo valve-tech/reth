@@ -2034,6 +2034,7 @@ mod tests {
             NOT_IN_WINDOW,
             HALTED_MESSAGE,
             BEHIND_ANCHOR,
+            WEAK_SUBJECTIVITY,
             FINALITY_STALLED,
             BAD_SENDER,
             RESEEDED,

@@ -26,6 +26,7 @@ use crate::{
 };
 use alloy_primitives::B256;
 use reth_pulsechain_forks::network::{BeaconFork, PulsechainBeacon};
+use reth_pulsechain_light_client::checkpoint::ws_estimate;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::Arc,
@@ -141,6 +142,13 @@ struct Inner {
     last_save: Option<Instant>,
     /// Whether the store changed since that write.
     unsaved: bool,
+    /// The chain's weak-subjectivity estimate ([`ws_estimate`]).
+    ws: Duration,
+    /// Whether the store came from a root older than `ws`, and the anchor has not reported its
+    /// finalized root since.
+    start_unchecked: bool,
+    /// When finality last moved, or the anchor last reported the store's finalized root.
+    vouched_at: Instant,
 }
 
 impl Inner {
@@ -176,6 +184,9 @@ impl SyncFollow {
             too_few_at: None,
             last_save: None,
             unsaved: false,
+            ws: Duration::ZERO,
+            start_unchecked: false,
+            vouched_at: Instant::now(),
         };
         // A saved finalized header counts as one a signed update proved. The run that saved it
         // verified it: that run applies updates only after its seed passed the anchor checks,
@@ -184,13 +195,57 @@ impl SyncFollow {
         if from_store && inner.is_capella(inner.store.finalized_header()) {
             inner.finalized.push_back(anchor);
         }
-        Self {
+        let ws = ws_estimate(inner.store.beacon());
+        let sync = Self {
             inner: parking_lot::Mutex::new(inner),
             pins: Default::default(),
             rejecting: Default::default(),
             from_store,
             file,
+        };
+        sync.set_ws_estimate(ws, SystemTime::now());
+        sync
+    }
+
+    /// Sets the weak-subjectivity estimate. A store from its file or a checkpoint whose
+    /// finalized block is older than it at `now` waits for the anchor: a bootstrap at the
+    /// anchor's own root does not.
+    fn set_ws_estimate(&self, ws: Duration, now: SystemTime) {
+        let mut g = self.inner.lock();
+        let beacon = g.store.beacon();
+        let slot = g.store.finalized_header().beacon.slot;
+        let at = UNIX_EPOCH +
+            Duration::from_secs(
+                beacon.genesis_time.saturating_add(slot.saturating_mul(beacon.seconds_per_slot)),
+            );
+        g.ws = ws;
+        g.start_unchecked = self.from_store && now.duration_since(at).unwrap_or_default() > ws;
+    }
+
+    /// Why serving waits for the anchor to report the store's finalized root at `now`, if it
+    /// does: a start from a root older than the weak-subjectivity estimate, or no finality move
+    /// or anchor report for longer than it.
+    pub(super) fn ws_hold(&self, now: Instant) -> Option<&'static str> {
+        let g = self.inner.lock();
+        if g.start_unchecked {
+            Some("the start root is older than the weak-subjectivity estimate")
+        } else if now.saturating_duration_since(g.vouched_at) > g.ws {
+            Some("no finality update for longer than the weak-subjectivity estimate")
+        } else {
+            None
         }
+    }
+
+    /// The beacon root of the store's finalized header.
+    pub(super) fn finalized_root(&self) -> B256 {
+        self.inner.lock().store.finalized_header().beacon.hash_tree_root()
+    }
+
+    /// Notes that the anchor reported the store's finalized root at `now`.
+    pub(super) fn vouched(&self, now: Instant) {
+        let mut g = self.inner.lock();
+        g.start_unchecked = false;
+        g.vouched_at = now;
     }
 
     /// Whether source `idx` matches the pinned chain values, so it may be used.
@@ -294,6 +349,7 @@ impl SyncFollow {
                 g.finalized.pop_front();
             }
             g.finalized.push_back(v);
+            g.vouched_at = now;
         }
         g.unsaved |= g.saved_state() != before;
         let save = match &self.file {
@@ -399,8 +455,54 @@ impl Follower {
         file: Option<SyncCommitteeFile>,
     ) -> Self {
         self.metrics.sync_committee_period.set(store.period() as f64);
-        self.sync = Some(SyncFollow::new(store, origin, file));
+        let sync = SyncFollow::new(store, origin, file);
+        // Serving waits from the start, before the first anchor check.
+        self.chain.set_ws_hold(sync.ws_hold(Instant::now()).is_some());
+        self.sync = Some(sync);
         self
+    }
+
+    /// Replaces the chain's weak-subjectivity estimate with `ws`, when given.
+    #[cfg(test)]
+    pub(super) fn with_ws_estimate(self, ws: Option<Duration>) -> Self {
+        if let (Some(sync), Some(ws)) = (&self.sync, ws) {
+            sync.set_ws_estimate(ws, SystemTime::now());
+            self.chain.set_ws_hold(sync.ws_hold(Instant::now()).is_some());
+        }
+        self
+    }
+
+    /// With a light-client store, holds serving while [`SyncFollow::ws_hold`] gives a reason
+    /// and the `anchor`'s finalized root is not the store's. Each check that holds logs one
+    /// line, and the hold lifts once the roots match.
+    pub(super) async fn check_weak_subjectivity(&self, anchor: &BeaconClient) {
+        let Some(sync) = &self.sync else { return };
+        let Some(reason) = sync.ws_hold(Instant::now()) else {
+            self.chain.set_ws_hold(false);
+            return;
+        };
+        let store = sync.finalized_root();
+        let reported = anchor.finalized_root().await;
+        if reported == Ok(store) {
+            sync.vouched(Instant::now());
+            if self.chain.set_ws_hold(false) {
+                tracing::warn!(root = %store, "the finalized anchor confirms the light-client store; serving");
+            }
+            return;
+        }
+        self.chain.set_ws_hold(true);
+        let reported = match reported {
+            Ok(root) => format!("{root:#x}"),
+            Err(e) => format!("no answer ({e:?})"),
+        };
+        tracing::warn!(
+            reason,
+            store_finalized = %store,
+            anchor_finalized = %reported,
+            anchor = anchor.host(),
+            "not serving: the light-client store is not confirmed by the finalized anchor; \
+             checking again"
+        );
     }
 
     /// Marks `sources` (indices into the beacon URLs) as unchecked: their pinned chain values
@@ -1207,6 +1309,8 @@ mod tests {
         unchecked: Vec<usize>,
         /// The follower's metrics; none records nothing.
         metrics: Option<LiteMetrics>,
+        /// The weak-subjectivity estimate, in place of the chain's.
+        ws_estimate: Option<Duration>,
     }
 
     impl Default for Setup {
@@ -1225,6 +1329,7 @@ mod tests {
                 max_anchor_age: TEST_ANCHOR_AGE,
                 unchecked: Vec::new(),
                 metrics: None,
+                ws_estimate: None,
             }
         }
     }
@@ -1302,6 +1407,7 @@ mod tests {
             let metrics = setup.metrics.unwrap_or_default();
             let mut f = Follower::new(cfg, chain.clone(), metrics)
                 .with_sync_committee(store, origin, file)
+                .with_ws_estimate(setup.ws_estimate)
                 .with_unchecked_pins(setup.unchecked);
             if let Some(peer) = setup.peer {
                 f = f.with_confirm(peer);
@@ -1948,6 +2054,63 @@ mod tests {
         assert!(!r.chain.contains(&forged.block.hash), "re-seeded at a block nobody signed");
         assert!(!r.chain.halted(), "the anchor halted a verified chain");
         assert_eq!(r.head(), Some(b1.number()));
+    }
+
+    const FINALITY_CHECKPOINTS: &str = "/eth/v1/beacon/states/head/finality_checkpoints";
+
+    /// Makes the anchor report `root` as its finalized checkpoint.
+    fn anchor_finalized(r: &Rig, root: B256) {
+        let body = json!({"data": {"finalized": {"epoch": "1", "root": root}}});
+        r.anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());
+    }
+
+    /// A start from a checkpoint older than the weak-subjectivity estimate follows heads but
+    /// does not serve until the anchor's finalized root is the store's. Each check that
+    /// disagrees logs one line.
+    #[tokio::test]
+    async fn a_start_older_than_the_ws_estimate_serves_once_the_anchor_agrees() {
+        let logs = crate::testing::logs::capture(tracing::Level::WARN);
+        let setup =
+            Setup { checkpoint: true, ws_estimate: Some(Duration::ZERO), ..Default::default() };
+        let mut r = Rig::start_with(setup, |_, anchor, _| {
+            let body = json!({"data": {"finalized": {"epoch": "1", "root": B256::repeat_byte(9)}}});
+            anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());
+        })
+        .await;
+        assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
+        r.wait_head(&r.signed.anchor().clone()).await;
+        let line = "not serving: the light-client store is not confirmed by the finalized anchor";
+        r.wait("two refused checks", || logs.text().matches(line).count() >= 2).await;
+        assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
+        // The follower's own halt is not set: heads are still followed.
+        assert_eq!(r.chain.halt_reason(), None);
+        let b1 = r.signed.push();
+        r.serve(0, &b1);
+        r.send(0, &r.signed.update(&b1, UpdateKind::Optimistic), UpdateKind::Optimistic);
+        r.wait_head(&b1).await;
+
+        anchor_finalized(&r, r.signed.anchor().root());
+        r.wait("serving", || r.chain.refusal().is_none()).await;
+    }
+
+    /// A start at a bootstrap of the anchor's own root needs no check. A running node with no
+    /// finality update for longer than the estimate stops serving until the anchor agrees.
+    #[tokio::test]
+    async fn a_node_without_finality_past_the_ws_estimate_serves_once_the_anchor_agrees() {
+        let setup = Setup { ws_estimate: Some(Duration::from_millis(500)), ..Default::default() };
+        let r = Rig::start_with(setup, |_, anchor, _| {
+            let body = json!({"data": {"finalized": {"epoch": "1", "root": B256::repeat_byte(9)}}});
+            anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());
+        })
+        .await;
+        r.wait_head(&r.signed.anchor().clone()).await;
+        assert_eq!(r.chain.refusal(), None);
+        r.wait("the hold", || {
+            r.chain.refusal() == Some(crate::chain::HaltReason::WeakSubjectivity)
+        })
+        .await;
+        anchor_finalized(&r, r.signed.anchor().root());
+        r.wait("serving", || r.chain.refusal().is_none()).await;
     }
 
     /// Verified finality wins over the anchor: an anchor that disagrees with it is logged once

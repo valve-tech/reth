@@ -81,6 +81,10 @@ pub const HALTED_MESSAGE: &str = "not serving: finalized anchor mismatch";
 /// Halted text while the finalized anchor is above the head and nothing checks the head against
 /// it.
 pub const BEHIND_ANCHOR: &str = "not serving: the head is behind the finalized anchor";
+/// Weak-subjectivity text: the light-client store's finalized root is older than the network's
+/// weak-subjectivity estimate, and the finalized anchor has not reported it yet.
+pub const WEAK_SUBJECTIVITY: &str =
+    "not serving: the light-client store is not yet confirmed by the finalized anchor";
 /// Finality-stalled text: the head ran more than [`crate::chain::MAX_HELD`] blocks past the
 /// finalized block.
 pub const FINALITY_STALLED: &str =
@@ -615,7 +619,7 @@ impl Api {
     /// verified a read at most [`PROBE_MAX_LAG`] blocks below the head. A client's read never
     /// counts: an odd key or block must not take the node out of a load balancer.
     pub fn readiness(&self) -> (bool, Value) {
-        let consensus = match (self.chain.halt_reason(), self.chain.is_live()) {
+        let consensus = match (self.chain.refusal(), self.chain.is_live()) {
             (Some(reason), _) => Err(halted_message(reason).to_owned()),
             (None, false) => Err(NO_HEAD.to_owned()),
             (None, true) => Ok("following heads".to_owned()),
@@ -709,7 +713,7 @@ impl Api {
         // The chain may have halted or re-seeded while the request ran: an answer computed
         // against the old chain is not sent.
         if !outlives_chain_change(method, res.as_ref().err().map(|e| e.code)) {
-            if let Some(reason) = self.chain.halt_reason() {
+            if let Some(reason) = self.chain.refusal() {
                 res = Err(RpcError::other(halted_message(reason)));
             } else if self.chain.epoch() != epoch {
                 res = Err(RpcError::other(RESEEDED));
@@ -757,7 +761,7 @@ impl Api {
         if NODE_ANSWERS.contains(&method) {
             return self.node_answer(method, p).and_then(|v| Rendered::of(&v));
         }
-        if let Some(reason) = self.chain.halt_reason() {
+        if let Some(reason) = self.chain.refusal() {
             return Err(RpcError::other(halted_message(reason)));
         }
         // Nothing is served from a seeded anchor alone, by tag, number or hash.
@@ -2839,13 +2843,14 @@ const fn halted_message(reason: HaltReason) -> &'static str {
     match reason {
         HaltReason::AnchorMismatch => HALTED_MESSAGE,
         HaltReason::BehindAnchor => BEHIND_ANCHOR,
+        HaltReason::WeakSubjectivity => WEAK_SUBJECTIVITY,
     }
 }
 
 /// Replaces the answers of a batch begun at `epoch` once the chain has halted or re-seeded: an
 /// early item's answer would otherwise go out long after it, next to the later items' errors.
 fn drop_stale_answers(api: &Api, epoch: u64, batch: &[Value], out: &mut [Answer]) {
-    let message = if let Some(reason) = api.chain.halt_reason() {
+    let message = if let Some(reason) = api.chain.refusal() {
         halted_message(reason)
     } else if api.chain.epoch() != epoch {
         RESEEDED

@@ -213,6 +213,10 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   checks the head against the anchor. The node keeps following heads. It serves again when a
   later check agrees at or above the anchor's number. A head more than 512 blocks below cannot
   walk there, so only a restart clears it, and the node logs an error that says so.
+* With `--head.verify=sync-committee`, a store older than the weak-subjectivity estimate does not
+  serve (`-32000` `not serving: the light-client store is not yet confirmed by the finalized
+  anchor`) until the anchor reports its finalized root. The node keeps following heads. See
+  "Weak subjectivity and the anchor check" below.
 * Other `-32000` refusals:
   * `no head yet: waiting for the consensus client`: no head has been followed since start.
   * `head is stale`: see `--head.max-age`.
@@ -326,9 +330,18 @@ The node follows Ethereum with the same code as PulseChain. These things differ:
 * **Checkpoint.** Mainnet ships a pin with its bootstrap, as 369 does. A checkpoint or saved
   store must be inside the chain's weak-subjectivity period (Electra spec): 14 days on mainnet
   (the period is about 15.7 days) and 1 day on Sepolia (about 1.2 days, with about 61k ETH
-  staked). So each release refreshes the mainnet pin, and a Sepolia node that was down more than
-  a day needs a new checkpoint. Sepolia ships no pin. On Sepolia, or with an expired pin, give
-  `--checkpoint`: a finalized root that two independent sources agree on. A
+  staked). So each release refreshes the mainnet pin. Sepolia ships no pin. On Sepolia, or with
+  an expired pin, give `--checkpoint`: a finalized root that two independent sources agree on.
+
+  On Sepolia the 1-day limit decides what a restart does:
+  * Down for less than a day: the node resumes from its saved store, as on any chain.
+  * Down for more than a day, with `--checkpoint`: the node ignores the stale store with a
+    warning and bootstraps at the given root. Give a root that is less than a day old.
+  * Down for more than a day, without `--checkpoint`: the node ignores the stale store and
+    bootstraps at the anchor's finalized root. The anchor alone then decides the first
+    committee, and the node warns.
+
+  A
   beacon source that serves the light-client bootstrap must be the second one, because
   `scripts/checkpoint-root.sh` takes the bootstrap from it:
 
@@ -496,6 +509,31 @@ block itself: it learns the head from the beacon URLs. Here is what each source 
 * **Discovered and static peers** that serve state cannot make the node give a wrong answer: every
   piece is checked against the head's state root. A peer whose data fails verification is dropped
   and ignored for 30 minutes.
+
+### Weak subjectivity and the anchor check
+
+A light client is safe only from a root inside the network's weak-subjectivity period. Past it,
+validators that have exited could sign another chain without being slashed. The node keeps an
+estimate of the period for each network (`ws_estimate` in
+`crates/pulsechain/light-client/src/checkpoint.rs`): 14 days on mainnet, 1 day on Sepolia and 3
+days on PulseChain.
+
+PulseChain keeps its 30-day pin limit, so a release's pin stays usable for a month. The 3-day
+estimate comes from the phase0 formula, because PulseChain runs Capella. 369's finalized state
+on 2026-12-04 had 46,540 active validators at about 32M PLS each, which gives 833 epochs of 320
+s (3.1 days). The anchor check covers the gap between the 3-day estimate and the 30-day limit:
+
+* **At a start** from a root older than the estimate (the pin, `--checkpoint` or the saved
+  store), the node follows heads and catches up, but it does not serve. Each anchor check
+  compares the store's finalized root with the anchor's finalized root and logs one line while
+  they differ. Once they match, the node serves. A start at the anchor's own root needs no
+  check.
+* **While running**, if no finality update arrives for longer than the estimate, the node stops
+  serving under the same rule until the anchor reports the store's finalized root.
+
+While it waits, RPC calls and `/ready` answer `not serving: the light-client store is not yet
+confirmed by the finalized anchor`. On Ethereum the estimate equals the age limit, so a start
+never needs the check there, but a long gap in finality does.
 
 ## Refreshing the checkpoint pin
 

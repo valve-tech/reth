@@ -2406,6 +2406,7 @@ impl Follower {
     }
 
     async fn check_anchor(&self, anchor: &BeaconClient, clients: &[BeaconClient], resume: &Notify) {
+        self.check_weak_subjectivity(anchor).await;
         let v = match anchor.finalized_block().await {
             Ok(v) => v,
             Err(e) => {

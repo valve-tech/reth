@@ -39,10 +39,9 @@ pub const MAX_CHECKPOINT_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// * Sepolia: 60,918 ETH in 1873 active validators (finalized state, 2026-12-04), so `delta = 128
 ///   ETH` and the period is `256 + 609,180 // 25,600 = 279` epochs, 1.24 days. The limit is 1 day.
 ///
-/// `PulseChain` keeps [`MAX_CHECKPOINT_AGE`] (30 days). It runs Capella, where the phase0
-/// formula applies. With 46,540 active validators near 32M PLS each (369's finalized state,
-/// 2026-12-04) and the mainnet churn constants, that formula gives about 833 epochs of 320 s
-/// (3.1 days). This is a known gap that the owner decides on.
+/// `PulseChain` keeps [`MAX_CHECKPOINT_AGE`] (30 days), past its [`ws_estimate`] of 3 days. A
+/// start from a root older than the estimate does not serve until the finalized anchor agrees
+/// with the store (see [`ws_estimate`]).
 pub fn max_checkpoint_age(pins: &PulsechainBeacon) -> Duration {
     const DAY: u64 = 24 * 60 * 60;
     let ethereum = |chain_id| beacon_network(chain_id).map(|n| n.beacon.genesis_validators_root);
@@ -53,6 +52,30 @@ pub fn max_checkpoint_age(pins: &PulsechainBeacon) -> Duration {
         Duration::from_secs(DAY)
     } else {
         MAX_CHECKPOINT_AGE
+    }
+}
+
+/// The weak-subjectivity period of the chain of `pins`, rounded down. A store whose finalized
+/// root is older than this, at a start or after no finality update for this long, is not
+/// served until the finalized anchor reports the same root: the anchor check covers what the
+/// checkpoint age limit ([`max_checkpoint_age`]) allows past it.
+///
+/// * Ethereum: as [`max_checkpoint_age`], 14 days on mainnet and 1 day on Sepolia.
+/// * `PulseChain` runs Capella, so the phase0 `compute_weak_subjectivity_period` applies, with `D =
+///   SAFETY_DECAY = 10`, `N` active validators, `t` the average and `T` the maximum effective
+///   balance, the churn limit `delta = max(4, N // 65536)`, and `Delta = MAX_DEPOSITS *
+///   SLOTS_PER_EPOCH = 512`. 369's finalized state on 2026-12-04 has `N = 46,540` and `t` about
+///   31.9M PLS against `T = 32M`. So `T * (200 + 3D)` is less than `t * (200 + 12D)`, and the
+///   period is `256 + max(N * (320t - 230T) // (600 * delta * (2t + T)), N * 230 // (600 *
+///   Delta))`, which is `256 + max(577, 34) = 833` epochs of 320 s, 3.1 days. The churn constants
+///   are mainnet's: the network's servers do not publish them. The estimate is 3 days.
+pub fn ws_estimate(pins: &PulsechainBeacon) -> Duration {
+    const DAY: u64 = 24 * 60 * 60;
+    let age = max_checkpoint_age(pins);
+    if age == MAX_CHECKPOINT_AGE {
+        Duration::from_secs(3 * DAY)
+    } else {
+        age
     }
 }
 
@@ -176,5 +199,10 @@ mod tests {
             assert_eq!(stale_days(10, &pins, at(days * 86_400 + 1)), Some(days + 1));
         }
         assert_eq!(max_checkpoint_age(&pins), MAX_CHECKPOINT_AGE);
+        assert_eq!(ws_estimate(&pins), Duration::from_secs(3 * 86_400));
+        for (chain_id, days) in [(1, 14), (11_155_111, 1)] {
+            let pins = beacon_network(chain_id).unwrap().beacon;
+            assert_eq!(ws_estimate(&pins), Duration::from_secs(days * 86_400));
+        }
     }
 }

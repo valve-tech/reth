@@ -950,6 +950,16 @@ async fn no_head_yet_and_halted() {
     assert_eq!(error(&call(&r.api, "eth_blockNumber", json!([])).await), (-32000, BEHIND_ANCHOR));
     r.chain.set_halted(None);
     assert!(call(&r.api, "eth_blockNumber", json!([])).await.get("result").is_some());
+    // The weak-subjectivity hold refuses too, and a halt's text comes first.
+    r.chain.set_ws_hold(true);
+    let v = call(&r.api, "eth_blockNumber", json!([])).await;
+    assert_eq!(error(&v), (-32000, WEAK_SUBJECTIVITY));
+    assert!(!r.api.readiness().0);
+    r.chain.set_halted(Some(HaltReason::AnchorMismatch));
+    assert_eq!(error(&call(&r.api, "eth_blockNumber", json!([])).await), (-32000, HALTED_MESSAGE));
+    r.chain.set_halted(None);
+    r.chain.set_ws_hold(false);
+    assert!(call(&r.api, "eth_blockNumber", json!([])).await.get("result").is_some());
 }
 
 #[tokio::test]
