@@ -59,7 +59,7 @@ const GETH_IGNORE_PRICE: u128 = 2;
 const GETH_SAMPLES: usize = 3;
 /// geth's `DefaultMaxPrice`: 500 gwei.
 const GETH_MAX_PRICE: u128 = 500 * GWEI;
-/// geth's first answer, its default miner tip: 0.001 gwei.
+/// geth's first answer, its default miner tip (`miner.Config.GasPrice`): 0.001 gwei.
 const GETH_INITIAL_TIP: u128 = GWEI / 1000;
 
 /// Whose gas price oracle the node runs.
@@ -210,12 +210,17 @@ pub(super) fn block_tips(b: &HeldBlock, rules: Rules) -> BlockTips {
     }
 }
 
-/// The blocks the tip at `head` reads: `head` and its parents, 20 at most, as far back as `chain`
-/// holds them with their bodies, and never the genesis block.
-pub(super) fn window(chain: &HeaderChain, head: &HeldBlock) -> Vec<HeldBlock> {
+/// The blocks the tip at `head` may read under `rules`: `head` and its parents, as far back as
+/// `chain` holds them with their bodies, and never the genesis block. erigon reads 20; geth reads
+/// 20 and up to 20 more (see [`TipOracle::answer_over`]).
+pub(super) fn window(chain: &HeaderChain, head: &HeldBlock, rules: Rules) -> Vec<HeldBlock> {
+    let most = match rules {
+        Rules::Erigon => CHECK_BLOCKS,
+        Rules::Geth => 2 * CHECK_BLOCKS,
+    };
     let mut out = Vec::new();
     let mut block = Some(head.clone());
-    for _ in 0..head.header.number.min(CHECK_BLOCKS) {
+    for _ in 0..head.header.number.min(most) {
         let Some(b) = block else { break };
         block = chain.by_hash(&b.header.parent_hash);
         out.push(b);
@@ -325,22 +330,50 @@ impl TipOracle {
     }
 
     /// The tip at `head` over `blocks`, its [`window`], whose tips are cached: computes and
-    /// stores the answer. A block that is no longer cached gives no sample. Under geth's rules a
-    /// cached block with no sample gives the last answer, as geth samples an empty block.
-    // shortcut: geth also walks past the 20 blocks (to 40) while blocks give one sample or none;
-    // this walks only the held window, upgrade if answers must match geth's exactly.
+    /// stores the answer. A block that is no longer cached gives no sample.
+    ///
+    /// Under geth's rules (`SuggestTipCap`) a block with no sample gives the last answer, and
+    /// each block that gives one value reads one more block, while the values taken, this one
+    /// and the blocks still to read stay under 40. geth reads its blocks in parallel; this reads
+    /// them from the head down, the order a sequential geth would take.
     pub(super) fn answer_over(&self, head: &B256, blocks: &[HeldBlock]) -> u128 {
         let mut last = self.last.lock();
         let samples: Vec<u128> = {
             let window = self.window.lock();
-            blocks
-                .iter()
-                .filter_map(|b| window.get(&b.hash))
-                .flat_map(|t| match (self.rules, t.samples.is_empty()) {
-                    (Rules::Geth, true) => vec![last.1],
-                    _ => t.samples.to_vec(),
-                })
-                .collect()
+            let tips = |b: &HeldBlock| window.get(&b.hash);
+            match self.rules {
+                Rules::Erigon => blocks
+                    .iter()
+                    .take(CHECK_BLOCKS as usize)
+                    .filter_map(tips)
+                    .flat_map(|t| t.samples.to_vec())
+                    .collect(),
+                Rules::Geth => {
+                    let checks = CHECK_BLOCKS as usize;
+                    let mut out = Vec::new();
+                    let (mut read, mut pending) =
+                        (checks.min(blocks.len()), checks.min(blocks.len()));
+                    for b in blocks {
+                        if pending == 0 {
+                            break;
+                        }
+                        pending -= 1;
+                        let values = match tips(b) {
+                            Some(t) if !t.samples.is_empty() => t.samples.to_vec(),
+                            _ => vec![last.1],
+                        };
+                        if values.len() == 1 &&
+                            out.len() + 1 + pending < 2 * checks &&
+                            read < blocks.len()
+                        {
+                            read += 1;
+                            pending += 1;
+                        }
+                        out.extend(values);
+                    }
+                    out
+                }
+            }
         };
         let price = answer(samples, last.1, self.rules);
         *last = (*head, price);
@@ -399,6 +432,42 @@ mod tests {
         assert_eq!(answer(vec![600 * GWEI], 9, Rules::Geth), GETH_MAX_PRICE);
         assert_eq!(answer(Vec::new(), 9, Rules::Geth), 9);
         assert_eq!(TipOracle::new(Rules::Geth).last.lock().1, GWEI / 1000);
+    }
+
+    /// geth reads 20 blocks, and one more for each block that gives one value, while the values
+    /// and the blocks still to read stay under 40.
+    #[test]
+    fn geth_reads_more_blocks_while_blocks_give_one_value() {
+        let oracle = TipOracle::new(Rules::Geth);
+        let blocks: Vec<HeldBlock> = (0..45u8)
+            .map(|i| HeldBlock {
+                hash: B256::repeat_byte(i + 1),
+                header: Default::default(),
+                beacon_root: B256::ZERO,
+                body: Default::default(),
+            })
+            .collect();
+        let tips = |samples: Vec<u128>| BlockTips { samples: samples.into(), kept: Box::new([]) };
+        // Every block gives one value: the first 20 each read one more block, so 40 are read.
+        let one: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (b.hash, 0, tips(vec![i as u128 + 1])))
+            .collect();
+        oracle.insert_window(one);
+        let price = oracle.answer_over(&B256::repeat_byte(0xaa), &blocks);
+        assert_eq!(price, (40 - 1) * 60 / 100 + 1);
+        // Three values a block: no block more than 20.
+        let oracle = TipOracle::new(Rules::Geth);
+        let three: Vec<_> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                (b.hash, 0, tips(vec![i as u128 * 3 + 1, i as u128 * 3 + 2, i as u128 * 3 + 3]))
+            })
+            .collect();
+        oracle.insert_window(three);
+        assert_eq!(oracle.answer_over(&B256::repeat_byte(0xaa), &blocks), (60 - 1) * 60 / 100 + 1);
     }
 
     #[test]

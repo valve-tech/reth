@@ -341,7 +341,9 @@ The node follows Ethereum with the same code as PulseChain. These things differ:
 * **EVM.** The chain spec is reth's own (`MAINNET`, `SEPOLIA`), so calls run under every fork up to
   Osaka (CLZ, the new MODEXP and P256VERIFY costs) and its blob-parameter forks.
 * **Fees.** `eth_maxPriorityFeePerGas` runs geth's oracle over the held blocks: the 3 lowest tips
-  of at least 2 wei in each of the last 20 blocks, the 60th percentile, at most 500 gwei.
+  of at least 2 wei in each of the last 20 blocks, one block more for each block that gives
+  one tip or none (up to 40), the 60th percentile, at most 500 gwei. The first answer is 0.001
+  gwei, geth's default miner tip.
 * **Sepolia and Gloas.** Sepolia runs Gloas (ePBS, EIP-7732) from epoch 353024 (2026-10-06). A
   Gloas beacon block carries no execution payload, and the light-client header proves only a block
   hash. The node does not read either yet, so on 11155111 it refuses to start, and names the fork.

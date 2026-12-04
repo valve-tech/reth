@@ -4120,7 +4120,7 @@ async fn fee_history_over_old_blocks_leaves_the_tip_window_cached() {
     tip_369(&api).await;
     assert_eq!(recovered(), 40);
     let head = r.chain.head().unwrap();
-    let window = tip::window(&r.chain, &head);
+    let window = tip::window(&r.chain, &head, tip::Rules::Erigon);
     assert_eq!(window.len(), 20);
 
     // three fee histories of 32 blocks each, all below the window: 96 blocks, more than the

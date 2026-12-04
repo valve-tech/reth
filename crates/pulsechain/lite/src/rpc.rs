@@ -1664,7 +1664,7 @@ impl Api {
         if let Some(price) = self.tips.answered(&head.hash) {
             return Ok(price)
         }
-        let blocks = tip::window(&self.chain, head);
+        let blocks = tip::window(&self.chain, head, self.tips.rules);
         let missing = self.tips.missing(&blocks);
         let rules = self.tips.rules;
         if !missing.is_empty() {
