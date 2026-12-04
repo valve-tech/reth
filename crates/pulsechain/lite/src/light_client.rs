@@ -1091,13 +1091,12 @@ pub(crate) mod tests {
             |v: &Value| parse_update(v.to_string().as_bytes(), Preset::MINIMAL, UpdateKind::Full);
         assert_eq!(parse_full(&full), Ok(update.clone()));
 
-        // A Capella update labelled Deneb does not decode in the Deneb form.
-        let mut deneb = full.clone();
-        deneb["version"] = json!("deneb");
-        assert_eq!(parse_full(&deneb), Err(SourceError::Body));
-        let mut gloas = full.clone();
-        gloas["version"] = json!("gloas");
-        assert_eq!(parse_full(&gloas), Err(SourceError::UnsupportedFork));
+        // A Capella update labelled Deneb or Gloas does not decode in that fork's form.
+        for label in ["deneb", "gloas"] {
+            let mut other = full.clone();
+            other["version"] = json!(label);
+            assert_eq!(parse_full(&other), Err(SourceError::Body), "{label}");
+        }
         let mut phase0 = full.clone();
         phase0["version"] = json!("phase0");
         assert_eq!(parse_full(&phase0), Err(SourceError::UnsupportedFork));

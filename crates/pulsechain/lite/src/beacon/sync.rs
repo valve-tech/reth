@@ -55,21 +55,24 @@ const MAX_STREAM_STRIKES: u32 = 5;
 pub(super) struct Verified {
     /// The beacon block root.
     pub(super) root: B256,
-    /// The execution block hash.
+    /// The execution block hash. From Gloas on it is the block the beacon block builds on.
     pub(super) block_hash: B256,
-    /// The execution block number.
-    pub(super) number: u64,
-    /// The beacon `parent_root`.
-    pub(super) parent_root: B256,
+    /// The execution block number, which a Gloas header does not carry.
+    pub(super) number: Option<u64>,
+    /// The beacon `parent_root` the fetched block must name. `None` for a Gloas header: its
+    /// execution block can come from an earlier beacon block (see `payload::gloas`), and the hash
+    /// alone binds it.
+    pub(super) parent_root: Option<B256>,
 }
 
 impl Verified {
     fn of(header: &LightClientHeader) -> Self {
+        let gloas = header.gloas.is_some();
         Self {
             root: header.beacon.hash_tree_root(),
-            block_hash: header.execution.block_hash,
-            number: header.execution.block_number,
-            parent_root: header.beacon.parent_root,
+            block_hash: header.block_hash(),
+            number: header.block_number(),
+            parent_root: (!gloas).then_some(header.beacon.parent_root),
         }
     }
 }
@@ -494,7 +497,7 @@ impl Follower {
                 match self.fetch_verified(clients, &order, v).await {
                     Fetched::Block(p) if self.anchor_recent(&p.block) => {
                         tracing::info!(
-                            number = v.number,
+                            number = ?v.number,
                             "seeded from the sync-committee store's finalized block; following"
                         );
                         self.chain.seed(p.block);
@@ -503,12 +506,12 @@ impl Follower {
                         return;
                     }
                     Fetched::Block(_) => tracing::warn!(
-                        number = v.number,
+                        number = ?v.number,
                         "the sync-committee store's finalized block is not recent; \
                          waiting for a newer finality update"
                     ),
                     Fetched::Bad | Fetched::Unavailable => tracing::warn!(
-                        number = v.number,
+                        number = ?v.number,
                         "no beacon source served the sync-committee store's finalized block"
                     ),
                 }
@@ -662,7 +665,11 @@ impl Follower {
     /// It needs no beacon quorum and no depth: the committee signed it.
     pub(super) fn apply_verified_finality(&self) {
         let Some(v) = self.sync.as_ref().and_then(SyncFollow::latest_finalized) else { return };
-        if self.chain.finality_confirmed() && self.chain.finalized_number() >= Some(v.number) {
+        let number =
+            v.number.or_else(|| self.chain.by_hash(&v.block_hash).map(|b| b.header.number));
+        if self.chain.finality_confirmed() &&
+            number.is_some_and(|n| self.chain.finalized_number() >= Some(n))
+        {
             return;
         }
         if !self.chain.is_canonical(&v.block_hash) {
@@ -672,7 +679,7 @@ impl Follower {
         if let Some(block) = self.chain.by_hash(&v.block_hash) &&
             self.chain.confirm_finalized(&block)
         {
-            tracing::debug!(number = v.number, "a verified finality update moved finality");
+            tracing::debug!(number = ?number, "a verified finality update moved finality");
         }
     }
 
@@ -698,7 +705,10 @@ impl Follower {
                 continue;
             };
             match self.parse(value, v.root).await {
-                Ok(p) if p.block.hash == v.block_hash && p.parent_root == v.parent_root => {
+                Ok(p)
+                    if p.block.hash == v.block_hash &&
+                        v.parent_root.is_none_or(|r| p.parent_root == r) =>
+                {
                     self.used(&[i], v.root);
                     return Fetched::Block(Box::new(p))
                 }
@@ -1058,6 +1068,7 @@ mod tests {
                 },
                 execution,
                 execution_branch: branch(&body, 25, 4).try_into().unwrap(),
+                gloas: None,
             };
             block.root = header.beacon.hash_tree_root();
             block.json["data"]["message"]["slot"] = json!(slot.to_string());

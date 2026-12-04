@@ -21,6 +21,19 @@ const MAX_EXTRA_DATA_BYTES: usize = 32;
 
 /// The depth of `EXECUTION_PAYLOAD_GINDEX`, which is the length of an execution branch.
 pub const EXECUTION_BRANCH_DEPTH: usize = 4;
+/// The depth of a Gloas header's execution branch: `floorlog2(EXECUTION_BLOCK_HASH_GINDEX_GLOAS)`.
+pub const GLOAS_EXECUTION_BRANCH_DEPTH: usize = 11;
+/// The SSZ length of a Gloas `LightClientHeader`, a fixed-size container: the beacon header, the
+/// block hash and the branch.
+pub const GLOAS_HEADER_LEN: usize = 112 + 32 + GLOAS_EXECUTION_BRANCH_DEPTH * 32;
+/// `EXECUTION_BLOCK_HASH_GINDEX_GLOAS`: `signed_execution_payload_bid.message.parent_block_hash`
+/// in the Gloas `BeaconBlockBody`.
+const EXECUTION_BLOCK_HASH_GINDEX_GLOAS: u64 = 2856;
+/// `EXECUTION_BLOCK_HASH_GINDEX_DENEB`: `execution_payload.block_hash` in the Deneb body (Electra
+/// and Fulu keep it).
+const EXECUTION_BLOCK_HASH_GINDEX_DENEB: u64 = 812;
+/// `EXECUTION_BLOCK_HASH_GINDEX`: `execution_payload.block_hash` in the Capella body.
+const EXECUTION_BLOCK_HASH_GINDEX: u64 = 412;
 
 /// `DOMAIN_SYNC_COMMITTEE`, the domain type of sync-committee signatures.
 pub const DOMAIN_SYNC_COMMITTEE: [u8; 4] = [7, 0, 0, 0];
@@ -144,14 +157,24 @@ impl Gindices {
         ..Self::DENEB
     };
 
+    /// The Gloas indices (EIP-7688 and EIP-7732). The header carries the execution block hash,
+    /// not a payload header, so `execution_payload` is `None`: see [`GloasExecution`].
+    const GLOAS: Self = Self {
+        finalized_root: 735,
+        current_sync_committee: 2945,
+        next_sync_committee: 2946,
+        execution_payload: None,
+        blob_gas: false,
+    };
+
     /// Returns the indices for a light-client header at `fork`, or `None` for `Phase0`, which
-    /// has no sync committee, and for Gloas, which the crate does not read.
+    /// has no sync committee.
     ///
     /// A new fork in [`BeaconFork`] does not compile here until it gets its own entry.
     pub const fn for_fork(fork: BeaconFork) -> Option<Self> {
         match fork {
-            // Gloas replaces the execution part of a header with its block hash.
-            BeaconFork::Phase0 | BeaconFork::Gloas => None,
+            BeaconFork::Phase0 => None,
+            BeaconFork::Gloas => Some(Self::GLOAS),
             BeaconFork::Altair | BeaconFork::Bellatrix => Some(Self::ALTAIR),
             BeaconFork::Capella => Some(Self::CAPELLA),
             BeaconFork::Deneb => Some(Self::DENEB),
@@ -180,6 +203,9 @@ pub enum SyncCommitteeError {
     /// A header before Capella carries an execution part.
     #[error("the light-client header at slot {0} is before Capella but has an execution part")]
     ExecutionBeforeCapella(u64),
+    /// A header at a Gloas slot is not in the Gloas form.
+    #[error("the light-client header at slot {0} is at Gloas but not in the Gloas form")]
+    NotGloasForm(u64),
     /// A header before Deneb carries blob gas.
     #[error("the light-client header at slot {0} is before Deneb but has blob gas")]
     BlobGasBeforeDeneb(u64),
@@ -554,11 +580,15 @@ impl Decode for ExecutionPayloadHeader {
     }
 }
 
-/// A `LightClientHeader` from Capella to Fulu.
+/// A `LightClientHeader`.
 ///
 /// An Altair or Bellatrix header has only `beacon`. The node holds it in this shape with the
 /// default `execution` and a zero branch, as the spec's `upgrade_lc_header_to_capella` does. The
 /// execution part keeps the form it was read in: Capella's, or Deneb's from Deneb on.
+///
+/// Light-client data from Gloas on is in the Gloas form, for a header of any slot: the execution
+/// block hash and its branch, in [`Self::gloas`]. `execution` and `execution_branch` are then
+/// empty.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LightClientHeader {
     /// The beacon block header.
@@ -567,28 +597,81 @@ pub struct LightClientHeader {
     pub execution: ExecutionPayloadHeader,
     /// The branch that proves `execution` into `beacon.body_root`.
     pub execution_branch: [B256; EXECUTION_BRANCH_DEPTH],
+    /// The execution part of a header in the Gloas form.
+    pub gloas: Option<GloasExecution>,
+}
+
+/// The execution part of a Gloas `LightClientHeader` (EIP-7732).
+///
+/// At a Gloas slot `block_hash` is the bid's `parent_block_hash`: the execution block the beacon
+/// block builds on, not the payload its bid commits to. Before Gloas it is the block's own
+/// payload hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GloasExecution {
+    /// `execution_block_hash`.
+    pub block_hash: B256,
+    /// The normalized branch that proves `block_hash` into `beacon.body_root`.
+    pub branch: [B256; GLOAS_EXECUTION_BRANCH_DEPTH],
 }
 
 impl LightClientHeader {
     /// Returns `hash_tree_root(self)`.
     pub fn hash_tree_root(&self) -> B256 {
-        container_root(&[
-            self.beacon.hash_tree_root(),
-            self.execution.hash_tree_root(),
-            container_root(&self.execution_branch),
-        ])
+        match &self.gloas {
+            Some(g) => container_root(&[
+                self.beacon.hash_tree_root(),
+                g.block_hash,
+                container_root(&g.branch),
+            ]),
+            None => container_root(&[
+                self.beacon.hash_tree_root(),
+                self.execution.hash_tree_root(),
+                container_root(&self.execution_branch),
+            ]),
+        }
     }
 
     /// Returns whether this is the default `LightClientHeader()` in any form: all zero.
     pub fn is_empty(&self) -> bool {
         self.beacon == BeaconBlockHeader::default() &&
             self.execution.is_empty() &&
-            self.execution_branch == [B256::ZERO; EXECUTION_BRANCH_DEPTH]
+            self.execution_branch == [B256::ZERO; EXECUTION_BRANCH_DEPTH] &&
+            self.gloas.as_ref().is_none_or(|g| *g == GloasExecution::default())
+    }
+
+    /// The execution block hash the header proves: the payload's, or in the Gloas form
+    /// `execution_block_hash`.
+    pub fn block_hash(&self) -> B256 {
+        self.gloas.as_ref().map_or(self.execution.block_hash, |g| g.block_hash)
+    }
+
+    /// The execution block number, which the Gloas form does not carry.
+    pub fn block_number(&self) -> Option<u64> {
+        self.gloas.is_none().then_some(self.execution.block_number)
     }
 
     /// The spec's `get_lc_execution_root` for a header at `fork`, the fork of its slot: the root
     /// of the execution payload header in that fork's form, zero before Capella.
     pub fn execution_root(&self, fork: BeaconFork) -> B256 {
+        if let Some(g) = &self.gloas {
+            // The block hash's index in the payload header: field 12, of 15 (Capella) or 17.
+            let (depth, from) = match fork {
+                BeaconFork::Gloas => return g.block_hash,
+                BeaconFork::Deneb | BeaconFork::Electra | BeaconFork::Fulu => (5, 2),
+                BeaconFork::Capella => (4, 3),
+                _ => return B256::ZERO,
+            };
+            // The branch, leaf first, holds zeros, then the payload-header part, then the body.
+            let mut root = g.block_hash;
+            for (level, node) in g.branch[from..from + depth].iter().enumerate() {
+                root = if (12 >> level) & 1 == 1 {
+                    hash_pair(node, &root)
+                } else {
+                    hash_pair(&root, node)
+                };
+            }
+            return root;
+        }
         match Gindices::for_fork(fork) {
             Some(g) if g.blob_gas => {
                 self.execution.root_in_form(Some(self.execution.blob_gas.unwrap_or_default()))
@@ -605,6 +688,12 @@ impl LightClientHeader {
     /// execution part and the branch must be empty.
     pub fn validate(&self, fork: BeaconFork) -> Result<(), SyncCommitteeError> {
         let gindices = Gindices::require(fork)?;
+        if let Some(g) = &self.gloas {
+            return self.validate_gloas(g, fork);
+        }
+        if fork >= BeaconFork::Gloas {
+            return Err(SyncCommitteeError::NotGloasForm(self.beacon.slot));
+        }
         if !gindices.blob_gas && self.execution.blob_gas.is_some_and(|g| g != BlobGas::default()) {
             return Err(SyncCommitteeError::BlobGasBeforeDeneb(self.beacon.slot));
         }
@@ -630,10 +719,44 @@ impl LightClientHeader {
         }
     }
 
+    /// The spec's Gloas `is_valid_light_client_header`: the block hash proves into
+    /// `beacon.body_root` at the gindex of the slot's fork, as a normalized branch. Before Capella
+    /// the hash and the branch must be zero.
+    fn validate_gloas(
+        &self,
+        g: &GloasExecution,
+        fork: BeaconFork,
+    ) -> Result<(), SyncCommitteeError> {
+        let gindex = match fork {
+            BeaconFork::Gloas => EXECUTION_BLOCK_HASH_GINDEX_GLOAS,
+            BeaconFork::Deneb | BeaconFork::Electra | BeaconFork::Fulu => {
+                EXECUTION_BLOCK_HASH_GINDEX_DENEB
+            }
+            BeaconFork::Capella => EXECUTION_BLOCK_HASH_GINDEX,
+            BeaconFork::Phase0 | BeaconFork::Altair | BeaconFork::Bellatrix => {
+                return if *g == GloasExecution::default() {
+                    Ok(())
+                } else {
+                    Err(SyncCommitteeError::ExecutionBeforeCapella(self.beacon.slot))
+                };
+            }
+        };
+        if is_valid_normalized_merkle_branch(g.block_hash, &g.branch, gindex, self.beacon.body_root)
+        {
+            Ok(())
+        } else {
+            Err(SyncCommitteeError::ExecutionBranch(self.beacon.body_root))
+        }
+    }
+
     /// Decodes a header in the SSZ form of `fork`.
     ///
-    /// An Altair or Bellatrix header is a bare `BeaconBlockHeader`; see the type docs.
+    /// An Altair or Bellatrix header is a bare `BeaconBlockHeader`; see the type docs. A Gloas
+    /// header is the fixed-size Gloas form.
     pub fn from_ssz_bytes_at(bytes: &[u8], fork: BeaconFork) -> Result<Self, DecodeError> {
+        if fork >= BeaconFork::Gloas {
+            return Self::decode_gloas(bytes);
+        }
         if has_execution(fork)? {
             Self::decode(bytes, fork)
         } else {
@@ -646,7 +769,9 @@ impl LightClientHeader {
         builder: &mut SszDecoderBuilder<'_>,
         fork: BeaconFork,
     ) -> Result<(), DecodeError> {
-        if has_execution(fork)? {
+        if fork >= BeaconFork::Gloas {
+            builder.register_type_parameterized(true, GLOAS_HEADER_LEN)
+        } else if has_execution(fork)? {
             builder.register_type::<Self>()
         } else {
             builder.register_type::<BeaconBlockHeader>()
@@ -658,18 +783,28 @@ impl LightClientHeader {
 /// offset and the execution branch.
 const LIGHT_CLIENT_HEADER_FIXED_LEN: usize = 112 + 4 + EXECUTION_BRANCH_DEPTH * 32;
 
-/// The form with an execution part, which the node holds every header in: Capella's, or Deneb's
-/// when the execution part has blob gas.
+/// The form the header was read in: with an execution part (Capella's, or Deneb's when the
+/// execution part has blob gas), or the Gloas form. The type counts as variable-length, so a
+/// container that holds a Gloas header appends it in place: see [`append_header`].
 impl Encode for LightClientHeader {
     fn is_ssz_fixed_len() -> bool {
         false
     }
 
     fn ssz_bytes_len(&self) -> usize {
-        LIGHT_CLIENT_HEADER_FIXED_LEN + self.execution.ssz_bytes_len()
+        match self.gloas {
+            Some(_) => GLOAS_HEADER_LEN,
+            None => LIGHT_CLIENT_HEADER_FIXED_LEN + self.execution.ssz_bytes_len(),
+        }
     }
 
     fn ssz_append(&self, buf: &mut Vec<u8>) {
+        if let Some(g) = &self.gloas {
+            self.beacon.ssz_append(buf);
+            buf.extend_from_slice(g.block_hash.as_slice());
+            append_branch(&g.branch, buf);
+            return;
+        }
         let mut encoder = SszEncoder::container(buf, LIGHT_CLIENT_HEADER_FIXED_LEN);
         encoder.append(&self.beacon);
         encoder.append(&self.execution);
@@ -690,6 +825,26 @@ impl Decode for LightClientHeader {
 }
 
 impl LightClientHeader {
+    /// Decodes the fixed-size Gloas form.
+    fn decode_gloas(bytes: &[u8]) -> Result<Self, DecodeError> {
+        if bytes.len() != GLOAS_HEADER_LEN {
+            return Err(DecodeError::InvalidByteLength {
+                len: bytes.len(),
+                expected: GLOAS_HEADER_LEN,
+            });
+        }
+        let (beacon, rest) = bytes.split_at(112);
+        let (hash, branch) = rest.split_at(32);
+        Ok(Self {
+            beacon: BeaconBlockHeader::from_ssz_bytes(beacon)?,
+            gloas: Some(GloasExecution {
+                block_hash: B256::from_slice(hash),
+                branch: std::array::from_fn(|i| B256::from_slice(&branch[i * 32..(i + 1) * 32])),
+            }),
+            ..Default::default()
+        })
+    }
+
     /// Decodes the form with an execution part at `fork`, Capella or later.
     fn decode(bytes: &[u8], fork: BeaconFork) -> Result<Self, DecodeError> {
         let mut builder = SszDecoderBuilder::new(bytes);
@@ -705,6 +860,7 @@ impl LightClientHeader {
             execution_branch: decoder.decode_next_with(|bytes| {
                 Ok(std::array::from_fn(|i| B256::from_slice(&bytes[i * 32..(i + 1) * 32])))
             })?,
+            gloas: None,
         })
     }
 }
@@ -866,9 +1022,11 @@ impl LightClientBootstrap {
         })
     }
 
-    /// The length of the fixed part: the header offset, the committee and the branch.
+    /// The length of the fixed part: the header (or its offset), the committee and the branch.
     const fn fixed_len(&self) -> usize {
-        4 + self.current_sync_committee.ssz_len() + self.current_sync_committee_branch.len() * 32
+        header_fixed_len(&self.header) +
+            self.current_sync_committee.ssz_len() +
+            self.current_sync_committee_branch.len() * 32
     }
 }
 
@@ -879,12 +1037,12 @@ impl Encode for LightClientBootstrap {
     }
 
     fn ssz_bytes_len(&self) -> usize {
-        self.fixed_len() + self.header.ssz_bytes_len()
+        self.fixed_len() + header_variable_len(&self.header)
     }
 
     fn ssz_append(&self, buf: &mut Vec<u8>) {
         let mut encoder = SszEncoder::container(buf, self.fixed_len());
-        encoder.append(&self.header);
+        append_header(&mut encoder, &self.header);
         encoder.append_parameterized(true, |buf| self.current_sync_committee.append_ssz(buf));
         encoder.append_parameterized(true, |buf| {
             append_branch(&self.current_sync_committee_branch, buf)
@@ -960,9 +1118,10 @@ impl LightClientUpdate {
     /// The length of the fixed part: two header offsets, the committee, both branches, the
     /// aggregate and the signature slot.
     const fn fixed_len(&self) -> usize {
-        4 + self.next_sync_committee.ssz_len() +
+        header_fixed_len(&self.attested_header) +
+            self.next_sync_committee.ssz_len() +
             self.next_sync_committee_branch.len() * 32 +
-            4 +
+            header_fixed_len(&self.finalized_header) +
             self.finality_branch.len() * 32 +
             self.sync_aggregate.ssz_len() +
             8
@@ -977,21 +1136,49 @@ impl Encode for LightClientUpdate {
 
     fn ssz_bytes_len(&self) -> usize {
         self.fixed_len() +
-            self.attested_header.ssz_bytes_len() +
-            self.finalized_header.ssz_bytes_len()
+            header_variable_len(&self.attested_header) +
+            header_variable_len(&self.finalized_header)
     }
 
     fn ssz_append(&self, buf: &mut Vec<u8>) {
         let mut encoder = SszEncoder::container(buf, self.fixed_len());
-        encoder.append(&self.attested_header);
+        append_header(&mut encoder, &self.attested_header);
         encoder.append_parameterized(true, |buf| self.next_sync_committee.append_ssz(buf));
         encoder
             .append_parameterized(true, |buf| append_branch(&self.next_sync_committee_branch, buf));
-        encoder.append(&self.finalized_header);
+        append_header(&mut encoder, &self.finalized_header);
         encoder.append_parameterized(true, |buf| append_branch(&self.finality_branch, buf));
         encoder.append_parameterized(true, |buf| self.sync_aggregate.append_ssz(buf));
         encoder.append(&self.signature_slot);
         encoder.finalize();
+    }
+}
+
+/// The bytes a header takes in its container's fixed part: the whole fixed-size Gloas form, or an
+/// offset.
+const fn header_fixed_len(header: &LightClientHeader) -> usize {
+    if header.gloas.is_some() {
+        GLOAS_HEADER_LEN
+    } else {
+        4
+    }
+}
+
+/// The bytes a header takes in its container's variable part.
+fn header_variable_len(header: &LightClientHeader) -> usize {
+    if header.gloas.is_some() {
+        0
+    } else {
+        header.ssz_bytes_len()
+    }
+}
+
+/// Appends a header to its container: in place in the Gloas form, else by offset.
+fn append_header(encoder: &mut SszEncoder<'_>, header: &LightClientHeader) {
+    if header.gloas.is_some() {
+        encoder.append_parameterized(true, |buf| header.ssz_append(buf));
+    } else {
+        encoder.append(header);
     }
 }
 
@@ -1530,6 +1717,7 @@ mod tests {
             },
             execution: ExecutionPayloadHeader::from_ssz_bytes(EXECUTION_HEADER).unwrap(),
             execution_branch: branch.try_into().unwrap(),
+            gloas: None,
         }
     }
 
@@ -1590,17 +1778,23 @@ mod tests {
         }
         assert_eq!(Gindices::for_fork(BeaconFork::Electra).unwrap().finalized_root, 169);
         // Gloas (EIP-7732) moves every index and proves an execution block hash, not a payload
-        // header. The crate does not read it yet, so it has no indices.
+        // header.
         let gloas = &vectors["single_merkle_proof"]["gloas"];
+        let g = Gindices::for_fork(BeaconFork::Gloas).unwrap();
         for (case, gindex) in [
-            ("execution_block_hash_merkle_proof", 2856),
-            ("current_sync_committee_merkle_proof", 2945),
-            ("next_sync_committee_merkle_proof", 2946),
-            ("finality_root_merkle_proof", 735),
+            ("execution_block_hash_merkle_proof", EXECUTION_BLOCK_HASH_GINDEX_GLOAS),
+            ("current_sync_committee_merkle_proof", g.current_sync_committee),
+            ("next_sync_committee_merkle_proof", g.next_sync_committee),
+            ("finality_root_merkle_proof", g.finalized_root),
         ] {
             assert_eq!(gloas[case]["leaf_index"].as_u64(), Some(gindex), "gloas {case}");
+            let depth = gloas[case]["branch"].as_array().unwrap().len();
+            assert_eq!(depth, gindex.ilog2() as usize, "gloas {case}");
         }
-        assert!(Gindices::for_fork(BeaconFork::Gloas).is_none());
+        assert_eq!(
+            GLOAS_EXECUTION_BRANCH_DEPTH,
+            EXECUTION_BLOCK_HASH_GINDEX_GLOAS.ilog2() as usize
+        );
     }
 
     /// The Deneb and Electra `ssz_static` objects decode in their fork's form, hash to the spec's
@@ -2119,6 +2313,40 @@ mod tests {
         "sync_fulu_advance_finality_without_sync_committee.json",
         5
     );
+    sync_case!(spec_capella_deneb_gloas_fork, "sync_capella_deneb_gloas_fork.json", 1);
+    sync_case!(
+        spec_capella_gloas_store_with_legacy_data,
+        "sync_capella_gloas_store_with_legacy_data.json",
+        1
+    );
+    sync_case!(spec_deneb_electra_gloas_fork, "sync_deneb_electra_gloas_fork.json", 1);
+    sync_case!(
+        spec_deneb_gloas_store_with_legacy_data,
+        "sync_deneb_gloas_store_with_legacy_data.json",
+        1
+    );
+    sync_case!(
+        spec_electra_gloas_store_with_legacy_data,
+        "sync_electra_gloas_store_with_legacy_data.json",
+        1
+    );
+    sync_case!(spec_fulu_gloas_fork, "sync_fulu_gloas_fork.json", 7);
+    sync_case!(
+        spec_fulu_gloas_store_with_legacy_data,
+        "sync_fulu_gloas_store_with_legacy_data.json",
+        1
+    );
+    sync_case!(spec_gloas_light_client_sync, "sync_gloas_light_client_sync.json", 5);
+    sync_case!(
+        spec_gloas_supply_sync_committee_from_past_update,
+        "sync_gloas_supply_sync_committee_from_past_update.json",
+        1
+    );
+    sync_case!(
+        spec_gloas_advance_finality_without_sync_committee,
+        "sync_gloas_advance_finality_without_sync_committee.json",
+        5
+    );
 
     /// A Deneb update names a fork digest the pinned schedule does not have.
     #[test]
@@ -2290,6 +2518,7 @@ mod tests {
                 },
                 execution,
                 execution_branch: branch(&body, 25, 4).try_into().unwrap(),
+                gloas: None,
             };
             if self.fork_at_slot(slot) < BeaconFork::Capella {
                 header.execution = ExecutionPayloadHeader::default();

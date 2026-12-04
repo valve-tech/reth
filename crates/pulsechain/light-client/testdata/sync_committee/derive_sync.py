@@ -30,7 +30,6 @@ CASES_V140 = [
     ("capella", "advance_finality_without_sync_committee"),
 ]
 
-# The Gloas cases are left out: the crate does not read Gloas light-client data yet.
 CASES_V170 = [
     ("capella", "deneb_fork"),
     ("capella", "deneb_electra_fork"),
@@ -47,6 +46,16 @@ CASES_V170 = [
     ("fulu", "light_client_sync"),
     ("fulu", "supply_sync_committee_from_past_update"),
     ("fulu", "advance_finality_without_sync_committee"),
+    ("capella", "deneb_gloas_fork"),
+    ("capella", "gloas_store_with_legacy_data"),
+    ("deneb", "electra_gloas_fork"),
+    ("deneb", "gloas_store_with_legacy_data"),
+    ("electra", "gloas_store_with_legacy_data"),
+    ("fulu", "gloas_fork"),
+    ("fulu", "gloas_store_with_legacy_data"),
+    ("gloas", "light_client_sync"),
+    ("gloas", "supply_sync_committee_from_past_update"),
+    ("gloas", "advance_finality_without_sync_committee"),
 ]
 
 CASES = {"v1.4.0": CASES_V140, "v1.7.0-beta.5": CASES_V170}

@@ -368,9 +368,92 @@ impl BeaconClient {
     /// A beacon block by root, holding only the fields [`parse_beacon_block`] reads. A block
     /// whose payload the source has not validated is refused when it is parsed
     /// ([`PayloadError::Optimistic`]), so every caller counts it the same way.
+    ///
+    /// A Gloas block carries no execution payload: see [`Self::gloas_block`], which answers in
+    /// its place.
     pub async fn block(&self, id: &str) -> Result<Value, SourceError> {
+        let v = self.beacon_block(id).await?;
+        if v.get("version").and_then(Value::as_str) == Some("gloas") {
+            return self.gloas_block(&v).await;
+        }
+        Ok(v)
+    }
+
+    /// `/eth/v2/beacon/blocks/{id}`, as [`BLOCK_SHAPE`] keeps it.
+    async fn beacon_block(&self, id: &str) -> Result<Value, SourceError> {
         let path = format!("/eth/v2/beacon/blocks/{id}");
         self.get_json(&path, MAX_BEACON_BODY, SMALL_TIMEOUT, BLOCK_TIMEOUT, &BLOCK_SHAPE).await
+    }
+
+    /// The execution block that the Gloas block `v` builds on, in the shape of a block answer.
+    ///
+    /// A Gloas block commits in its bid to the hash of the execution block it builds on
+    /// (`parent_block_hash`). That block's payload came in the envelope of the latest ancestor
+    /// whose bid named it (`block_hash`); ancestors between them had no payload. The walk goes
+    /// up `parent_root` to that ancestor, at most [`MAX_EMPTY_SLOTS`] blocks, and each block it
+    /// passes must build on the same hash. Before Gloas the ancestor's own payload is the block.
+    ///
+    /// The answer names the ancestor as `parent_root`, so the execution parent is the block that
+    /// the ancestor builds on. It holds the envelope's payload and requests, and the beacon root
+    /// the payload was built on as `parent_beacon_block_root`. [`parse_beacon_block`] checks the
+    /// payload against its hash; the caller checks the hash against what it expects.
+    async fn gloas_block(&self, v: &Value) -> Result<Value, SourceError> {
+        let text = |v: &Value, path: &[&str]| -> Result<String, SourceError> {
+            path.iter()
+                .try_fold(v, |v, key| v.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(SourceError::Body)
+        };
+        const BID: [&str; 5] =
+            ["data", "message", "body", "signed_execution_payload_bid", "message"];
+        let want = text(v, &[&BID[..], &["parent_block_hash"]].concat())?;
+        let mut at = text(v, &["data", "message", "parent_root"])?;
+        for _ in 0..MAX_EMPTY_SLOTS {
+            let b = self.beacon_block(&at).await?;
+            if b.get("version").and_then(Value::as_str) != Some("gloas") {
+                let hash = ["data", "message", "body", "execution_payload", "block_hash"];
+                if text(&b, &hash)? != want {
+                    return Err(SourceError::Body);
+                }
+                return Ok(b);
+            }
+            if text(&b, &[&BID[..], &["block_hash"]].concat())? == want {
+                let env = self.envelope(&at).await?;
+                let message =
+                    env.get("data").and_then(|d| d.get("message")).ok_or(SourceError::Body)?;
+                if text(message, &["beacon_block_root"])? != at {
+                    return Err(SourceError::Body);
+                }
+                let optimistic = [v, &b, &env]
+                    .iter()
+                    .any(|x| x.get("execution_optimistic") == Some(&Value::Bool(true)));
+                return Ok(serde_json::json!({
+                    "version": "gloas",
+                    "execution_optimistic": optimistic,
+                    "finalized": v.get("finalized").cloned().unwrap_or(Value::Null),
+                    "parent_beacon_block_root": message.get("parent_beacon_block_root"),
+                    "data": {"message": {
+                        "parent_root": at,
+                        "body": {
+                            "execution_payload": message.get("payload"),
+                            "execution_requests": message.get("execution_requests"),
+                        },
+                    }},
+                }));
+            }
+            if text(&b, &[&BID[..], &["parent_block_hash"]].concat())? != want {
+                return Err(SourceError::Body);
+            }
+            at = text(&b, &["data", "message", "parent_root"])?;
+        }
+        Err(SourceError::Body)
+    }
+
+    /// The Gloas execution payload envelope of the block `root`.
+    async fn envelope(&self, root: &str) -> Result<Value, SourceError> {
+        let path = format!("/eth/v1/beacon/execution_payload_envelopes/{root}");
+        self.get_json(&path, MAX_BEACON_BODY, SMALL_TIMEOUT, BLOCK_TIMEOUT, &ENVELOPE_SHAPE).await
     }
 
     /// The finalized beacon block, as [`Self::block`], unless the source marks it not finalized.
@@ -427,6 +510,10 @@ impl BeaconClient {
     }
 }
 
+/// The most Gloas blocks without a payload that a block walks past to the payload it builds on
+/// (see [`BeaconClient::gloas_block`]): two epochs.
+const MAX_EMPTY_SLOTS: usize = 64;
+
 /// The JSON a beacon answer may hold. A field the shape does not name is skipped while
 /// parsing, never built: a parsed `Value` of small maps costs about 100 times its text.
 pub(crate) enum Shape {
@@ -446,7 +533,97 @@ pub(crate) static FINALITY_SHAPE: Shape =
     Object(&[("data", Object(&[("finalized", Object(&[("root", Scalar)]))]))]);
 pub(crate) static SSE_HEAD_SHAPE: Shape =
     Object(&[("block", Scalar), ("execution_optimistic", Scalar)]);
+/// The fields of an execution payload that [`parse_beacon_block`] reads, up to Amsterdam's.
+const PAYLOAD_SHAPE: Shape = Object(&[
+    ("parent_hash", Scalar),
+    ("fee_recipient", Scalar),
+    ("state_root", Scalar),
+    ("receipts_root", Scalar),
+    ("logs_bloom", Scalar),
+    ("prev_randao", Scalar),
+    ("block_number", Scalar),
+    ("gas_limit", Scalar),
+    ("gas_used", Scalar),
+    ("timestamp", Scalar),
+    ("extra_data", Scalar),
+    ("base_fee_per_gas", Scalar),
+    ("block_hash", Scalar),
+    ("blob_gas_used", Scalar),
+    ("excess_blob_gas", Scalar),
+    ("block_access_list", Scalar),
+    ("slot_number", Scalar),
+    ("transactions", List(&Scalar, MAX_TRANSACTIONS)),
+    (
+        "withdrawals",
+        List(
+            &Object(&[
+                ("index", Scalar),
+                ("validator_index", Scalar),
+                ("address", Scalar),
+                ("amount", Scalar),
+            ]),
+            MAX_WITHDRAWALS,
+        ),
+    ),
+]);
+
+/// The EIP-7685 execution requests, up to Gloas's builder requests.
+const REQUESTS_SHAPE: Shape = Object(&[
+    (
+        "deposits",
+        List(
+            &Object(&[
+                ("pubkey", Scalar),
+                ("withdrawal_credentials", Scalar),
+                ("amount", Scalar),
+                ("signature", Scalar),
+                ("index", Scalar),
+            ]),
+            MAX_WITHDRAWALS,
+        ),
+    ),
+    (
+        "withdrawals",
+        List(
+            &Object(&[
+                ("source_address", Scalar),
+                ("validator_pubkey", Scalar),
+                ("amount", Scalar),
+            ]),
+            MAX_WITHDRAWALS,
+        ),
+    ),
+    (
+        "consolidations",
+        List(
+            &Object(&[
+                ("source_address", Scalar),
+                ("source_pubkey", Scalar),
+                ("target_pubkey", Scalar),
+            ]),
+            MAX_WITHDRAWALS,
+        ),
+    ),
+    (
+        "builder_deposits",
+        List(
+            &Object(&[
+                ("pubkey", Scalar),
+                ("withdrawal_credentials", Scalar),
+                ("amount", Scalar),
+                ("signature", Scalar),
+            ]),
+            MAX_WITHDRAWALS,
+        ),
+    ),
+    (
+        "builder_exits",
+        List(&Object(&[("source_address", Scalar), ("pubkey", Scalar)]), MAX_WITHDRAWALS),
+    ),
+]);
+
 pub(crate) static BLOCK_SHAPE: Shape = Object(&[
+    ("version", Scalar),
     ("execution_optimistic", Scalar),
     ("finalized", Scalar),
     (
@@ -458,81 +635,34 @@ pub(crate) static BLOCK_SHAPE: Shape = Object(&[
                 (
                     "body",
                     Object(&[
+                        ("execution_payload", PAYLOAD_SHAPE),
+                        ("execution_requests", REQUESTS_SHAPE),
                         (
-                            "execution_payload",
-                            Object(&[
-                                ("parent_hash", Scalar),
-                                ("fee_recipient", Scalar),
-                                ("state_root", Scalar),
-                                ("receipts_root", Scalar),
-                                ("logs_bloom", Scalar),
-                                ("prev_randao", Scalar),
-                                ("block_number", Scalar),
-                                ("gas_limit", Scalar),
-                                ("gas_used", Scalar),
-                                ("timestamp", Scalar),
-                                ("extra_data", Scalar),
-                                ("base_fee_per_gas", Scalar),
-                                ("block_hash", Scalar),
-                                ("blob_gas_used", Scalar),
-                                ("excess_blob_gas", Scalar),
-                                ("transactions", List(&Scalar, MAX_TRANSACTIONS)),
-                                (
-                                    "withdrawals",
-                                    List(
-                                        &Object(&[
-                                            ("index", Scalar),
-                                            ("validator_index", Scalar),
-                                            ("address", Scalar),
-                                            ("amount", Scalar),
-                                        ]),
-                                        MAX_WITHDRAWALS,
-                                    ),
-                                ),
-                            ]),
-                        ),
-                        (
-                            "execution_requests",
-                            Object(&[
-                                (
-                                    "deposits",
-                                    List(
-                                        &Object(&[
-                                            ("pubkey", Scalar),
-                                            ("withdrawal_credentials", Scalar),
-                                            ("amount", Scalar),
-                                            ("signature", Scalar),
-                                            ("index", Scalar),
-                                        ]),
-                                        MAX_WITHDRAWALS,
-                                    ),
-                                ),
-                                (
-                                    "withdrawals",
-                                    List(
-                                        &Object(&[
-                                            ("source_address", Scalar),
-                                            ("validator_pubkey", Scalar),
-                                            ("amount", Scalar),
-                                        ]),
-                                        MAX_WITHDRAWALS,
-                                    ),
-                                ),
-                                (
-                                    "consolidations",
-                                    List(
-                                        &Object(&[
-                                            ("source_address", Scalar),
-                                            ("source_pubkey", Scalar),
-                                            ("target_pubkey", Scalar),
-                                        ]),
-                                        MAX_WITHDRAWALS,
-                                    ),
-                                ),
-                            ]),
+                            "signed_execution_payload_bid",
+                            Object(&[(
+                                "message",
+                                Object(&[("parent_block_hash", Scalar), ("block_hash", Scalar)]),
+                            )]),
                         ),
                     ]),
                 ),
+            ]),
+        )]),
+    ),
+]);
+
+/// A Gloas `/eth/v1/beacon/execution_payload_envelopes/{block_id}` answer.
+pub(crate) static ENVELOPE_SHAPE: Shape = Object(&[
+    ("execution_optimistic", Scalar),
+    (
+        "data",
+        Object(&[(
+            "message",
+            Object(&[
+                ("payload", PAYLOAD_SHAPE),
+                ("execution_requests", REQUESTS_SHAPE),
+                ("beacon_block_root", Scalar),
+                ("parent_beacon_block_root", Scalar),
             ]),
         )]),
     ),
@@ -1747,7 +1877,8 @@ impl Follower {
                         let number = p.block.header.number;
                         let proven = self.sync.as_ref().is_none_or(|sync| {
                             let a = sync.anchor();
-                            p.block.hash == a.block_hash && p.parent_root == a.parent_root
+                            p.block.hash == a.block_hash &&
+                                a.parent_root.is_none_or(|r| p.parent_root == r)
                         });
                         if !proven {
                             self.metrics.proof_failure(FailureSource::Anchor);
@@ -2399,7 +2530,12 @@ impl Follower {
         let finalized = self.chain.finalized_number();
         let contradicts = finalized.is_some_and(|f| number < f) ||
             !sync.confirms(hash) &&
-                verified.is_some_and(|v| v.number >= number && v.block_hash != hash);
+                verified.is_some_and(|v| {
+                    let at = v
+                        .number
+                        .or_else(|| self.chain.by_hash(&v.block_hash).map(|b| b.header.number));
+                    at.is_some_and(|n| n >= number) && v.block_hash != hash
+                });
         if !contradicts &&
             self.anchor_recent(&block) &&
             self.anchor_confirmed(clients, &block).await &&
@@ -8377,5 +8513,85 @@ mod tests {
         );
         assert_eq!(parse_sse_block(": connected\n\n", Topics::Head), None);
         assert_eq!(parse_sse_block("event: head\ndata: not json\n\n", Topics::Head), None);
+    }
+
+    /// A real finalized Sepolia Gloas block (`testdata/sepolia_gloas_block.json`, made by
+    /// `scripts/record-gloas-fixture.py`): its execution block is the payload of its parent's
+    /// envelope, which hashes to the bid's `parent_block_hash` with the Amsterdam header fields.
+    /// An empty slot between them is walked past; a block that builds on another hash, or a
+    /// changed payload, is refused.
+    #[tokio::test]
+    async fn a_gloas_block_reads_the_payload_it_builds_on_from_its_envelope() {
+        let fx: Value =
+            serde_json::from_str(include_str!("../testdata/sepolia_gloas_block.json")).unwrap();
+        let (child_root, parent_root) =
+            (fx["child_root"].as_str().unwrap(), fx["parent_root"].as_str().unwrap());
+        let bid = |b: &Value| {
+            b["data"]["message"]["body"]["signed_execution_payload_bid"]["message"].clone()
+        };
+        let want: B256 = bid(&fx["child"])["parent_block_hash"].as_str().unwrap().parse().unwrap();
+        let beacon = Fake::start(false, false).await;
+        let serve = |root: &str, v: &Value| {
+            beacon.answer(&format!("/eth/v2/beacon/blocks/{root}"), "200 OK", v.to_string())
+        };
+        serve(child_root, &fx["child"]);
+        serve(parent_root, &fx["parent"]);
+        let envelope = format!("/eth/v1/beacon/execution_payload_envelopes/{parent_root}");
+        beacon.answer(&envelope, "200 OK", fx["envelope"].to_string());
+        let client = BeaconClient::new(beacon.beacon_url());
+        let forks = ForkSchedule::for_chain(11_155_111).unwrap();
+        let read = |root: &'static str| {
+            let client = client.clone();
+            let forks = forks.clone();
+            async move {
+                let v = client.block(root).await?;
+                parse_beacon_block(&v, root.parse().unwrap(), &forks).map_err(|_| SourceError::Body)
+            }
+        };
+        let child_root: &'static str = Box::leak(child_root.to_owned().into_boxed_str());
+        let p = read(child_root).await.unwrap();
+        assert_eq!(p.block.hash, want);
+        assert!(p.block.header.block_access_list_hash.is_some());
+        assert_eq!(
+            p.block.header.slot_number,
+            Some(
+                fx["envelope"]["data"]["message"]["payload"]["slot_number"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap()
+            )
+        );
+        assert_eq!(format!("{:#x}", p.parent_root), parent_root);
+
+        // An empty slot between the child and the parent: its bid builds on the same hash.
+        let empty_root = format!("{:#x}", B256::repeat_byte(0xee));
+        let mut empty = fx["child"].clone();
+        empty["data"]["message"]["parent_root"] = serde_json::json!(parent_root);
+        empty["data"]["message"]["body"]["signed_execution_payload_bid"]["message"]["block_hash"] =
+            serde_json::json!(format!("{:#x}", B256::repeat_byte(0x11)));
+        serve(&empty_root, &empty);
+        let mut late = fx["child"].clone();
+        late["data"]["message"]["parent_root"] = serde_json::json!(empty_root);
+        let late_root: &'static str =
+            Box::leak(format!("{:#x}", B256::repeat_byte(0xcc)).into_boxed_str());
+        serve(late_root, &late);
+        assert_eq!(read(late_root).await.unwrap().block.hash, want);
+
+        // An empty slot that builds on another hash breaks the walk.
+        empty["data"]["message"]["body"]["signed_execution_payload_bid"]["message"]
+            ["parent_block_hash"] = serde_json::json!(format!("{:#x}", B256::repeat_byte(0x22)));
+        serve(&empty_root, &empty);
+        assert_eq!(read(late_root).await.err(), Some(SourceError::Body));
+
+        // A payload the envelope changed no longer hashes to the bid.
+        let mut changed = fx["envelope"].clone();
+        changed["data"]["message"]["payload"]["slot_number"] = serde_json::json!("1");
+        beacon.answer(&envelope, "200 OK", changed.to_string());
+        let v = client.block(child_root).await.unwrap();
+        assert_eq!(
+            parse_beacon_block(&v, child_root.parse().unwrap(), &forks).unwrap_err(),
+            PayloadError::HashMismatch
+        );
     }
 }

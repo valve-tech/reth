@@ -83,11 +83,14 @@ The light-client containers change at three forks:
   branch a level deeper. Fulu keeps them. An update from an older fork is checked as a
   normalized branch (`is_valid_normalized_merkle_branch`): the extra leading nodes must be zero.
 * **Gloas** (EIP-7732) replaces the execution header with a block hash proved at gindex 2856 and
-  moves every other index (735, 2945, 2946). The node does not read it yet: it refuses Gloas data,
-  and refuses to start on a chain that runs it (Sepolia today).
+  moves every other index (735, 2945, 2946). All Gloas data uses this form, also for a header at an
+  older slot: its branch then proves the payload header's `block_hash` field (gindex 812 from
+  Deneb, 412 at Capella) as a normalized branch. The store file tells the form by length (496
+  bytes). The hash names the execution block the beacon block builds on, not one it carries, so a
+  verified Gloas head has no block number and no `parent_root` check; the hash binds it.
 
-The tests run the consensus-spec `light_client/sync` vectors of Deneb, Electra and Fulu
-(v1.7.0-beta.5), the `single_merkle_proof` indices of all three and Gloas, and the Deneb and
+The tests run the consensus-spec `light_client/sync` vectors of Deneb, Electra, Fulu and Gloas
+(v1.7.0-beta.5), the `single_merkle_proof` indices of all four, and the Deneb and
 Electra `ssz_static` objects. `update_ranking` is not used: the node keeps no best update.
 
 ## Data flow

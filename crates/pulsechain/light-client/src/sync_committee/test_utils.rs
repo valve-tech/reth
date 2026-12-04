@@ -185,6 +185,7 @@ impl Real369 {
             ))
             .unwrap(),
             execution_branch: self.branch("execution_branch").try_into().unwrap(),
+            gloas: None,
         }
     }
 

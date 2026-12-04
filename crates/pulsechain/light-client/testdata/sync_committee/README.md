@@ -72,7 +72,10 @@ parameters (`BLOB_SCHEDULE`); the script computes them as the spec's `compute_fo
 | `fulu` `light_client_sync`, `advance_finality_without_sync_committee` | Fulu | 5 each |
 | `fulu` `supply_sync_committee_from_past_update` | Fulu | 1 |
 
-The Gloas cases are left out: the crate does not read Gloas light-client data yet.
+| `capella` `deneb_gloas_fork`, `gloas_store_with_legacy_data`; `deneb` `electra_gloas_fork`, `gloas_store_with_legacy_data`; `electra` `gloas_store_with_legacy_data`; `fulu` `gloas_store_with_legacy_data` | Capella to Gloas | 1 each |
+| `fulu` `gloas_fork` | Fulu, Gloas | 7 |
+| `gloas` `light_client_sync`, `advance_finality_without_sync_committee` | Gloas | 5 each |
+| `gloas` `supply_sync_committee_from_past_update` | Gloas | 1 |
 
 `later_forks.json` holds, from `mainnet.tar.gz` of the same release:
 

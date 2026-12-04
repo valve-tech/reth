@@ -312,9 +312,10 @@ The node follows Ethereum with the same code as PulseChain. These things differ:
 
 * **Head.** Use `--head.verify=sync-committee`. Ethereum has many independent beacon providers, and
   the sync committee's signature decides the head, so one honest source is enough. The node knows
-  each fork from Altair to Fulu, and Gloas only to refuse it (see below).
+  each fork from Altair to Gloas.
 * **Beacon sources.** A source must serve `/eth/v1/beacon/light_client/bootstrap/{root}`,
-  `/updates`, `/finality_update` and `/optimistic_update`, and `/eth/v2/beacon/blocks/{id}`.
+  `/updates`, `/finality_update` and `/optimistic_update`, and `/eth/v2/beacon/blocks/{id}`. From
+  Gloas on it must also serve `/eth/v1/beacon/execution_payload_envelopes/{root}`.
   Lighthouse serves the light-client routes only with `--light-client-server`; Lodestar, Nimbus
   and Teku serve them by default. On 2026-12-04 these public sources answered them with no key:
   `https://ethereum-beacon-api.publicnode.com` and `https://lodestar-mainnet.chainsafe.io` on 1,
@@ -344,10 +345,16 @@ The node follows Ethereum with the same code as PulseChain. These things differ:
   of at least 2 wei in each of the last 20 blocks, one block more for each block that gives
   one tip or none (up to 40), the 60th percentile, at most 500 gwei. The first answer is 0.001
   gwei, geth's default miner tip.
-* **Sepolia and Gloas.** Sepolia runs Gloas (ePBS, EIP-7732) from epoch 353024 (2026-10-06). A
-  Gloas beacon block carries no execution payload, and the light-client header proves only a block
-  hash. The node does not read either yet, so on 11155111 it refuses to start, and names the fork.
-  Mainnet schedules no Gloas.
+* **Gloas.** Sepolia runs Gloas (ePBS, EIP-7732) from epoch 353024 (2026-10-06); mainnet schedules
+  none yet. A Gloas beacon block carries no execution payload: its bid commits to the hash of the
+  execution block it builds on, and the light-client header proves that hash. The payload comes in
+  the envelope of the earlier beacon block whose bid named it. The node walks `parent_root` to that
+  block (past empty slots, each of which must build on the same hash), reads its envelope, and
+  rebuilds the Amsterdam header: the envelope's `parent_beacon_block_root`, the block access list
+  hash (keccak of the list) and the slot number, and the builder requests (EIP-8282) in the
+  requests hash. The header must hash to the bid's hash. Sepolia was checked live on 2026-12-04:
+  block hash, state root, `eth_call` and `eth_getBalance` matched a public RPC
+  (`https://sepolia.gateway.tenderly.co`, which answers `eth_getProof` with no key).
 
 Mainnet:
 
@@ -358,7 +365,7 @@ reth-lite --chain=1 --datadir=/var/lib/reth-lite-1 --head.verify=sync-committee 
   --checkpoint=0x<finalized root> --upstream.url-file=/etc/reth-lite/upstream-urls
 ```
 
-Sepolia (it refuses to start while the chain runs Gloas):
+Sepolia:
 
 ```
 reth-lite --chain=11155111 --datadir=/var/lib/reth-lite-11155111 --head.verify=sync-committee \

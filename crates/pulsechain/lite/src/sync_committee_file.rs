@@ -17,7 +17,7 @@ use crate::{
     light_client::MAX_CHECKPOINT_AGE,
     sync_committee::{
         committee_len, LightClientHeader, LightClientStore, Preset, SyncCommittee,
-        SyncCommitteeError,
+        SyncCommitteeError, GLOAS_HEADER_LEN,
     },
 };
 use alloy_primitives::B256;
@@ -192,12 +192,17 @@ impl SyncCommitteeFile {
         let _version: u64 = decoder.decode_next().map_err(decode)?;
         let chain_id: u64 = decoder.decode_next().map_err(decode)?;
         let genesis_validators_root: B256 = decoder.decode_next().map_err(decode)?;
-        // The header's form is that of the fork at its slot, the first 8 bytes.
+        // A header in the Gloas form has its fixed length; any other is in the form of the fork
+        // at its slot, the first 8 bytes. A pre-Gloas slot can hold either.
         let finalized_header: LightClientHeader = decoder
             .decode_next_with(|b| {
+                if b.len() == GLOAS_HEADER_LEN {
+                    return LightClientHeader::from_ssz_bytes_at(b, BeaconFork::Gloas);
+                }
                 let slot = b.first_chunk::<8>().map_or(0, |s| u64::from_le_bytes(*s));
                 let epoch = slot / preset.slots_per_epoch();
-                let fork = beacon.fork_at_epoch(epoch).fork.max(BeaconFork::Capella);
+                let fork =
+                    beacon.fork_at_epoch(epoch).fork.clamp(BeaconFork::Capella, BeaconFork::Fulu);
                 LightClientHeader::from_ssz_bytes_at(b, fork)
             })
             .map_err(decode)?;
@@ -320,6 +325,33 @@ mod tests {
         let root = hash(&case["trusted_block_root"]);
         let saved = LightClientStore::bootstrap(preset, beacon, root, &bootstrap.unwrap()).unwrap();
         assert!(saved.finalized_header().execution.blob_gas.is_some());
+        let file = SyncCommitteeFile::new(Path::new("/nonexistent"), 1);
+        let slot = saved.finalized_header().beacon.slot;
+        let now = UNIX_EPOCH + Duration::from_secs(beacon.genesis_time + slot * 6);
+        let loaded = file.decode(&file.encode(&saved), preset, beacon, now).unwrap();
+        assert_same(&loaded, &saved);
+    }
+
+    /// A store whose finalized header is in the Gloas form (from the consensus spec's Gloas
+    /// `light_client/sync` vector) saves its 496 bytes and loads back.
+    #[test]
+    fn a_gloas_store_loads_back_in_the_gloas_header_form() {
+        use crate::sync_committee::{
+            test_utils::{bytes, case_beacon},
+            LightClientBootstrap, GLOAS_HEADER_LEN,
+        };
+        let case: serde_json::Value = serde_json::from_str(include_str!(
+            "../../light-client/testdata/sync_committee/sync_gloas_light_client_sync.json"
+        ))
+        .unwrap();
+        let beacon = case_beacon(&case);
+        let preset = Preset::MINIMAL;
+        let raw = bytes(&case["bootstrap"]);
+        let bootstrap = LightClientBootstrap::from_ssz_bytes(&raw, preset, BeaconFork::Gloas);
+        let root = hash(&case["trusted_block_root"]);
+        let saved = LightClientStore::bootstrap(preset, beacon, root, &bootstrap.unwrap()).unwrap();
+        assert!(saved.finalized_header().gloas.is_some());
+        assert_eq!(saved.finalized_header().as_ssz_bytes().len(), GLOAS_HEADER_LEN);
         let file = SyncCommitteeFile::new(Path::new("/nonexistent"), 1);
         let slot = saved.finalized_header().beacon.slot;
         let now = UNIX_EPOCH + Duration::from_secs(beacon.genesis_time + slot * 6);

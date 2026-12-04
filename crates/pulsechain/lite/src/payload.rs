@@ -19,7 +19,7 @@ use alloy_eips::{
     eip2718::Decodable2718,
     eip4895::{Withdrawal, Withdrawals},
 };
-use alloy_primitives::{Address, Bloom, Bytes, B256, B64, U256};
+use alloy_primitives::{keccak256, Address, Bloom, Bytes, B256, B64, U256};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -43,9 +43,6 @@ pub enum PayloadError {
     /// The payload's fields are not those of the fork the chain runs at its timestamp.
     #[error("payload fields do not match the fork active at its timestamp")]
     ForkMismatch,
-    /// The chain runs a fork whose blocks the node does not read: Amsterdam (Gloas).
-    #[error("the chain runs Amsterdam (Gloas), whose blocks this node does not read")]
-    UnsupportedFork,
 }
 
 /// The execution payload shape of a fork.
@@ -59,8 +56,9 @@ pub enum Profile {
     Cancun,
     /// EIP-7685 execution requests. Osaka keeps this payload.
     Prague,
-    /// The Gloas payload: no longer in the beacon block, and a header with a block access list
-    /// hash and a slot number. The node does not read it yet, so a block refuses.
+    /// The Gloas payload: in the envelope, not the beacon block (see
+    /// `BeaconClient::gloas_block`), with a block access list (EIP-7928) and a slot number
+    /// (EIP-7843) in the header.
     Amsterdam,
 }
 
@@ -141,10 +139,21 @@ fn list<'a>(v: &'a Value, key: &'static str) -> Result<&'a Vec<Value>, PayloadEr
 
 /// The EIP-7685 requests hash of `execution_requests`.
 fn requests_hash(requests: &Value) -> Result<B256, PayloadError> {
-    // Request type bytes: deposits 0, withdrawals 1, consolidations 2.
+    // Request type bytes: deposits 0, withdrawals 1, consolidations 2, and from Gloas builder
+    // deposits 3 and builder exits 4 (EIP-8282).
     let mut outer = Sha256::new();
-    for (ty, key) in [(0u8, "deposits"), (1, "withdrawals"), (2, "consolidations")] {
-        let items = list(requests, key)?;
+    for (ty, key) in [
+        (0u8, "deposits"),
+        (1, "withdrawals"),
+        (2, "consolidations"),
+        (3, "builder_deposits"),
+        (4, "builder_exits"),
+    ] {
+        // Before Gloas the builder lists are absent: they are empty.
+        let items = match requests.get(key) {
+            None if ty >= 3 => continue,
+            _ => list(requests, key)?,
+        };
         if items.is_empty() {
             continue;
         }
@@ -162,6 +171,16 @@ fn requests_hash(requests: &Value) -> Result<B256, PayloadError> {
                     data.extend(fixed::<20>(it, "source_address")?);
                     data.extend(fixed::<48>(it, "validator_pubkey")?);
                     data.extend(dec(it, "amount")?.to_le_bytes());
+                }
+                3 => {
+                    data.extend(fixed::<48>(it, "pubkey")?);
+                    data.extend(fixed::<32>(it, "withdrawal_credentials")?);
+                    data.extend(dec(it, "amount")?.to_le_bytes());
+                    data.extend(fixed::<96>(it, "signature")?);
+                }
+                4 => {
+                    data.extend(fixed::<20>(it, "source_address")?);
+                    data.extend(fixed::<48>(it, "pubkey")?);
                 }
                 _ => {
                     data.extend(fixed::<20>(it, "source_address")?);
@@ -255,12 +274,14 @@ pub fn parse_beacon_block(
     let profile = forks.at(header.timestamp);
     let has_blobs = p.get("blob_gas_used").is_some() || p.get("excess_blob_gas").is_some();
     let has_requests = body.get("execution_requests").is_some();
+    // `BeaconClient::gloas_block` answers with the envelope's payload, which has these fields.
+    let gloas = p.get("block_access_list").is_some() || p.get("slot_number").is_some();
     let ok = match profile {
         Profile::Paris => false,
         Profile::Shanghai => !has_blobs && !has_requests,
         Profile::Cancun => has_blobs && !has_requests,
-        Profile::Prague => has_blobs && has_requests,
-        Profile::Amsterdam => return Err(PayloadError::UnsupportedFork),
+        Profile::Prague => has_blobs && has_requests && !gloas,
+        Profile::Amsterdam => has_blobs && has_requests && gloas,
     };
     if !ok {
         return Err(PayloadError::ForkMismatch);
@@ -272,6 +293,13 @@ pub fn parse_beacon_block(
     }
     if let Some(requests) = body.get("execution_requests") {
         header.requests_hash = Some(requests_hash(requests)?);
+    }
+    if gloas {
+        // The payload was built on the beacon block before the one whose bid it fulfils.
+        header.parent_beacon_block_root =
+            Some(B256::from(fixed::<32>(resp, "parent_beacon_block_root")?));
+        header.block_access_list_hash = Some(keccak256(hexbytes(p, "block_access_list")?));
+        header.slot_number = Some(dec(p, "slot_number")?);
     }
 
     let claimed = B256::from(fixed::<32>(p, "block_hash")?);
@@ -459,7 +487,7 @@ mod tests {
     }
 
     /// Ethereum's schedules come from reth's chain specs: Cancun and Prague payloads read, Osaka
-    /// keeps the Prague payload, and Sepolia's Amsterdam (Gloas) payload refuses.
+    /// keeps the Prague payload, and Sepolia's Amsterdam (Gloas) payload needs the envelope fields.
     #[test]
     fn ethereum_schedules_follow_the_chain_specs() {
         // Mainnet: Shanghai 1681338455, Cancun 1710338135, Prague 1746612311, Osaka 1764798551.
@@ -478,9 +506,10 @@ mod tests {
         let p = make(Fork::Prague, 5, B256::repeat_byte(1), B256::repeat_byte(2), "");
         assert!(parse_beacon_block(&p.json, p.root, &forks(Fork::Prague)).is_ok());
         let amsterdam = ForkSchedule::fixed(Profile::Amsterdam);
+        // A payload without Amsterdam's fields does not read at Amsterdam.
         assert_eq!(
             parse_beacon_block(&p.json, p.root, &amsterdam).unwrap_err(),
-            PayloadError::UnsupportedFork
+            PayloadError::ForkMismatch
         );
     }
 

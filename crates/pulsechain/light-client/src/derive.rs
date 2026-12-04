@@ -213,6 +213,7 @@ impl LightClientBlock {
             execution_branch: field_branch(&body_roots, body_field::EXECUTION_PAYLOAD)
                 .try_into()
                 .expect("the Capella body's 11 fields make a tree of depth 4"),
+            gloas: None,
         };
         let sync_aggregate =
             SyncAggregate::from_ssz_bytes(body[body_field::SYNC_AGGREGATE], preset)

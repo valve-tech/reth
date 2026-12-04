@@ -6,9 +6,9 @@
 //! branch: [`LightClientStore`](crate::sync_committee::LightClientStore) does that.
 
 use crate::sync_committee::{
-    BeaconBlockHeader, BlobGas, ExecutionPayloadHeader, Gindices, LightClientBootstrap,
-    LightClientHeader, LightClientUpdate, Preset, SyncAggregate, SyncCommittee,
-    EXECUTION_BRANCH_DEPTH,
+    BeaconBlockHeader, BlobGas, ExecutionPayloadHeader, Gindices, GloasExecution,
+    LightClientBootstrap, LightClientHeader, LightClientUpdate, Preset, SyncAggregate,
+    SyncCommittee, EXECUTION_BRANCH_DEPTH,
 };
 use alloy_primitives::{hex, Address, Bloom, Bytes, FixedBytes, B256, U256};
 use reth_pulsechain_forks::network::{BeaconFork, PulsechainBeacon};
@@ -300,6 +300,7 @@ fn fork_of_name(name: &str) -> Result<BeaconFork, JsonError> {
         "deneb" => Ok(BeaconFork::Deneb),
         "electra" => Ok(BeaconFork::Electra),
         "fulu" => Ok(BeaconFork::Fulu),
+        "gloas" => Ok(BeaconFork::Gloas),
         _ => Err(JsonError::UnsupportedFork),
     }
 }
@@ -313,7 +314,8 @@ const fn name_of_fork(fork: BeaconFork) -> Result<&'static str, JsonError> {
         BeaconFork::Deneb => Ok("deneb"),
         BeaconFork::Electra => Ok("electra"),
         BeaconFork::Fulu => Ok("fulu"),
-        BeaconFork::Phase0 | BeaconFork::Gloas => Err(JsonError::UnsupportedFork),
+        BeaconFork::Gloas => Ok("gloas"),
+        BeaconFork::Phase0 => Err(JsonError::UnsupportedFork),
     }
 }
 
@@ -460,6 +462,9 @@ struct HeaderJson {
     beacon: BeaconHeaderJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     execution: Option<ExecutionJson>,
+    /// The Gloas form's block hash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_block_hash: Option<B256>,
     #[serde(skip_serializing_if = "Option::is_none")]
     execution_branch: Option<Vec<B256>>,
 }
@@ -475,9 +480,23 @@ impl HeaderJson {
             state_root: b.state_root,
             body_root: b.body_root,
         };
+        if fork >= BeaconFork::Gloas {
+            let g = header.gloas.as_ref().ok_or(JsonError::Malformed)?;
+            return Ok(Self {
+                beacon,
+                execution: None,
+                execution_block_hash: Some(g.block_hash),
+                execution_branch: Some(g.branch.to_vec()),
+            });
+        }
         let gindices = gindices(fork)?;
         if gindices.execution_payload.is_none() {
-            return Ok(Self { beacon, execution: None, execution_branch: None });
+            return Ok(Self {
+                beacon,
+                execution: None,
+                execution_block_hash: None,
+                execution_branch: None,
+            });
         }
         let e = &header.execution;
         // A Deneb form has the two fields, zero for a header from before Deneb.
@@ -504,6 +523,7 @@ impl HeaderJson {
         Ok(Self {
             beacon,
             execution: Some(execution),
+            execution_block_hash: None,
             execution_branch: Some(header.execution_branch.to_vec()),
         })
     }
@@ -518,6 +538,22 @@ impl HeaderJson {
             state_root: b.state_root,
             body_root: b.body_root,
         };
+        if fork >= BeaconFork::Gloas {
+            return match (self.execution, self.execution_block_hash, self.execution_branch) {
+                (None, Some(block_hash), Some(nodes)) => Ok(LightClientHeader {
+                    beacon,
+                    gloas: Some(GloasExecution {
+                        block_hash,
+                        branch: nodes.try_into().map_err(|_| JsonError::Malformed)?,
+                    }),
+                    ..Default::default()
+                }),
+                _ => Err(JsonError::Malformed),
+            };
+        }
+        if self.execution_block_hash.is_some() {
+            return Err(JsonError::Malformed);
+        }
         let gindices = gindices(fork)?;
         match (gindices.execution_payload, self.execution, self.execution_branch) {
             (Some(_), Some(e), Some(nodes)) => {
@@ -552,7 +588,7 @@ impl HeaderJson {
                     withdrawals_root: e.withdrawals_root,
                     blob_gas,
                 };
-                Ok(LightClientHeader { beacon, execution, execution_branch })
+                Ok(LightClientHeader { beacon, execution, execution_branch, gloas: None })
             }
             (None, None, None) => Ok(LightClientHeader { beacon, ..Default::default() }),
             _ => Err(JsonError::Malformed),
