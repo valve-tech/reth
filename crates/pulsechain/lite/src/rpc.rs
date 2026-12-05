@@ -741,7 +741,7 @@ impl Api {
         p: &Value,
         mode: OnMiss,
     ) -> Result<Rendered, RpcError> {
-        if !SERVED.contains(&method) {
+        if !SERVED.contains(&method) || !self.cfg.serves(method) {
             return Err(RpcError::new(-32601, REFUSED_MESSAGE));
         }
         // As geth: extra params are refused, not kept for the whole request and its warm job.
@@ -2675,7 +2675,7 @@ async fn handle_one(api: &Arc<Api>, req: &Value) -> Answer {
         return Answer::new(&id, invalid());
     };
     // As geth: the method is looked up before the params are read.
-    if !SERVED.contains(&method) {
+    if !SERVED.contains(&method) || !api.cfg.serves(method) {
         return Answer::new(&id, Err(RpcError::new(-32601, REFUSED_MESSAGE)));
     }
     static NO_PARAMS: Value = Value::Array(Vec::new());

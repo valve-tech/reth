@@ -137,6 +137,37 @@ impl FromStr for HeadVerify {
     }
 }
 
+/// The namespaces reth-lite has. reth's other modules (`admin`, `txpool`, `debug`, ...) do not
+/// exist here.
+pub const API_NAMESPACES: [&str; 3] = ["eth", "net", "web3"];
+
+/// The `--http.api` selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpApi(pub Vec<&'static str>);
+
+/// As reth's `RpcModuleSelection::from_str`: empty is none, a first item of `all` or `none`
+/// (in any case) decides, and otherwise each item names a namespace.
+fn parse_http_api(s: &str) -> Result<HttpApi, String> {
+    let mut out = Vec::new();
+    for item in s.split(',').map(|m| m.trim().to_lowercase()).filter(|m| !m.is_empty()) {
+        match item.as_str() {
+            "all" if out.is_empty() => return Ok(HttpApi(API_NAMESPACES.to_vec())),
+            "none" if out.is_empty() => return Ok(HttpApi(Vec::new())),
+            _ => {}
+        }
+        let Some(ns) = API_NAMESPACES.iter().find(|n| **n == item) else {
+            return Err(format!(
+                "`{item}` is not served: want all, none or a list of {}",
+                API_NAMESPACES.join(", ")
+            ));
+        };
+        if !out.contains(ns) {
+            out.push(*ns);
+        }
+    }
+    Ok(HttpApi(out))
+}
+
 fn parse_loopback(s: &str) -> Result<IpAddr, String> {
     let ip = if s == "localhost" {
         IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -368,6 +399,10 @@ pub struct LiteArgs {
     /// JSON-RPC port.
     #[arg(long = "http.port", default_value_t = 8545)]
     pub http_port: u16,
+    /// Namespaces the JSON-RPC port serves, read as reth's `--http.api`: `all`, `none` or a
+    /// comma separated list of `eth`, `net` and `web3`.
+    #[arg(long = "http.api", value_parser = parse_http_api, default_value = "eth,net,web3")]
+    pub http_api: HttpApi,
     /// `IP:port` for `/metrics`. A host name is refused.
     #[arg(long = "metrics.addr", default_value = "127.0.0.1:9001")]
     pub metrics_addr: SocketAddr,
@@ -768,6 +803,8 @@ pub struct LiteConfig {
     pub datadir: PathBuf,
     /// JSON-RPC address, always loopback.
     pub rpc_addr: SocketAddr,
+    /// Namespaces the JSON-RPC port serves.
+    pub http_api: Vec<&'static str>,
     /// Prometheus address.
     pub metrics_addr: SocketAddr,
     /// Memory cache limit in bytes.
@@ -830,6 +867,7 @@ impl std::fmt::Debug for LiteConfig {
             .field("chain_id", &self.chain_id)
             .field("datadir", &shown_path(&self.datadir))
             .field("rpc_addr", &self.rpc_addr)
+            .field("http_api", &self.http_api)
             .field("metrics_addr", &self.metrics_addr)
             .field("cache_max_bytes", &self.cache_max_bytes)
             .field("body_budget", &self.body_budget)
@@ -896,12 +934,20 @@ impl LiteConfig {
     }
 }
 
+impl LiteConfig {
+    /// Whether `--http.api` selects the namespace of `method`.
+    pub fn serves(&self, method: &str) -> bool {
+        method.split_once('_').is_some_and(|(ns, _)| self.http_api.contains(&ns))
+    }
+}
+
 impl Default for LiteConfig {
     fn default() -> Self {
         Self {
             chain_id: 369,
             datadir: PathBuf::from("reth-lite-data"),
             rpc_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 8545)),
+            http_api: API_NAMESPACES.to_vec(),
             metrics_addr: SocketAddr::from((Ipv4Addr::LOCALHOST, 9001)),
             cache_max_bytes: MAX_CACHE_BYTES,
             body_budget: MAX_BODY_BYTES,
@@ -1130,6 +1176,7 @@ impl LiteArgs {
             chain_id: self.chain,
             datadir: self.datadir,
             rpc_addr: SocketAddr::new(self.http_addr, self.http_port),
+            http_api: self.http_api.0,
             metrics_addr: self.metrics_addr,
             cache_max_bytes,
             body_budget,
@@ -1237,6 +1284,29 @@ mod tests {
 
     fn parse_exact(args: &[&str]) -> Result<LiteArgs, clap::Error> {
         LiteArgs::try_parse_from(std::iter::once("reth-lite").chain(args.iter().copied()))
+    }
+
+    /// `--http.api` reads as reth's: `all` and `none` in any case, an empty value as `none`,
+    /// or a list. A namespace reth-lite does not have is refused.
+    #[test]
+    fn http_api_reads_as_reths() {
+        let api = |v: &str| parse(&[&format!("--http.api={v}")]).map(|a| a.http_api.0);
+        assert_eq!(parse(&[]).unwrap().http_api.0, ["eth", "net", "web3"]);
+        assert_eq!(api("all").unwrap(), ["eth", "net", "web3"]);
+        assert_eq!(api("ALL").unwrap(), ["eth", "net", "web3"]);
+        assert!(api("none").unwrap().is_empty());
+        assert!(api("").unwrap().is_empty());
+        assert_eq!(api(" eth , Web3,eth").unwrap(), ["eth", "web3"]);
+        let err = api("eth,txpool").unwrap_err().to_string();
+        assert!(
+            err.contains("`txpool` is not served: want all, none or a list of eth, net, web3"),
+            "{err}"
+        );
+        let cfg = parse(&["--beacon.url=http://127.0.0.1:5052", "--http.api=net"])
+            .unwrap()
+            .into_config()
+            .unwrap();
+        assert_eq!(cfg.http_api, ["net"]);
     }
 
     #[test]

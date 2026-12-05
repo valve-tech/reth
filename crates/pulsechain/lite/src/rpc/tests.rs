@@ -774,6 +774,23 @@ async fn unlisted_methods_are_refused() {
     assert_eq!(error(&call(&empty.api, "eth_getProof", json!([])).await).0, -32601);
 }
 
+/// A namespace that `--http.api` leaves out answers as an unlisted method, in a batch too.
+#[tokio::test]
+async fn http_api_serves_only_the_selected_namespaces() {
+    let r = rig(OnMiss::Fetch, true);
+    let api = api_cfg(&r, Arc::new(NoPeers), LiteConfig { http_api: vec!["net"], ..cfg_943() });
+    for m in ["eth_blockNumber", "eth_chainId", "eth_sendRawTransaction", "web3_clientVersion"] {
+        assert_eq!(error(&call(&api, m, json!([])).await), (-32601, "method not served"), "{m}");
+    }
+    assert_eq!(result(&call(&api, "net_version", json!([])).await), &json!("943"));
+    let batch = br#"[{"jsonrpc":"2.0","id":1,"method":"eth_chainId"},{"jsonrpc":"2.0","id":2,"method":"net_version"}]"#;
+    let v = handle(&api, batch).await;
+    assert_eq!(error(&v[0]).0, -32601);
+    assert_eq!(result(&v[1]), &json!("943"));
+    let none = api_cfg(&r, Arc::new(NoPeers), LiteConfig { http_api: vec![], ..cfg_943() });
+    assert_eq!(error(&call(&none, "net_version", json!([])).await).0, -32601);
+}
+
 /// A network whose peer count a test sets.
 #[derive(Default)]
 struct CountedPeers(std::sync::atomic::AtomicUsize);
@@ -796,8 +813,13 @@ impl PeerNetwork for CountedPeers {
 
 /// A new API over the rig's chain, store and fetcher, on `net`.
 fn api_on(r: &Rig, net: Arc<dyn PeerNetwork>) -> Arc<Api> {
+    api_cfg(r, net, cfg_943())
+}
+
+/// [`api_on`] with `cfg`.
+fn api_cfg(r: &Rig, net: Arc<dyn PeerNetwork>, cfg: LiteConfig) -> Arc<Api> {
     Api::new(ApiParts {
-        cfg: cfg_943(),
+        cfg,
         chain: r.chain.clone(),
         store: r.honest.store.clone(),
         fetcher: r.honest.clone(),
