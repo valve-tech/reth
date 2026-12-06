@@ -906,3 +906,301 @@ mod real {
         assert_eq!(code, code_369);
     }
 }
+
+/// Whatever an upstream or beacon sends back, a secret of its URL never reaches a log line, an
+/// error, a debug form or a host label: not whole, not in pieces, not percent-encoded and not
+/// JSON-escaped.
+mod redaction {
+    use super::*;
+    use crate::beacon::BeaconClient;
+    use proptest::prelude::*;
+
+    /// Where the URL holds the secret.
+    #[derive(Debug, Clone, Copy)]
+    enum Place {
+        User,
+        Password,
+        Path,
+        Query,
+    }
+
+    /// How a reply carries the secret back.
+    #[derive(Debug, Clone, Copy)]
+    enum Echo {
+        Whole,
+        Pieces,
+        Percent,
+        JsonEscaped,
+    }
+
+    /// What the endpoint answers.
+    #[derive(Debug, Clone, Copy)]
+    enum Reply {
+        /// A JSON-RPC error per call, the secret in its code, message and data.
+        Error,
+        /// Each result is the secret.
+        Result,
+        /// HTTP 500, the secret in the body.
+        Status,
+        /// Text that is not JSON.
+        Garbage,
+    }
+
+    /// The URL with `secret` at `place`.
+    fn url(addr: std::net::SocketAddr, place: Place, secret: &str) -> Url {
+        let text = match place {
+            Place::User => format!("http://{secret}@{addr}/rpc"),
+            Place::Password => format!("http://user:{secret}@{addr}/rpc"),
+            Place::Path => format!("http://{addr}/rpc/{secret}"),
+            Place::Query => format!("http://{addr}/rpc?key={secret}"),
+        };
+        text.parse().unwrap()
+    }
+
+    /// JSON text of strings that carry `secret` as `echo` says.
+    fn echoed(secret: &str, echo: Echo) -> Vec<String> {
+        let half = secret.len() / 2;
+        match echo {
+            Echo::Whole => vec![format!("\"{secret}\"")],
+            Echo::Pieces => {
+                vec![format!("\"{}\"", &secret[..half]), format!("\"{}\"", &secret[half..])]
+            }
+            Echo::Percent => {
+                vec![format!(
+                    "\"{}\"",
+                    secret.bytes().map(|b| format!("%{b:02X}")).collect::<String>()
+                )]
+            }
+            Echo::JsonEscaped => {
+                vec![format!(
+                    "\"{}\"",
+                    secret.chars().map(|c| format!("\\u{:04x}", c as u32)).collect::<String>()
+                )]
+            }
+        }
+    }
+
+    /// `text` with percent and `\u` escapes decoded, so an escaped secret reads as itself.
+    fn decoded(text: &str) -> String {
+        let mut out = String::new();
+        let b = text.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |s: &[u8]| {
+                std::str::from_utf8(s).ok().and_then(|s| u32::from_str_radix(s, 16).ok())
+            };
+            if b[i] == b'%' &&
+                i + 3 <= b.len() &&
+                let Some(c) = hex(&b[i + 1..i + 3])
+            {
+                out.push(char::from_u32(c).unwrap_or('?'));
+                i += 3;
+            } else if b[i..].starts_with(b"\\u") &&
+                i + 6 <= b.len() &&
+                let Some(c) = hex(&b[i + 2..i + 6])
+            {
+                out.push(char::from_u32(c).unwrap_or('?'));
+                i += 6;
+            } else {
+                out.push(b[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Fails when `shown` holds any 8 characters of `secret` in a row, as they are or escaped.
+    fn assert_hidden(shown: &str, secret: &str) {
+        // A debug form doubles each backslash: undo that before decoding.
+        let mut plain = shown.to_owned();
+        while plain.contains("\\\\") {
+            plain = plain.replace("\\\\", "\\");
+        }
+        let plain = decoded(&decoded(&plain));
+        for w in secret.as_bytes().windows(8) {
+            let w = std::str::from_utf8(w).unwrap();
+            if let Some(line) = plain.lines().find(|l| l.contains(w)) {
+                panic!("{w} of the secret leaked: {line}");
+            }
+        }
+    }
+
+    /// An endpoint that answers every request with `reply`, carrying the echo.
+    async fn echoing(reply: Reply, echo: Vec<String>) -> std::net::SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let echo = echo.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 1 << 16];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    let body_start = req.find("\r\n\r\n").map_or(req.len(), |i| i + 4);
+                    let ids = serde_json::from_str::<Vec<Value>>(&req[body_start..])
+                        .map(|b| b.len())
+                        .unwrap_or(1);
+                    let first = &echo[0];
+                    let all = echo.join(",");
+                    let (status, body) = match reply {
+                        Reply::Error => {
+                            let replies: Vec<String> = (0..ids)
+                                .map(|id| {
+                                    format!(
+                                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{first},"message":{first},"data":[{all}]}}}}"#
+                                    )
+                                })
+                                .collect();
+                            ("200 OK", format!("[{}]", replies.join(",")))
+                        }
+                        Reply::Result => {
+                            let replies: Vec<String> = (0..ids)
+                                .map(|id| format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{first},"x":[{all}]}}"#))
+                                .collect();
+                            ("200 OK", format!("[{}]", replies.join(",")))
+                        }
+                        Reply::Status => ("500 Internal Server Error", format!("[{all}]")),
+                        Reply::Garbage => ("200 OK", format!("not json {all}")),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(body.as_bytes()).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn place() -> impl Strategy<Value = Place> {
+        prop_oneof![Just(Place::User), Just(Place::Password), Just(Place::Path), Just(Place::Query)]
+    }
+
+    fn echo() -> impl Strategy<Value = Echo> {
+        prop_oneof![
+            Just(Echo::Whole),
+            Just(Echo::Pieces),
+            Just(Echo::Percent),
+            Just(Echo::JsonEscaped)
+        ]
+    }
+
+    fn reply() -> impl Strategy<Value = Reply> {
+        prop_oneof![
+            Just(Reply::Error),
+            Just(Reply::Result),
+            Just(Reply::Status),
+            Just(Reply::Garbage)
+        ]
+    }
+
+    /// Capitals past `F`: logs hold hex and lower-case names, so no window of the secret is in
+    /// one by chance.
+    const SECRET: &str = "[G-Z]{24}";
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn a_url_secret_never_reaches_a_log_line_an_error_or_a_debug_form(
+            secret in SECRET, place in place(), echo in echo(), reply in reply(),
+        ) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let logs = crate::testing::logs::capture(tracing::Level::DEBUG);
+                let addr = echoing(reply, echoed(&secret, echo)).await;
+                let url = url(addr, place, &secret);
+
+                // The upstream client: a probe, an account fetch and a code fetch.
+                let world = test_world();
+                let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 20));
+                let fetcher = UpstreamFetcher::new(
+                    Upstreams::new(vec![url.clone()]),
+                    chain_at(&world),
+                    store,
+                    LiteMetrics::new(),
+                );
+                fetcher.upstreams().probe().await;
+                let owners: B256Map<Address> = std::iter::once((view_code_hash(), VIEW)).collect();
+                let misses = [MissKey::Account(ALICE, None), MissKey::Code(view_code_hash())];
+                let fetched = fetcher.fetch_with_owners(world.root, &misses, &owners).await;
+
+                // The beacon client: every call, against the same endpoint.
+                let beacon = BeaconClient::new(url.clone());
+                let mut shown = vec![
+                    format!("{fetched:?}"),
+                    format!("{fetcher:?}"),
+                    format!("{beacon:?}"),
+                    beacon.host().to_owned(),
+                    crate::beacon::host_label(&url),
+                ];
+                if let Err(e) = fetched {
+                    shown.push(e.to_string());
+                }
+                let results = [
+                    beacon.head_root().await.map(|_| ()),
+                    beacon.finalized_root().await.map(|_| ()),
+                    beacon.block("finalized").await.map(|_| ()),
+                    beacon.block_root("finalized").await.map(|_| ()),
+                    beacon.genesis().await.map(|_| ()),
+                    beacon.fork_schedule().await.map(|_| ()),
+                    beacon.events(Duration::from_secs(2)).await.map(|_| ()),
+                ];
+                for r in results {
+                    shown.push(format!("{r:?}"));
+                    if let Err(e) = r {
+                        shown.push(e.to_string());
+                    }
+                }
+                shown.push(logs.text());
+                drop(logs);
+                for s in &shown {
+                    assert_hidden(s, &secret);
+                }
+            });
+        }
+
+        /// A host label names the scheme and the last two labels of a domain only, wherever in
+        /// the URL the secret is: in the userinfo, a subdomain, the port's place, the path, the
+        /// query or the fragment.
+        #[test]
+        fn a_host_label_holds_no_part_of_a_url_secret(
+            secret in SECRET,
+            domain in "[a-z][a-z0-9-]{0,10}\\.[a-z]{2,6}",
+            at in 0..6usize,
+            scheme in prop_oneof![Just("http"), Just("https"), Just("ws")],
+        ) {
+            let text = match at {
+                0 => format!("{scheme}://{secret}@{domain}/"),
+                1 => format!("{scheme}://u:{secret}@{domain}/"),
+                2 => format!("{scheme}://{secret}.eu.{domain}/"),
+                3 => format!("{scheme}://{domain}/v1/{secret}/369"),
+                4 => format!("{scheme}://{domain}/?apikey={secret}&x=1"),
+                _ => format!("{scheme}://{domain}/#{secret}"),
+            };
+            let url: Url = text.parse().unwrap();
+            let label = crate::beacon::host_label(&url);
+            prop_assert_eq!(&label, &format!("{scheme}://{}", if at == 2 { format!("*.{domain}") } else { domain.clone() }));
+            // A domain is lower-cased: compare without case.
+            assert_hidden(&label.to_uppercase(), &secret);
+        }
+    }
+
+    /// The check fails on a log line that shows the secret in any of the echo forms.
+    #[test]
+    fn the_check_sees_every_echo_form() {
+        let secret = "GHIJKLMNOPQRSTUVWXYZGHIJ";
+        for echo in [Echo::Whole, Echo::Pieces, Echo::Percent, Echo::JsonEscaped] {
+            for text in echoed(secret, echo) {
+                let shown = format!("code=Some(String({text:?}))");
+                assert!(
+                    std::panic::catch_unwind(|| assert_hidden(&shown, secret)).is_err(),
+                    "{echo:?} not seen in {shown}"
+                );
+            }
+        }
+    }
+}

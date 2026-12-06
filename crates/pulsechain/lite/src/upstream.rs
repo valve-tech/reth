@@ -212,26 +212,7 @@ impl Upstreams {
             }
             bytes.extend_from_slice(&chunk);
         }
-        let replies = parse_replies(&bytes)?;
-        let mut out = vec![None; calls.len()];
-        for mut reply in replies {
-            let id =
-                reply.get("id").and_then(Value::as_u64).and_then(|id| usize::try_from(id).ok());
-            let Some(i) = id.filter(|i| *i < calls.len()) else { continue };
-            if let Some(error) = reply.get("error") {
-                // The message is not logged: it may echo the URL.
-                tracing::debug!(
-                    host = %endpoint.label,
-                    code = ?error.get("code"),
-                    method = calls[i].0,
-                    "an upstream answered a call with an error"
-                );
-                continue;
-            }
-            // A null result is no answer, not a lie.
-            out[i] = reply.get_mut("result").map(Value::take).filter(|r| !r.is_null());
-        }
-        Ok(out)
+        answers(&endpoint.label, calls, &bytes)
     }
 
     /// Logs whether each endpoint answers `eth_blockNumber`, and its head.
@@ -266,6 +247,34 @@ fn parse_replies(bytes: &[u8]) -> Result<Vec<Value>, SourceError> {
         return Err(SourceError::TooLarge);
     }
     serde_json::from_slice(bytes).map_err(|_| SourceError::Body)
+}
+
+/// Each call's answer in the batch answer `bytes` of the endpoint labelled `host`, in order,
+/// `None` where there is none.
+pub(crate) fn answers(
+    host: &str,
+    calls: &[(&'static str, Value)],
+    bytes: &[u8],
+) -> Result<Vec<Option<Value>>, SourceError> {
+    let replies = parse_replies(bytes)?;
+    let mut out = vec![None; calls.len()];
+    for mut reply in replies {
+        let id = reply.get("id").and_then(Value::as_u64).and_then(|id| usize::try_from(id).ok());
+        let Some(i) = id.filter(|i| *i < calls.len()) else { continue };
+        if let Some(error) = reply.get("error") {
+            // The message is not logged: it may echo the URL.
+            tracing::debug!(
+                host,
+                code = ?error.get("code"),
+                method = calls[i].0,
+                "an upstream answered a call with an error"
+            );
+            continue;
+        }
+        // A null result is no answer, not a lie.
+        out[i] = reply.get_mut("result").map(Value::take).filter(|r| !r.is_null());
+    }
+    Ok(out)
 }
 
 /// A JSON-RPC quantity (`0x` hex).

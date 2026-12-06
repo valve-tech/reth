@@ -5807,6 +5807,9 @@ dependencies = [
  "reth-pulsechain-snap",
  "serde_json",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

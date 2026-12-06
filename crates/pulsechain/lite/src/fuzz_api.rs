@@ -78,3 +78,15 @@ pub fn duration_flags(raw: &str) -> [Option<Duration>; 3] {
         parse_flag("head.max-age", raw).map(|a| a.head_max_age),
     ]
 }
+
+/// Each call's answer in an upstream batch answer, as the upstream client reads it from the
+/// endpoint labelled `host`. Logs what the client logs.
+pub fn upstream_answers(
+    host: &str,
+    methods: &[&'static str],
+    bytes: &[u8],
+) -> Result<Vec<Option<Value>>, SourceError> {
+    let calls: Vec<(&'static str, Value)> =
+        methods.iter().map(|m| (*m, Value::Array(Vec::new()))).collect();
+    crate::upstream::answers(host, &calls, bytes)
+}
