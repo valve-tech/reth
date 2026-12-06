@@ -87,6 +87,7 @@ reth-metrics = { workspace = true, features = ["common"] }
 secp256k1.workspace = true
 blst.workspace = true
 proptest.workspace = true
+snap.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tempfile.workspace = true
 flate2.workspace = true
