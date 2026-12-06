@@ -1204,3 +1204,229 @@ mod redaction {
         }
     }
 }
+
+/// The batch and retry logic under random per-call and per-endpoint failures, against a model.
+mod invariants {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// How one endpoint answers as a whole.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Whole {
+        /// Each call as its per-call mode says.
+        PerCall,
+        /// HTTP 500 to every batch.
+        Down,
+        /// `eth_blockNumber` below the block.
+        Behind,
+        /// A body that is not JSON.
+        Garbage,
+    }
+
+    /// How one endpoint answers one account.
+    const PER_CALL: [Mode; 4] = [Mode::Honest, Mode::Liar, Mode::Errors, Mode::Null];
+
+    #[derive(Debug, Clone)]
+    struct Script {
+        whole: Whole,
+        /// The mode of each account, by index.
+        per_call: Vec<Mode>,
+    }
+
+    fn account(i: usize) -> Address {
+        let mut a = [0u8; 20];
+        a[0] = 0xaa;
+        a[19] = u8::try_from(i).unwrap();
+        Address::from(a)
+    }
+
+    fn index(a: &Address) -> usize {
+        usize::from(a.0[19])
+    }
+
+    /// An endpoint that answers as `script` says. Records every call of every batch it gets.
+    async fn scripted(
+        world: Arc<World>,
+        script: Script,
+    ) -> (Url, Arc<Mutex<Vec<(String, Value)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{KEY_PATH}", listener.local_addr().unwrap()).parse().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let Some((_, body)) = read_request(&mut sock).await else { continue };
+                let batch: Vec<Value> = serde_json::from_slice(&body).unwrap();
+                for req in &batch {
+                    c.lock()
+                        .push((req["method"].as_str().unwrap().to_owned(), req["params"].clone()));
+                }
+                let (status, reply) = match script.whole {
+                    Whole::Down => ("500 Internal Server Error", b"down".to_vec()),
+                    Whole::Garbage => ("200 OK", b"{not json".to_vec()),
+                    Whole::PerCall | Whole::Behind => {
+                        let replies: Vec<Value> = batch
+                            .iter()
+                            .map(|req| {
+                                let method = req["method"].as_str().unwrap();
+                                let mode = if method == "eth_blockNumber" {
+                                    if script.whole == Whole::Behind { Mode::Behind } else { Mode::Honest }
+                                } else {
+                                    let a: Address = serde_json::from_value(req["params"][0].clone()).unwrap();
+                                    script.per_call[index(&a)]
+                                };
+                                match answer(&world, mode, method, &req["params"]) {
+                                    Some(result) => json!({"jsonrpc": "2.0", "id": req["id"], "result": result}),
+                                    None => json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": "no"}}),
+                                }
+                            })
+                            .collect();
+                        ("200 OK", serde_json::to_vec(&replies).unwrap())
+                    }
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&reply).await;
+            }
+        });
+        (url, calls)
+    }
+
+    /// What the fetch should do: the accounts each endpoint is asked for, in order, the accounts
+    /// served, and whether an answer failed verification.
+    fn model(scripts: &[Script], accounts: usize) -> (Vec<Vec<usize>>, Vec<usize>, bool) {
+        let mut left: Vec<usize> = (0..accounts).collect();
+        let (mut asked, mut served, mut bad) = (Vec::new(), Vec::new(), false);
+        for s in scripts {
+            let mut mine = Vec::new();
+            if left.is_empty() {
+                asked.push(mine);
+                continue;
+            }
+            let mut next = Vec::new();
+            let mut chunks = left.chunks(BATCH_CALLS);
+            while let Some(chunk) = chunks.next() {
+                mine.extend_from_slice(chunk);
+                if s.whole != Whole::PerCall {
+                    next.extend_from_slice(chunk);
+                    continue;
+                }
+                let mut lied = None;
+                for (i, a) in chunk.iter().enumerate() {
+                    match s.per_call[*a] {
+                        Mode::Honest => served.push(*a),
+                        Mode::Liar => {
+                            lied = Some(i);
+                            break;
+                        }
+                        _ => next.push(*a),
+                    }
+                }
+                if let Some(i) = lied {
+                    bad = true;
+                    next.extend_from_slice(&chunk[i..]);
+                    next.extend(chunks.by_ref().flatten());
+                    break;
+                }
+            }
+            asked.push(mine);
+            left = next;
+        }
+        (asked, served, bad)
+    }
+
+    fn script(accounts: usize) -> impl Strategy<Value = Script> {
+        (
+            prop_oneof![
+                6 => Just(Whole::PerCall),
+                1 => Just(Whole::Down),
+                1 => Just(Whole::Behind),
+                1 => Just(Whole::Garbage),
+            ],
+            proptest::collection::vec(0..PER_CALL.len(), accounts),
+        )
+            .prop_map(|(whole, modes)| Script {
+                whole,
+                per_call: modes.into_iter().map(|m| PER_CALL[m]).collect(),
+            })
+    }
+
+    fn case() -> impl Strategy<Value = (usize, Vec<Script>)> {
+        (1..45usize).prop_flat_map(|n| (Just(n), proptest::collection::vec(script(n), 1..5)))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        /// Every account is served or the fetch fails, no endpoint is asked for an account twice,
+        /// an endpoint that sent a bad answer is asked nothing more and what it had left goes to
+        /// the next one, and the fetch ends.
+        #[test]
+        fn the_retry_logic_follows_the_model((accounts, scripts) in case()) {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async {
+                let world = test_world();
+                let mut urls = Vec::new();
+                let mut recorded = Vec::new();
+                for s in &scripts {
+                    let (url, calls) = scripted(world.clone(), s.clone()).await;
+                    urls.push(url);
+                    recorded.push(calls);
+                }
+                let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 24));
+                let fetcher = UpstreamFetcher::new(Upstreams::new(urls), chain_at(&world), store.clone(), LiteMetrics::new());
+                let misses: Vec<MissKey> = (0..accounts).map(|i| MissKey::Account(account(i), None)).collect();
+                let started = std::time::Instant::now();
+                let got = tokio::time::timeout(Duration::from_secs(30), fetcher.fetch(world.root, &misses))
+                    .await
+                    .expect("the fetch ends");
+                assert!(started.elapsed() < Duration::from_secs(30));
+
+                let (want_asked, want_served, want_bad) = model(&scripts, accounts);
+                for (e, calls) in recorded.iter().enumerate() {
+                    let asked: Vec<usize> = calls
+                        .lock()
+                        .iter()
+                        .filter(|(m, _)| m == "eth_getProof")
+                        .map(|(_, p)| index(&serde_json::from_value(p[0].clone()).unwrap()))
+                        .collect();
+                    let mut unique = asked.clone();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    assert_eq!(unique.len(), asked.len(), "endpoint {e} was asked for an account twice: {asked:?}");
+                    assert_eq!(asked, want_asked[e], "endpoint {e}");
+                }
+                let st = PartialState::new(store, world.root);
+                let held: Vec<usize> =
+                    (0..accounts).filter(|i| matches!(st.account(&account(*i)), Lookup::Hit(_))).collect();
+                // Each served account is held. Others may be too: their path shares the nodes of
+                // a served one.
+                assert!(want_served.iter().all(|a| held.contains(a)), "{held:?} {want_served:?}");
+                let want = match (want_served.len() == accounts, want_bad) {
+                    (true, _) => Ok(()),
+                    (false, true) => Err(FetchError::Unverifiable),
+                    (false, false) => Err(FetchError::NoSource),
+                };
+                assert_eq!(got, want);
+            });
+        }
+    }
+
+    /// The model is not the code: a model that keeps asking a lying endpoint disagrees with it.
+    #[test]
+    fn the_model_tells_a_lie_from_an_error() {
+        let s = |m: Mode| Script { whole: Whole::PerCall, per_call: vec![m; 3] };
+        assert_eq!(
+            model(&[s(Mode::Liar), s(Mode::Honest)], 3),
+            (vec![vec![0, 1, 2], vec![0, 1, 2]], vec![0, 1, 2], true)
+        );
+        assert_eq!(
+            model(&[s(Mode::Errors), s(Mode::Errors)], 3),
+            (vec![vec![0, 1, 2], vec![0, 1, 2]], vec![], false)
+        );
+    }
+}
