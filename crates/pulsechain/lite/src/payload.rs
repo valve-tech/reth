@@ -188,10 +188,10 @@ pub fn parse_beacon_block(
 ) -> Result<ParsedBlock, PayloadError> {
     // The checks below prove the payload consistent, not its state root executed: only the
     // source's own validation does that.
-    match resp.get("execution_optimistic") {
-        None | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => return Err(PayloadError::Optimistic),
-        Some(_) => return Err(PayloadError::Malformed("execution_optimistic")),
+    match crate::beacon::optimistic(resp) {
+        Some(false) => {}
+        Some(true) => return Err(PayloadError::Optimistic),
+        None => return Err(PayloadError::Malformed("execution_optimistic")),
     }
     let message = field(field(resp, "data")?, "message")?;
     let parent_root = B256::from(fixed::<32>(message, "parent_root")?);
@@ -539,7 +539,17 @@ mod tests {
             parse_beacon_block(&b.json, b.root, &forks(Fork::Shanghai)).unwrap_err(),
             PayloadError::Optimistic
         );
+        b.json["execution_optimistic"] = serde_json::json!("true");
+        assert_eq!(
+            parse_beacon_block(&b.json, b.root, &forks(Fork::Shanghai)).unwrap_err(),
+            PayloadError::Optimistic
+        );
         b.json["execution_optimistic"] = serde_json::json!("false");
+        assert_eq!(
+            parse_beacon_block(&b.json, b.root, &forks(Fork::Shanghai)).unwrap().block.hash,
+            b.hash
+        );
+        b.json["execution_optimistic"] = serde_json::json!("False");
         assert_eq!(
             parse_beacon_block(&b.json, b.root, &forks(Fork::Shanghai)).unwrap_err(),
             PayloadError::Malformed("execution_optimistic")

@@ -248,10 +248,14 @@ impl BeaconClient {
     /// refused.
     pub async fn block_root(&self, id: &str) -> Result<B256, SourceError> {
         let body = self.small_body(&format!("/eth/v1/beacon/blocks/{id}/root"), None).await?;
-        let answer: RootAnswer = serde_json::from_slice(&body).map_err(|_| SourceError::Body)?;
-        if answer.execution_optimistic == Some(true) {
-            return Err(SourceError::Optimistic);
+        let answer: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| SourceError::Body)?;
+        match crate::beacon::optimistic(&answer) {
+            Some(false) => {}
+            Some(true) => return Err(SourceError::Optimistic),
+            None => return Err(SourceError::Body),
         }
+        let answer: RootAnswer = serde_json::from_value(answer).map_err(|_| SourceError::Body)?;
         if id == "finalized" && answer.finalized == Some(false) {
             return Err(SourceError::NotFinalized);
         }
@@ -570,7 +574,6 @@ pub(crate) fn parse_update(
 
 #[derive(Deserialize)]
 struct RootAnswer {
-    execution_optimistic: Option<bool>,
     finalized: Option<bool>,
     data: RootJson,
 }

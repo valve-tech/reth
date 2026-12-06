@@ -606,12 +606,14 @@ impl<'de> serde::de::Visitor<'de> for &'static Shape {
 }
 
 /// Whether a beacon answer says the source has not validated the execution payload. A source
-/// that does not send the flag is taken as validating. A flag that is not a bool is `None`:
-/// the answer is malformed, as [`parse_beacon_block`] takes it.
-fn optimistic(v: &Value) -> Option<bool> {
+/// that does not send the flag is taken as validating. The flag may be a bool or the string
+/// `"true"` or `"false"`, which checkpoint.pulsechain.com has sent. Any other flag is `None`: the
+/// answer is malformed.
+pub(crate) fn optimistic(v: &Value) -> Option<bool> {
     match v.get("execution_optimistic") {
         None => Some(false),
         Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => s.parse().ok(),
         Some(_) => None,
     }
 }
@@ -7714,7 +7716,7 @@ mod tests {
     #[tokio::test]
     async fn a_head_with_a_non_bool_optimistic_flag_is_refused_as_a_block_is() {
         let root = crate::payload::fake::hx(&[0x11u8; 32]);
-        for flag in ["\"true\"", "1", "null"] {
+        for flag in ["\"yes\"", "\"True\"", "1", "null"] {
             let head =
                 format!("{{\"execution_optimistic\":{flag},\"data\":{{\"root\":\"{root}\"}}}}");
             let c = BeaconClient::new(body_server(head).await);
