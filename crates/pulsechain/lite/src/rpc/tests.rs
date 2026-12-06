@@ -301,6 +301,25 @@ async fn every_served_method_answers_in_fetch_mode() {
 }
 
 #[tokio::test]
+async fn a_block_answers_its_rlp_size_in_both_forms() {
+    let r = rig(OnMiss::Fetch, true);
+    let head = r.blocks.last().unwrap();
+    assert!(!head.body.transactions.is_empty());
+    // As geth's `Block.Size`: the header, transactions, uncles and withdrawals as one list.
+    let block = alloy_consensus::Block::new(head.header.clone(), (*head.body).clone());
+    let want = json!(hex_u64(alloy_rlp::encode(&block).len() as u64));
+    let hash = format!("{:#x}", head.hash);
+    for (method, block_id) in
+        [("eth_getBlockByNumber", json!("latest")), ("eth_getBlockByHash", json!(hash))]
+    {
+        for full in [false, true] {
+            let v = call(&r.api, method, json!([block_id, full])).await;
+            assert_eq!(result(&v)["size"], want, "{method} {full}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn gas_price_and_tips_come_from_the_window_bodies() {
     let r = rig(OnMiss::Fetch, true);
     // 943's fixed tip, and the gas price adds the head's 1 gwei base fee.
