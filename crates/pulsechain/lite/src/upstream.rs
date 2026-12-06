@@ -262,10 +262,11 @@ pub(crate) fn answers(
         let id = reply.get("id").and_then(Value::as_u64).and_then(|id| usize::try_from(id).ok());
         let Some(i) = id.filter(|i| *i < calls.len()) else { continue };
         if let Some(error) = reply.get("error") {
-            // The message is not logged: it may echo the URL.
+            // Only a numeric code is logged: the message, the data or a code that is not a
+            // number may echo the URL.
             tracing::debug!(
                 host,
-                code = ?error.get("code"),
+                code = ?error.get("code").and_then(serde_json::Value::as_i64),
                 method = calls[i].0,
                 "an upstream answered a call with an error"
             );
