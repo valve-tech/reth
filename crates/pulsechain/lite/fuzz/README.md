@@ -19,6 +19,12 @@ cargo +nightly fuzz run <target> -- -max_total_time=300 -rss_limit_mb=2048 -time
 ```
 
 The corpus goes to `corpus/<target>/`, a crash to `artifacts/<target>/`. Both are git-ignored.
+`seeds/<target>/` holds committed bomb-shaped seeds (deep nesting, more items than a cap, a huge
+param). Pass the directory after the corpus to start from them:
+
+```sh
+cargo +nightly fuzz run beacon_block_json corpus/beacon_block_json seeds/beacon_block_json -- -max_total_time=300 -rss_limit_mb=2048 -timeout=10
+```
 To replay one input: `cargo +nightly fuzz run <target> artifacts/<target>/<file>`.
 
 **`rpc_body` must run without AddressSanitizer.** The evm2 interpreter faults (SEGV at a
