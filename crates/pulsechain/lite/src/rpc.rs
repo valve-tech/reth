@@ -2273,10 +2273,13 @@ fn rpc_block(b: &HeldBlock, full: bool) -> Result<Block, RpcError> {
         BlockTransactions::Hashes(b.body.transactions.iter().map(|t| *t.tx_hash()).collect())
     };
     // The total difficulty is not in the header, so it is left out (as pulse-reth does).
-    let header = alloy_rpc_types_eth::Header::from_sealed(alloy_consensus::Sealed::new_unchecked(
-        b.header.clone(),
-        b.hash,
-    ));
+    // The size is the block's RLP length, as geth's `Block.Size` and reth give it.
+    let size = alloy_consensus::Block::rlp_length_for(&b.header, &b.body);
+    let header = alloy_rpc_types_eth::Header::from_consensus(
+        alloy_consensus::Sealed::new_unchecked(b.header.clone(), b.hash),
+        None,
+        Some(U256::from(size)),
+    );
     Ok(Block { header, uncles: vec![], transactions, withdrawals: b.body.withdrawals.clone() })
 }
 
