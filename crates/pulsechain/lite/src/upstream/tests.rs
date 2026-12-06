@@ -1048,7 +1048,9 @@ mod redaction {
                             let replies: Vec<String> = (0..ids)
                                 .map(|id| {
                                     format!(
-                                        r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":{first},"message":{first},"data":[{all}]}}}}"#
+                                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\
+                                         \"error\":{{\"code\":{first},\
+                                         \"message\":{first},\"data\":[{all}]}}}}"
                                     )
                                 })
                                 .collect();
@@ -1056,7 +1058,12 @@ mod redaction {
                         }
                         Reply::Result => {
                             let replies: Vec<String> = (0..ids)
-                                .map(|id| format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{first},"x":[{all}]}}"#))
+                                .map(|id| {
+                                    format!(
+                                        "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{first},\
+                                         \"x\":[{all}]}}"
+                                    )
+                                })
                                 .collect();
                             ("200 OK", format!("[{}]", replies.join(",")))
                         }
@@ -1064,7 +1071,8 @@ mod redaction {
                         Reply::Garbage => ("200 OK", format!("not json {all}")),
                     };
                     let head = format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
                         body.len()
                     );
                     let _ = sock.write_all(head.as_bytes()).await;
@@ -1183,7 +1191,12 @@ mod redaction {
             };
             let url: Url = text.parse().unwrap();
             let label = crate::beacon::host_label(&url);
-            prop_assert_eq!(&label, &format!("{scheme}://{}", if at == 2 { format!("*.{domain}") } else { domain.clone() }));
+            let want = if at == 2 {
+                format!("{scheme}://*.{domain}")
+            } else {
+                format!("{scheme}://{domain}")
+            };
+            prop_assert_eq!(&label, &want);
             // A domain is lower-cased: compare without case.
             assert_hidden(&label.to_uppercase(), &secret);
         }
@@ -1244,6 +1257,23 @@ mod invariants {
         usize::from(a.0[19])
     }
 
+    /// The reply of an endpoint that answers as `script` says to `req`.
+    fn scripted_reply(world: &World, script: &Script, req: &Value) -> Value {
+        let method = req["method"].as_str().unwrap();
+        let mode = if method != "eth_blockNumber" {
+            let a: Address = serde_json::from_value(req["params"][0].clone()).unwrap();
+            script.per_call[index(&a)]
+        } else if script.whole == Whole::Behind {
+            Mode::Behind
+        } else {
+            Mode::Honest
+        };
+        match answer(world, mode, method, &req["params"]) {
+            Some(result) => json!({"jsonrpc": "2.0", "id": req["id"], "result": result}),
+            None => json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000}}),
+        }
+    }
+
     /// An endpoint that answers as `script` says. Records every call of every batch it gets.
     async fn scripted(
         world: Arc<World>,
@@ -1266,27 +1296,14 @@ mod invariants {
                     Whole::Down => ("500 Internal Server Error", b"down".to_vec()),
                     Whole::Garbage => ("200 OK", b"{not json".to_vec()),
                     Whole::PerCall | Whole::Behind => {
-                        let replies: Vec<Value> = batch
-                            .iter()
-                            .map(|req| {
-                                let method = req["method"].as_str().unwrap();
-                                let mode = if method == "eth_blockNumber" {
-                                    if script.whole == Whole::Behind { Mode::Behind } else { Mode::Honest }
-                                } else {
-                                    let a: Address = serde_json::from_value(req["params"][0].clone()).unwrap();
-                                    script.per_call[index(&a)]
-                                };
-                                match answer(&world, mode, method, &req["params"]) {
-                                    Some(result) => json!({"jsonrpc": "2.0", "id": req["id"], "result": result}),
-                                    None => json!({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": "no"}}),
-                                }
-                            })
-                            .collect();
+                        let replies: Vec<Value> =
+                            batch.iter().map(|req| scripted_reply(&world, &script, req)).collect();
                         ("200 OK", serde_json::to_vec(&replies).unwrap())
                     }
                 };
                 let head = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                         connection: close\r\n\r\n",
                     reply.len()
                 );
                 let _ = sock.write_all(head.as_bytes()).await;
@@ -1378,10 +1395,14 @@ mod invariants {
                     recorded.push(calls);
                 }
                 let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 24));
-                let fetcher = UpstreamFetcher::new(Upstreams::new(urls), chain_at(&world), store.clone(), LiteMetrics::new());
-                let misses: Vec<MissKey> = (0..accounts).map(|i| MissKey::Account(account(i), None)).collect();
+                let ups = Upstreams::new(urls);
+                let fetcher =
+                    UpstreamFetcher::new(ups, chain_at(&world), store.clone(), LiteMetrics::new());
+                let misses: Vec<MissKey> =
+                    (0..accounts).map(|i| MissKey::Account(account(i), None)).collect();
                 let started = std::time::Instant::now();
-                let got = tokio::time::timeout(Duration::from_secs(30), fetcher.fetch(world.root, &misses))
+                let fetch = fetcher.fetch(world.root, &misses);
+                let got = tokio::time::timeout(Duration::from_secs(30), fetch)
                     .await
                     .expect("the fetch ends");
                 assert!(started.elapsed() < Duration::from_secs(30));
@@ -1397,12 +1418,17 @@ mod invariants {
                     let mut unique = asked.clone();
                     unique.sort_unstable();
                     unique.dedup();
-                    assert_eq!(unique.len(), asked.len(), "endpoint {e} was asked for an account twice: {asked:?}");
+                    assert_eq!(
+                        unique.len(),
+                        asked.len(),
+                        "endpoint {e} was asked for an account twice: {asked:?}"
+                    );
                     assert_eq!(asked, want_asked[e], "endpoint {e}");
                 }
                 let st = PartialState::new(store, world.root);
-                let held: Vec<usize> =
-                    (0..accounts).filter(|i| matches!(st.account(&account(*i)), Lookup::Hit(_))).collect();
+                let held: Vec<usize> = (0..accounts)
+                    .filter(|i| matches!(st.account(&account(*i)), Lookup::Hit(_)))
+                    .collect();
                 // Each served account is held. Others may be too: their path shares the nodes of
                 // a served one.
                 assert!(want_served.iter().all(|a| held.contains(a)), "{held:?} {want_served:?}");

@@ -119,7 +119,7 @@ async fn the_real_genesis_and_fork_schedule_match_the_369_pins() {
     other.genesis_fork_version = [0, 0, 3, 0x6a];
     assert!(check_pins(&other, &schedule, &pins_369()).is_err());
     // A schedule that does list epoch 0 must list the pinned version there.
-    let mut wrong = schedule.clone();
+    let mut wrong = schedule;
     wrong.push(ScheduledFork { epoch: 0, ..wrong[0] });
     assert!(check_pins(&genesis, &wrong, &pins_369()).is_err());
 }
