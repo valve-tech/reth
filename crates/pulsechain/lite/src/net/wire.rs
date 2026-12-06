@@ -968,6 +968,9 @@ impl Transport for LiteNetwork {
 }
 
 #[cfg(test)]
+mod bombs;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::testing::{serve_snap, world, Acct};

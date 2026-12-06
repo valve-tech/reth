@@ -54,6 +54,8 @@ use tokio::{sync::Notify, time::sleep};
 use url::Url;
 
 #[cfg(test)]
+mod bombs;
+#[cfg(test)]
 mod real_replies;
 mod sync;
 

@@ -5758,3 +5758,104 @@ fn a_rendered_result_holds_its_text() {
     assert!(!reply.is_empty());
     assert_eq!(reply.to_vec(), br#"{"id":1,"jsonrpc":"2.0","result":{"a":[1,"b"]}}"#);
 }
+
+/// Hostile client requests cannot exhaust the server's memory or hang it. A client thread of its
+/// own sends each one; the test bounds the heap the server holds while it answers
+/// ([`crate::testing::heap::peak`]) and the time it takes.
+mod bombs {
+    use super::*;
+    use crate::testing::heap;
+    use std::io::{Read, Write};
+
+    const MIB: usize = 1 << 20;
+
+    /// Sends `body` from another thread to a fresh server; returns the response text, the peak
+    /// heap of this thread (the server's) and the time.
+    fn send(body: Vec<u8>) -> (String, usize, Duration) {
+        let r = rig(OnMiss::Fetch, true);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        heap::peak(|| {
+            rt.block_on(async {
+                let (addr, task) =
+                    serve_listener_with(r.api.clone(), listener, ServerLimits::default()).unwrap();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let mut sock = std::net::TcpStream::connect(addr).unwrap();
+                    sock.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+                    let head = format!(
+                        "POST / HTTP/1.1\r\nhost: localhost\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    sock.write_all(head.as_bytes()).unwrap();
+                    let _ = sock.write_all(&body);
+                    let mut out = Vec::new();
+                    let _ = sock.read_to_end(&mut out);
+                    let _ = tx.send(String::from_utf8_lossy(&out).into_owned());
+                });
+                let resp = rx.await.unwrap();
+                task.abort();
+                resp
+            })
+        })
+    }
+
+    fn body_of(resp: &str) -> Value {
+        serde_json::from_str(resp.split("\r\n\r\n").nth(1).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_batch_of_100000_requests_is_refused_whole() {
+        let one = r#"{"jsonrpc":"2.0","id":1,"method":"eth_chainId"}"#;
+        let body = format!("[{}]", vec![one; 100_000].join(","));
+        assert!(body.len() < MAX_BODY, "{}", body.len());
+        let (resp, held, took) = send(body.into_bytes());
+        // Refused whole: by the parsed-form charge (413), or as geth refuses a batch over 1000.
+        if !resp.starts_with("HTTP/1.1 413") {
+            assert!(resp.starts_with("HTTP/1.1 200"), "{resp:.200}");
+            let v = body_of(&resp);
+            assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+            assert_eq!(error(&v[0]), (-32600, BATCH_TOO_LARGE));
+        }
+        // The body and its parsed form, within the one-body charge.
+        assert!(held < ServerLimits::default().max_body_charge + 4 * MIB, "{held} bytes held");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn deep_nesting_is_refused_cheaply() {
+        let (resp, held, took) = send(vec![b'['; 100_000]);
+        // Refused by the parsed-form charge (413), or a parse error.
+        if !resp.starts_with("HTTP/1.1 413") {
+            assert!(resp.starts_with("HTTP/1.1 200"), "{resp:.200}");
+            assert_eq!(error(&body_of(&resp)), (-32700, "parse error"));
+        }
+        assert!(held < 2 * MIB, "{held} bytes held");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    #[test]
+    fn a_huge_single_param_is_answered_within_bounds() {
+        let data = format!("0x{}", "00".repeat((MAX_BODY - 1024) / 2));
+        let call = json!({"jsonrpc": "2.0", "id": 3, "method": "eth_call",
+            "params": [{"to": VIEW, "data": data}, "latest"]});
+        let (resp, held, took) = send(call.to_string().into_bytes());
+        assert!(resp.starts_with("HTTP/1.1 200"), "{resp:.200}");
+        let v = body_of(&resp);
+        assert_eq!(v["id"], 3);
+        assert!(v.get("result").is_some() != v.get("error").is_some(), "{v:.200}");
+        // The charge covers the body and its parsed form; the decoded call data and the call's
+        // own copies come on top. All of it stays a small multiple of the body.
+        assert!(held < 5 * MAX_BODY, "{held} bytes held");
+        assert!(took < Duration::from_secs(10), "{took:?}");
+    }
+
+    #[test]
+    fn a_body_over_the_limit_is_refused_before_it_is_read() {
+        let (resp, held, took) = send(vec![b' '; MAX_BODY + 1]);
+        assert!(resp.starts_with("HTTP/1.1 413"), "{resp:.200}");
+        assert!(held < MIB, "{held} bytes held");
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+}

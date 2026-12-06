@@ -620,3 +620,104 @@ pub(crate) mod logs {
         assert!(!text.contains("too verbose") && !text.contains("another thread"), "{text}");
     }
 }
+
+/// Heap use per thread, for the data-bomb tests: the lib's test binary counts every allocation
+/// against the thread that makes it.
+pub(crate) mod heap {
+    use std::{
+        alloc::{GlobalAlloc, Layout, System},
+        cell::Cell,
+    };
+
+    thread_local! {
+        static LIVE: Cell<isize> = const { Cell::new(0) };
+        static PEAK: Cell<isize> = const { Cell::new(0) };
+    }
+
+    fn add(n: isize) {
+        let _ = LIVE.try_with(|live| {
+            let v = live.get() + n;
+            live.set(v);
+            let _ = PEAK.try_with(|peak| peak.set(peak.get().max(v)));
+        });
+    }
+
+    /// Counts the heap each thread holds.
+    pub(crate) struct Counting;
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            add(layout.size() as isize);
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            add(-(layout.size() as isize));
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            add(new_size as isize - layout.size() as isize);
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// Runs `f` and returns its output, the most heap this thread held at once while it ran
+    /// (above what it held before), and how long it took. Work `f` hands to other threads is not
+    /// counted: run servers and clients that feed `f` on threads of their own.
+    pub(crate) fn peak<T>(f: impl FnOnce() -> T) -> (T, usize, std::time::Duration) {
+        let base = LIVE.with(Cell::get);
+        PEAK.with(|p| p.set(base));
+        let started = std::time::Instant::now();
+        let out = f();
+        let took = started.elapsed();
+        let peak = PEAK.with(Cell::get) - base;
+        (out, usize::try_from(peak).unwrap_or(0), took)
+    }
+
+    #[test]
+    fn the_count_sees_a_large_buffer_and_ignores_other_threads() {
+        let (_, held, _) = peak(|| std::hint::black_box(vec![1u8; 10 << 20]).len());
+        assert!(held >= 10 << 20, "{held}");
+        let (_, held, _) = peak(|| {
+            std::thread::spawn(|| std::hint::black_box(vec![1u8; 10 << 20]).len()).join().unwrap()
+        });
+        assert!(held < 1 << 20, "{held}");
+    }
+}
+
+/// A hostile HTTP server for the data-bomb tests. Each connection runs on a thread of its own, so
+/// none of its work counts toward the caller's [`heap::peak`]. `respond` gets the request head and
+/// writes what it likes; a write error (the client hung up) ends it.
+pub(crate) fn hostile_server(
+    respond: impl Fn(&str, &mut std::net::TcpStream) -> std::io::Result<()> + Send + Sync + 'static,
+) -> std::net::SocketAddr {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let respond = Arc::new(respond);
+    std::thread::spawn(move || {
+        for sock in listener.incoming() {
+            let Ok(mut sock) = sock else { return };
+            let respond = respond.clone();
+            std::thread::spawn(move || {
+                let mut buf = vec![0u8; 1 << 16];
+                let mut got = 0;
+                while !buf[..got].windows(4).any(|w| w == b"\r\n\r\n") && got < buf.len() {
+                    match sock.read(&mut buf[got..]) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => got += n,
+                    }
+                }
+                let head = String::from_utf8_lossy(&buf[..got]).into_owned();
+                let _ = respond(&head, &mut sock);
+            });
+        }
+    });
+    addr
+}

@@ -567,4 +567,6 @@ impl Fetcher for FallbackFetcher {
 }
 
 #[cfg(test)]
+mod bombs;
+#[cfg(test)]
 mod tests;

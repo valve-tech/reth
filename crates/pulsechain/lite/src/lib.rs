@@ -29,6 +29,9 @@ pub mod store;
 pub mod sync_committee_file;
 #[cfg(test)]
 pub(crate) mod testing;
+#[cfg(test)]
+#[global_allocator]
+static HEAP: testing::heap::Counting = testing::heap::Counting;
 pub mod upstream;
 pub mod verify;
 
