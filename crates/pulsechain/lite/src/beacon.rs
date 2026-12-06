@@ -147,6 +147,24 @@ pub const MAX_WITHDRAWALS: usize = 1 << 13;
 /// a large fraction of a second of CPU; the bound keeps hostile answers from taking every core.
 const MAX_CONCURRENT_PARSES: usize = 2;
 
+/// Appends `chunk` to a body read so far, refusing a body past `limit`. The buffer doubles as it
+/// grows, but never past `limit`: a body at the cap holds the cap, not up to twice it.
+pub(crate) fn push_capped(
+    bytes: &mut Vec<u8>,
+    chunk: &[u8],
+    limit: usize,
+) -> Result<(), SourceError> {
+    let need = bytes.len() + chunk.len();
+    if need > limit {
+        return Err(SourceError::TooLarge);
+    }
+    if bytes.capacity() < need {
+        bytes.reserve_exact((bytes.capacity() * 2).clamp(need, limit) - bytes.len());
+    }
+    bytes.extend_from_slice(chunk);
+    Ok(())
+}
+
 pub(crate) fn classify(e: &reqwest::Error) -> SourceError {
     if e.is_timeout() {
         SourceError::Timeout
@@ -309,10 +327,7 @@ impl BeaconClient {
             .map_err(|_| SourceError::Timeout)?
             .map_err(|e| classify(&e))?
         {
-            if bytes.len() + chunk.len() > limit {
-                return Err(SourceError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
+            push_capped(&mut bytes, &chunk, limit)?;
         }
         Ok(bytes)
     }

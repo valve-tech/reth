@@ -15,7 +15,7 @@
 //! run read with that code hash ([`Fetcher::fetch_with_owners`]), or one this source proved.
 
 use crate::{
-    beacon::{classify, host_label, SourceError},
+    beacon::{classify, host_label, push_capped, SourceError},
     chain::HeaderChain,
     exec::{FetchError, Fetcher},
     metrics::{FailureSource, LiteMetrics},
@@ -207,10 +207,7 @@ impl Upstreams {
             .map_err(|_| SourceError::Timeout)?
             .map_err(|e| classify(&e))?
         {
-            if bytes.len() + chunk.len() > MAX_UPSTREAM_BODY {
-                return Err(SourceError::TooLarge);
-            }
-            bytes.extend_from_slice(&chunk);
+            push_capped(&mut bytes, &chunk, MAX_UPSTREAM_BODY)?;
         }
         answers(&endpoint.label, calls, &bytes)
     }
