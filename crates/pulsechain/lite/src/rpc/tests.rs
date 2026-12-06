@@ -4739,15 +4739,24 @@ async fn get_logs_block_hash_and_range_forms_refuse_what_they_cannot_serve() {
     let hash_only = json!({"blockHash": format!("{:#x}", a.hash), "fromBlock": null});
     assert_eq!(log_ids(&logs(hash_only).await).len(), 2);
     assert_eq!(logs(json!({"fromBlock": "0x1"})).await["error"], pruned(1, 1000));
-    assert_eq!(
-        error(&logs(json!({"fromBlock": "0x3ee", "toBlock": "0x3ec"})).await),
-        (-32000, INVALID_BLOCK_RANGE)
-    );
-    // Above the head: a range that starts there is empty, and one that ends there ends at the
-    // head.
-    assert_eq!(result(&logs(json!({"fromBlock": "0xfffffff"})).await), &json!([]));
-    let to_far = json!({"fromBlock": hex_u64(c.header.number), "toBlock": "0xfffffff"});
-    assert_eq!(log_ids(&logs(to_far).await).len(), 1);
+    // As geth, with the head at 0x3ee: tags resolve first, then a range out of order is refused,
+    // then one below the lowest held block, then one that ends above the head.
+    let head = hex_u64(c.header.number);
+    let (reversed, past_head) =
+        ("invalid block range params", "block range extends beyond current head block");
+    for (from, to, want) in [
+        (json!("0x3ee"), json!("0x3ec"), reversed),
+        (json!("0x5"), json!("0x1"), reversed),
+        (json!("0xfffffff"), json!("latest"), reversed),
+        (json!("0xfffffff"), Value::Null, reversed),
+        (json!(head), json!("0xfffffff"), past_head),
+        (json!("0x3ef"), json!("0x3f0"), past_head),
+    ] {
+        let v = logs(json!({"fromBlock": from, "toBlock": to})).await;
+        assert_eq!(error(&v), (-32602, want), "{from} {to}");
+    }
+    let past_head_from_pruned = json!({"fromBlock": "0x1", "toBlock": "0xfffffff"});
+    assert_eq!(logs(past_head_from_pruned).await["error"], pruned(1, 1000));
     // Tags resolve as for any block read.
     let all = json!({"fromBlock": "earliest", "toBlock": "latest", "address": h(ALICE)});
     assert_eq!(log_ids(&logs(all).await).len(), 2);
