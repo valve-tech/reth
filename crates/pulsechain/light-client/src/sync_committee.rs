@@ -2320,6 +2320,37 @@ mod tests {
         assert!(has_supermajority(512, 512));
     }
 
+    /// The bar is exactly two thirds and counts as passed, for a finality update and for an
+    /// optimistic one alike. Neither 32 nor 512 is a multiple of three, so only a committee of 24
+    /// can sign with exactly two thirds: 16 members.
+    #[test]
+    fn participation_at_exactly_two_thirds_passes() {
+        let mut chain = TestChain::capella();
+        for keys in &mut chain.keys {
+            keys.truncate(24);
+        }
+        chain.committees = chain.keys.iter().map(|keys| committee_of(keys)).collect();
+        let preset = Preset { sync_committee_size: 24, ..Preset::MINIMAL };
+        let bootstrap = chain.bootstrap(8);
+        let root = bootstrap.header.beacon.hash_tree_root();
+        let store = LightClientStore::bootstrap(preset, chain.beacon, root, &bootstrap).unwrap();
+
+        for (spec, accepted) in [(LEARN_NEXT, (16, 20, 0)), (Spec::new(20, None, None), (8, 20, 0))]
+        {
+            assert_refused(
+                &mut store.clone(),
+                &chain.update(Spec { participants: 15, ..spec }),
+                21,
+                SyncCommitteeError::TooFewParticipants { participants: 15, size: 24 },
+            );
+            for participants in [16, 17] {
+                let mut store = store.clone();
+                store.process_update(&chain.update(Spec { participants, ..spec }), 21).unwrap();
+                assert_eq!(slots(&store), accepted);
+            }
+        }
+    }
+
     #[test]
     fn a_wrong_domain_or_fork_version_fails() {
         let chain = TestChain::capella();
