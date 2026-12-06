@@ -115,9 +115,11 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   or a list; a null in a list matches anything). It reads held blocks only. A block whose
   header bloom cannot hold a match is skipped. The receipts of the others come through the
   receipt path above, so every log is checked against its block's receipts root, and in
-  `error` and `error-and-warm` a block whose receipts are not held counts in the miss. A
-  range that starts above the head is `[]`, and one that ends above it ends at the head. A
-  `fromBlock` below the lowest held block answers the pruned-history error below. One request
+  `error` and `error-and-warm` a block whose receipts are not held counts in the miss. As
+  geth, the tags resolve first; then a `fromBlock` above the `toBlock` gets `-32602` `invalid
+  block range params`, a `fromBlock` below the lowest held block gets the pruned-history error
+  below, and a `toBlock` above the head gets `-32602` `block range extends beyond current head
+  block`. One request
   reads the receipts the node holds, and fetches those of at most 32 other blocks with
   transactions whose bloom matches. It keeps a set it fetched in the wide receipt cache, where it
   pushes out only other wide sets, never the sets single reads use. Concurrent reads of one block,
@@ -215,8 +217,6 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   * `not available in lite node: outside the recent block window`: a state read or
     `eth_feeHistory` names a block above the head or a hash the node does not hold, or an
     `eth_getLogs` names a `blockHash` the node does not hold.
-  * `invalid block range`: an `eth_getLogs` with a numbered `fromBlock` above its numbered
-    `toBlock`, as geth answers it.
   * `exceed max topics` and `exceed max addresses or topics per search position`: an
     `eth_getLogs` filter with more than 4 topic positions, or more than 1000 addresses or
     alternatives at one position, as geth answers them.

@@ -1839,6 +1839,7 @@ mod tests {
             TOO_MANY_LOGS,
             LOG_BLOCKS_TOO_MANY,
             INVALID_BLOCK_RANGE,
+            RANGE_PAST_HEAD,
             TOO_MANY_TOPICS,
             TOO_MANY_FILTER_VALUES,
             TX_TYPE_NOT_SUPPORTED,
@@ -1931,6 +1932,8 @@ mod tests {
             ("TOO_MANY_LOGS", -32005),
             ("LOG_BLOCKS_TOO_MANY", -32005),
             ("REQUEST_TIMED_OUT", -32002),
+            ("INVALID_BLOCK_RANGE", -32602),
+            ("RANGE_PAST_HEAD", -32602),
         ];
         let code_of =
             |name: &str| coded.iter().find(|(n, _)| *n == name).map_or(-32000, |(_, code)| *code);

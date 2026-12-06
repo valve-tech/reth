@@ -132,8 +132,10 @@ pub const TOO_MANY_LOGS: &str = "query returned more than 10000 results";
 /// blocks whose receipts the node does not hold.
 pub const LOG_BLOCKS_TOO_MANY: &str = "query needs the receipts of more than 32 blocks the node \
                                        does not hold: narrow the block range or the filter";
-/// geth's text for an `eth_getLogs` whose numbered `fromBlock` is above its numbered `toBlock`.
-pub const INVALID_BLOCK_RANGE: &str = "invalid block range";
+/// geth's text for an `eth_getLogs` whose `fromBlock` is above its `toBlock`.
+pub const INVALID_BLOCK_RANGE: &str = "invalid block range params";
+/// geth's text for an `eth_getLogs` whose `toBlock` is above the head.
+pub const RANGE_PAST_HEAD: &str = "block range extends beyond current head block";
 /// geth's text for an `eth_getLogs` filter with more than [`MAX_LOG_TOPICS`] topic positions.
 pub const TOO_MANY_TOPICS: &str = "exceed max topics";
 /// The prefix of the text for raw transaction bytes that do not decode:
@@ -1523,7 +1525,7 @@ impl Api {
     }
 
     /// The blocks of a log filter, lowest first: the `blockHash` block, or the canonical blocks
-    /// from `fromBlock` to `toBlock` (latest by default). A range above the head ends at it.
+    /// from `fromBlock` to `toBlock` (latest by default).
     fn log_blocks(&self, f: &serde_json::Map<String, Value>) -> Result<Vec<HeldBlock>, RpcError> {
         let field = |k: &str| f.get(k).filter(|v| !v.is_null());
         if let Some(hash) = field("blockHash") {
@@ -1541,20 +1543,19 @@ impl Api {
                 .ok_or_else(|| RpcError::other(NOT_IN_WINDOW));
         }
         let head = self.head()?;
-        let (from, from_numbered) = self.log_bound(field("fromBlock"), &head)?;
-        let (to, to_numbered) = self.log_bound(field("toBlock"), &head)?;
-        // As geth: only two numbers can be out of order. A range that starts above the head is
-        // empty.
-        if from_numbered && to_numbered && from > to {
-            return Err(RpcError::other(INVALID_BLOCK_RANGE));
-        }
-        let to = to.min(head.header.number);
+        let from = self.log_bound(field("fromBlock"), &head)?;
+        let to = self.log_bound(field("toBlock"), &head)?;
+        // As geth (eth/filters): a range out of order, then one below the history, then one that
+        // ends above the head.
         if from > to {
-            return Ok(Vec::new());
+            return Err(RpcError::params(INVALID_BLOCK_RANGE));
         }
         let lowest = self.chain.lowest().unwrap_or(head.header.number);
         if from < lowest {
             return Err(RpcError::pruned(from, lowest));
+        }
+        if to > head.header.number {
+            return Err(RpcError::params(RANGE_PAST_HEAD));
         }
         // Every canonical block from the lowest to the head is held; one that went meanwhile is
         // outside the window.
@@ -1563,19 +1564,18 @@ impl Api {
             .collect()
     }
 
-    /// A `fromBlock` or `toBlock` as a number, and whether the filter gave it as a number. A
-    /// number above the head is kept: the range ends at the head.
-    fn log_bound(&self, v: Option<&Value>, head: &HeldBlock) -> Result<(u64, bool), RpcError> {
-        let Some(v) = v else { return Ok((head.header.number, false)) };
+    /// A `fromBlock` or `toBlock` as a number. A number above the head is kept.
+    fn log_bound(&self, v: Option<&Value>, head: &HeldBlock) -> Result<u64, RpcError> {
+        let Some(v) = v else { return Ok(head.header.number) };
         let s = v.as_str().ok_or_else(|| RpcError::params("invalid block number"))?;
         if let Some(n) = parse_quantity(s) {
-            return Ok((n, true));
+            return Ok(n);
         }
         if !matches!(s, "latest" | "pending" | "earliest" | "safe" | "finalized") {
             return Err(RpcError::params("invalid block number"));
         }
         let b = self.resolve(v, 0)?.ok_or_else(|| RpcError::other(NOT_IN_WINDOW))?;
-        Ok((b.header.number, false))
+        Ok(b.header.number)
     }
 
     /// The logs of `blocks` that match `query`, in block order, and their [`log_bytes`]. The
