@@ -300,6 +300,153 @@ async fn every_served_method_answers_in_fetch_mode() {
     assert_eq!(result(&fee)["oldestBlock"], "0x3ea");
 }
 
+/// Real blocks of rpc.pulsechain.com (369) and rpc.v4.testnet.pulsechain.com (943), erigon/2.4.1,
+/// saved on 2026-12-06: `eth_getBlockByNumber` with full transactions, then each uncle header.
+/// On 369: no transactions; legacy, EIP-2930 and EIP-1559 transactions; 170 transactions; and a
+/// pre-merge block with an uncle and no withdrawals. On 943: no transactions; legacy and 1559.
+/// All but the pre-merge block carry withdrawals.
+const ERIGON_SIZED_BLOCKS: [(u64, &str); 6] = [
+    (369, include_str!("../../testdata/erigon-369/block_size_28238221.json")),
+    (369, include_str!("../../testdata/erigon-369/block_size_28230027.json")),
+    (369, include_str!("../../testdata/erigon-369/block_size_28239271.json")),
+    (369, include_str!("../../testdata/erigon-369/block_size_15000093.json")),
+    (943, include_str!("../../testdata/erigon-943/block_size_26083000.json")),
+    (943, include_str!("../../testdata/erigon-943/block_size_26082513.json")),
+];
+
+/// A saved Erigon block reply (and its uncle headers) as a held block, checked against its hash
+/// and roots, and Erigon's `size` for it.
+fn erigon_block(replies: &[Value]) -> (HeldBlock, Value) {
+    let rpc: alloy_rpc_types_eth::Block =
+        serde_json::from_value(replies[0]["result"].clone()).unwrap();
+    let (hash, size) = (rpc.header.hash, replies[0]["result"]["size"].clone());
+    let mut block = rpc.into_consensus().map_transactions(|tx| tx.into_inner());
+    block.body.ommers = replies[1..]
+        .iter()
+        .map(|u| serde_json::from_value::<alloy_rpc_types_eth::Header>(u["result"].clone()))
+        .map(|u| u.unwrap().into_consensus())
+        .collect();
+    assert_eq!(block.header.hash_slow(), hash);
+    crate::verify::verify_body(&block.header, &block.body).unwrap();
+    let held = HeldBlock {
+        hash,
+        header: block.header,
+        beacon_root: B256::ZERO,
+        body: Arc::new(block.body),
+    };
+    (held, size)
+}
+
+/// An API that holds only `block`, on `chain_id`, and never calls its head stale.
+fn api_holding(chain_id: u64, block: HeldBlock) -> Arc<Api> {
+    let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 20));
+    let chain = Arc::new(HeaderChain::new());
+    // A stand-in anchor at the parent, so the block becomes a followed head.
+    let number = block.header.number - 1;
+    let header = Header { number, timestamp: block.header.timestamp, ..Default::default() };
+    let hash = block.header.parent_hash;
+    chain.seed(HeldBlock { hash, header, beacon_root: B256::ZERO, body: Arc::default() });
+    let head = block.hash;
+    chain.insert(block).unwrap();
+    chain.set_head(head).unwrap();
+    let cfg = LiteConfig {
+        chain_id,
+        head_max_age: Duration::from_secs(100 * 365 * 24 * 3600),
+        ..LiteConfig::default()
+    };
+    Api::new(ApiParts {
+        cfg,
+        chain,
+        store: store.clone(),
+        fetcher: Arc::new(Honest::new(Arc::new(world(&[])), store)),
+        receipts: Arc::new(Receipts(vec![])),
+        metrics: LiteMetrics::new(),
+        hot: Arc::new(HotSet::new(0)),
+        net: Arc::new(NoPeers),
+        trust_label: "follows test".into(),
+    })
+    .unwrap()
+}
+
+/// `size` from `eth_getBlockByNumber` and `eth_getBlockByHash`, in the hash and the
+/// full-transaction forms, which must all agree.
+async fn answered_size(api: &Arc<Api>, b: &HeldBlock) -> Value {
+    let (number, hash) = (json!(hex_u64(b.header.number)), json!(b.hash));
+    let mut sizes = Vec::new();
+    for (method, id) in [("eth_getBlockByNumber", number), ("eth_getBlockByHash", hash)] {
+        for full in [false, true] {
+            sizes.push(result(&call(api, method, json!([id, full])).await)["size"].clone());
+        }
+    }
+    assert!(sizes.iter().all(|s| *s == sizes[0]), "{sizes:?}");
+    sizes.swap_remove(0)
+}
+
+#[tokio::test]
+async fn a_block_answers_the_size_erigon_answers() {
+    for (chain_id, text) in ERIGON_SIZED_BLOCKS {
+        let replies: Vec<Value> = serde_json::from_str(text).unwrap();
+        let (block, want) = erigon_block(&replies);
+        let number = block.header.number;
+        let api = api_holding(chain_id, block.clone());
+        assert_eq!(answered_size(&api, &block).await, want, "{chain_id} block {number}");
+    }
+}
+
+/// Compares `size` with Erigon's over the newest `SIZE_WALK_BLOCKS` (default 1000) blocks of
+/// `SIZE_WALK_URL` (default rpc.pulsechain.com) and lists every mismatch.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "reads a public endpoint"]
+async fn a_block_answers_the_size_erigon_answers_over_recent_blocks() {
+    let url = std::env::var("SIZE_WALK_URL").unwrap_or("https://rpc.pulsechain.com".into());
+    let count: u64 = std::env::var("SIZE_WALK_BLOCKS").map_or(1000, |n| n.parse().unwrap());
+    let client = reqwest::Client::new();
+    let ask = async |batch: Vec<Value>| -> Vec<Value> {
+        let body = serde_json::to_vec(&batch).unwrap();
+        let reply = client.post(&url).header("content-type", "application/json").body(body);
+        let mut out: Vec<Value> =
+            serde_json::from_slice(&reply.send().await.unwrap().bytes().await.unwrap()).unwrap();
+        out.sort_by_key(|r| r["id"].as_u64());
+        out
+    };
+    let req = |id: u64, method: &str, params: Value| json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    let head = ask(vec![req(0, "eth_blockNumber", json!([]))]).await;
+    let head = parse_quantity(head[0]["result"].as_str().unwrap()).unwrap();
+    let (mut compared, mut mismatches) = (0, Vec::new());
+    for start in (head + 1 - count..=head).step_by(20) {
+        let numbers: Vec<u64> = (start..(start + 20).min(head + 1)).collect();
+        let blocks = ask(numbers
+            .iter()
+            .map(|n| req(*n, "eth_getBlockByNumber", json!([hex_u64(*n), true])))
+            .collect())
+        .await;
+        for reply in blocks {
+            let n = reply["id"].as_u64().unwrap();
+            let uncles = reply["result"]["uncles"].as_array().unwrap().len() as u64;
+            let mut replies = vec![reply];
+            if uncles > 0 {
+                let asks = (0..uncles)
+                    .map(|i| {
+                        req(i, "eth_getUncleByBlockNumberAndIndex", json!([hex_u64(n), hex_u64(i)]))
+                    })
+                    .collect();
+                replies.extend(ask(asks).await);
+            }
+            let (block, want) = erigon_block(&replies);
+            let got = answered_size(&api_holding(369, block.clone()), &block).await;
+            compared += 1;
+            if got != want {
+                mismatches.push((n, got, want));
+            }
+        }
+    }
+    println!(
+        "compared {compared} blocks up to {head}: {} mismatches {mismatches:?}",
+        mismatches.len()
+    );
+    assert!(mismatches.is_empty());
+}
+
 #[tokio::test]
 async fn a_block_answers_its_rlp_size_in_both_forms() {
     let r = rig(OnMiss::Fetch, true);
