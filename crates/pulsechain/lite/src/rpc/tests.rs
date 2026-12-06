@@ -398,7 +398,8 @@ async fn a_block_answers_the_size_erigon_answers() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "reads a public endpoint"]
 async fn a_block_answers_the_size_erigon_answers_over_recent_blocks() {
-    let url = std::env::var("SIZE_WALK_URL").unwrap_or("https://rpc.pulsechain.com".into());
+    let url =
+        std::env::var("SIZE_WALK_URL").unwrap_or_else(|_| "https://rpc.pulsechain.com".into());
     let count: u64 = std::env::var("SIZE_WALK_BLOCKS").map_or(1000, |n| n.parse().unwrap());
     let client = reqwest::Client::new();
     let ask = async |batch: Vec<Value>| -> Vec<Value> {
