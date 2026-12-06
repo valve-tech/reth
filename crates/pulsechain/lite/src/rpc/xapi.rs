@@ -318,7 +318,9 @@ async fn execution_apis_replay() {
             }
             Verdict::Skip(why) => skipped.entry(why).or_default().push(&case.name),
             Verdict::Fail { request, got, want } => {
-                println!("FAIL {}\n  >> {request}\n  got  {got}\n  want {want}", case.name);
+                let why = EXPECTED_FAILURES.iter().find(|(n, _)| *n == case.name);
+                let why = why.map_or("NOT EXPECTED", |(_, why)| why);
+                println!("FAIL {} ({why})\n  >> {request}\n  got  {got}\n  want {want}", case.name);
                 failed.push(&case.name);
             }
         }
@@ -335,5 +337,23 @@ async fn execution_apis_replay() {
         skipped.values().map(Vec::len).sum::<usize>(),
         failed.len()
     );
-    assert!(failed.is_empty(), "{} cases failed", failed.len());
+    let expected: Vec<&str> = EXPECTED_FAILURES.iter().map(|(name, _)| *name).collect();
+    let failed: Vec<&str> = failed.into_iter().map(|n| n.as_str()).collect();
+    assert_eq!(failed, expected, "the failures differ from the intended differences");
 }
+
+/// The cases the node fails on purpose, in case order, and why.
+const EXPECTED_FAILURES: [(&str, &str); 12] = [
+    ("eth_call/call-fork-inactive-authorization-list", "set-code (type 4) fields are refused"),
+    ("eth_call/call-fork-inactive-blob-hashes", "blob (type 3) fields are refused"),
+    ("eth_estimateGas/estimate-blockhash", "a fifth added, and Amsterdam gas pricing"),
+    ("eth_estimateGas/estimate-eip7623-calldata-floor", "set-code (type 4) fields are refused"),
+    ("eth_estimateGas/estimate-simple-transfer", "a fifth added, and Amsterdam gas pricing"),
+    ("eth_estimateGas/estimate-type-blob-before-cancun", "a fifth added (go-pulse padResult)"),
+    ("eth_estimateGas/estimate-unfunded-sender", "a fifth added, and Amsterdam gas pricing"),
+    ("eth_estimateGas/estimate-with-eip4844", "blob (type 3) fields are refused"),
+    ("eth_estimateGas/estimate-with-eip7702", "set-code (type 4) fields are refused"),
+    ("eth_getBlockReceipts/get-block-receipts-latest", "receipts carry no blob gas fields"),
+    ("eth_getTransactionReceipt/get-blob-tx", "receipts carry no blob gas fields"),
+    ("eth_sendRawTransaction/send-blob-tx", "a blob (type 3) transaction is refused"),
+];
