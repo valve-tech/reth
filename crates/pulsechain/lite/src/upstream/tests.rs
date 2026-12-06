@@ -662,3 +662,247 @@ async fn the_rounds_hand_the_fetcher_the_account_of_each_missing_code() {
     assert_eq!(res.unwrap_err(), RoundsError::Fetch(FetchError::NoSource));
     assert_eq!(*rec.0.lock(), vec![want]);
 }
+
+/// Real replies of rpc.pulsechain.com (369) and rpc.v4.testnet.pulsechain.com (943), both
+/// erigon/2.4.1, saved on 2026-12-06 under `testdata/erigon-{369,943}/`. The 369 block is the
+/// finalized block checkpoint.pulsechain.com served the same day.
+mod real {
+    use super::*;
+    use crate::payload::{parse_beacon_block, ForkSchedule, Profile};
+
+    const BEACON_369: &str = include_str!("../../testdata/checkpoint-369/blocks_finalized.json");
+    const BATCH_369: &str = include_str!("../../testdata/erigon-369/batch.json");
+    const PROOF_369: &str = include_str!("../../testdata/erigon-369/proof.json");
+    const CODE_369: &str = include_str!("../../testdata/erigon-369/code.json");
+    const BLOCK_943: &str = include_str!("../../testdata/erigon-943/block.json");
+    const HEAD_943: &str = include_str!("../../testdata/erigon-943/block_number.json");
+    const PROOF_943: &str = include_str!("../../testdata/erigon-943/proof.json");
+    const CODE_943: &str = include_str!("../../testdata/erigon-943/code.json");
+    /// Erigon's errors: a proof more than 100000 blocks back, an unknown block hash, an unknown
+    /// method and a bad argument.
+    const ERRORS: [&str; 5] = [
+        include_str!("../../testdata/erigon-369/error_proof_too_old.json"),
+        include_str!("../../testdata/erigon-943/error_proof_too_old.json"),
+        include_str!("../../testdata/erigon-369/error_block_not_found.json"),
+        include_str!("../../testdata/erigon-369/error_method.json"),
+        include_str!("../../testdata/erigon-369/error_params.json"),
+    ];
+    /// WPLS on 369.
+    const WPLS: Address = address!("A1077a294dDE1B09bB078844df40758a5D0f9a27");
+    /// The deposit contract on 943.
+    const DEPOSIT: Address = address!("3693693693693693693693693693693693693693");
+
+    fn json(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    /// The `eth_blockNumber` reply of the saved 369 batch.
+    fn head_369() -> String {
+        json(BATCH_369)[0].to_string()
+    }
+
+    /// An endpoint that answers each call with the saved reply for its method, under the call's
+    /// id. Records each call.
+    async fn replay(
+        replies: Vec<(&'static str, String)>,
+    ) -> (Url, Arc<Mutex<Vec<(String, Value)>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}{KEY_PATH}", listener.local_addr().unwrap()).parse().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let c = calls.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let Some((_, body)) = read_request(&mut sock).await else { continue };
+                let batch: Vec<Value> = serde_json::from_slice(&body).unwrap();
+                let out: Vec<Value> = batch
+                    .iter()
+                    .map(|req| {
+                        let method = req["method"].as_str().unwrap();
+                        c.lock().push((method.to_owned(), req["params"].clone()));
+                        let (_, saved) = replies.iter().find(|(m, _)| *m == method).unwrap();
+                        let mut reply = json(saved);
+                        reply["id"] = req["id"].clone();
+                        reply
+                    })
+                    .collect();
+                let out = serde_json::to_vec(&out).unwrap();
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n",
+                    out.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&out).await;
+            }
+        });
+        (url, calls)
+    }
+
+    fn held_369() -> HeldBlock {
+        let beacon_root = B256::repeat_byte(1);
+        parse_beacon_block(&json(BEACON_369), beacon_root, &ForkSchedule::for_chain(369).unwrap())
+            .unwrap()
+            .block
+    }
+
+    fn held_943() -> HeldBlock {
+        let block: alloy_rpc_types_eth::Block =
+            serde_json::from_value(json(BLOCK_943)["result"].clone()).unwrap();
+        let header = block.header.inner;
+        // The header the reply holds hashes to the hash it names, and has the shape of the fork
+        // 943 runs at its time: withdrawals, no blob gas.
+        assert_eq!(header.hash_slow(), block.header.hash);
+        assert_eq!(ForkSchedule::for_chain(943).unwrap().at(header.timestamp), Profile::Shanghai);
+        assert!(header.withdrawals_root.is_some() && header.blob_gas_used.is_none());
+        HeldBlock { hash: block.header.hash, header, beacon_root: B256::ZERO, body: Arc::default() }
+    }
+
+    struct Real {
+        chain: Arc<HeaderChain>,
+        store: Arc<dyn NodeStore>,
+        fetcher: UpstreamFetcher,
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+    }
+
+    async fn real(held: HeldBlock, replies: Vec<(&'static str, String)>) -> Real {
+        let (url, calls) = replay(replies).await;
+        let chain = Arc::new(HeaderChain::new());
+        chain.seed(held);
+        let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 24));
+        let fetcher = UpstreamFetcher::new(
+            Upstreams::new(vec![url]),
+            chain.clone(),
+            store.clone(),
+            LiteMetrics::new(),
+        );
+        Real { chain, store, fetcher, calls }
+    }
+
+    /// Fetches `address` with `slots` and its code, and checks every value against the saved
+    /// proof and code.
+    async fn proof_and_code_verify(
+        held: HeldBlock,
+        head: String,
+        proof: &str,
+        code: &str,
+        address: Address,
+    ) {
+        let root = held.header.state_root;
+        let r = real(
+            held,
+            vec![
+                ("eth_blockNumber", head),
+                ("eth_getProof", proof.into()),
+                ("eth_getCode", code.into()),
+            ],
+        )
+        .await;
+        let saved = json(proof)["result"].clone();
+        let slots: Vec<B256> = saved["storageProof"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["key"].as_str().unwrap().parse().unwrap())
+            .collect();
+        let mut misses = vec![MissKey::Account(address, None)];
+        misses.extend(slots.iter().map(|s| MissKey::Slot(address, *s)));
+        r.fetcher.fetch(root, &misses).await.unwrap();
+
+        let st = PartialState::new(r.store.clone(), root);
+        let Lookup::Hit(Some(account)) = st.account(&address) else { panic!("account not held") };
+        let quantity = |v: &Value| v.as_str().unwrap().parse::<U256>().unwrap();
+        assert_eq!(account.balance, quantity(&saved["balance"]));
+        assert_eq!(U256::from(account.nonce), quantity(&saved["nonce"]));
+        assert_eq!(account.code_hash, saved["codeHash"].as_str().unwrap().parse::<B256>().unwrap());
+        for s in saved["storageProof"].as_array().unwrap() {
+            let slot = quantity(&s["key"]);
+            assert_eq!(st.storage(&address, slot), Lookup::Hit(quantity(&s["value"])));
+        }
+
+        let owners: B256Map<Address> = std::iter::once((account.code_hash, address)).collect();
+        r.fetcher
+            .fetch_with_owners(root, &[MissKey::Code(account.code_hash)], &owners)
+            .await
+            .unwrap();
+        let bytes: Bytes = serde_json::from_value(json(code)["result"].clone()).unwrap();
+        assert!(bytes.len() > 1000);
+        assert_eq!(st.code(&account.code_hash), Lookup::Hit(bytes));
+
+        let at = json!({"blockHash": r.chain.head().unwrap().hash});
+        let calls = r.calls.lock().clone();
+        assert_eq!(calls[1], ("eth_getProof".to_owned(), json!([address, slots, at])));
+        assert_eq!(calls.last().unwrap(), &("eth_getCode".to_owned(), json!([address, at])));
+    }
+
+    #[tokio::test]
+    async fn a_real_369_proof_and_code_verify_against_the_beacon_blocks_state_root() {
+        proof_and_code_verify(held_369(), head_369(), PROOF_369, CODE_369, WPLS).await;
+        // WPLS's name and decimals: "Wrapped Pulse" and 18.
+        let saved = json(PROOF_369)["result"]["storageProof"].clone();
+        assert!(saved[0]["value"].as_str().unwrap().starts_with("0x577261707065642050756c7365"));
+        assert_eq!(saved[1]["value"], "0x12");
+    }
+
+    #[tokio::test]
+    async fn a_real_943_proof_and_code_verify_against_its_header() {
+        proof_and_code_verify(held_943(), HEAD_943.to_owned(), PROOF_943, CODE_943, DEPOSIT).await;
+    }
+
+    #[tokio::test]
+    async fn a_real_proof_checked_against_another_root_is_a_lie() {
+        // The 943 proof against the 369 root.
+        let held = held_369();
+        let root = held.header.state_root;
+        let r =
+            real(held, vec![("eth_blockNumber", head_369()), ("eth_getProof", PROOF_943.into())])
+                .await;
+        let err = r.fetcher.fetch(root, &[MissKey::Account(DEPOSIT, None)]).await.unwrap_err();
+        assert_eq!(err, FetchError::Unverifiable);
+    }
+
+    /// Each real error reply is no answer, not a lie: the fetch finds no source and the endpoint
+    /// is not rested.
+    #[tokio::test]
+    async fn real_erigon_errors_are_unavailable_not_lies() {
+        for error in ERRORS {
+            let held = held_369();
+            let root = held.header.state_root;
+            let r = real(
+                held,
+                vec![
+                    ("eth_blockNumber", head_369()),
+                    ("eth_getProof", error.into()),
+                    ("eth_getCode", error.into()),
+                ],
+            )
+            .await;
+            let owners: B256Map<Address> = std::iter::once((B256::ZERO, WPLS)).collect();
+            let misses = [MissKey::Account(WPLS, None), MissKey::Code(B256::ZERO)];
+            let err = r.fetcher.fetch_with_owners(root, &misses, &owners).await.unwrap_err();
+            assert_eq!(err, FetchError::NoSource, "{error}");
+            assert!(!r.fetcher.upstreams().endpoints[0].resting(Instant::now()), "{error}");
+        }
+    }
+
+    /// The saved batch: replies in order, each by id, each proof verifying against the block.
+    #[test]
+    fn the_real_369_batch_reads_by_id() {
+        let replies = parse_replies(BATCH_369.as_bytes()).unwrap();
+        assert_eq!(replies.len(), 3);
+        assert_eq!(quantity(&replies[0]["result"]), Some(0x1aedc92));
+        let held = held_369();
+        let proof: EIP1186AccountProofResponse =
+            serde_json::from_value(replies[1]["result"].clone()).unwrap();
+        let (address, balance) = (proof.address, proof.balance);
+        let (account, _) =
+            verify_account(held.header.state_root, address, &AccountProof::from(proof)).unwrap();
+        // 0x…0369 holds sacrificed PLS and no code.
+        let account = account.unwrap();
+        assert_eq!((account.balance, account.code_hash), (balance, KECCAK_EMPTY));
+        assert!(balance > U256::ZERO);
+        let code: Bytes = serde_json::from_value(replies[2]["result"].clone()).unwrap();
+        let code_369: Bytes = serde_json::from_value(json(CODE_369)["result"].clone()).unwrap();
+        assert_eq!(code, code_369);
+    }
+}

@@ -53,6 +53,8 @@ use std::{
 use tokio::{sync::Notify, time::sleep};
 use url::Url;
 
+#[cfg(test)]
+mod real_replies;
 mod sync;
 
 /// How many ancestors are fetched to connect a head to the held chain.

@@ -1,0 +1,1 @@
+{"jsonrpc":"2.0","id":8,"error":{"code":-32602,"message":"invalid argument 0: hex string has length 2, want 40 for common.Address"}}
