@@ -92,4 +92,3 @@ snap.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time", "test-util"] }
 tempfile.workspace = true
 flate2.workspace = true
-snap.workspace = true
