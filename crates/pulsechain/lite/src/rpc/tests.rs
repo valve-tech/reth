@@ -707,10 +707,28 @@ async fn call_fields_that_change_the_answer_but_are_not_modelled_are_refused() {
     let auth = json!({"chainId": "0x3af", "address": h(VIEW), "nonce": "0x0",
         "yParity": "0x0", "r": "0x1", "s": "0x1"});
     for m in ["eth_call", "eth_estimateGas"] {
-        // Empty lists, the node's own chain ID and a blob fee without blobs change nothing.
-        let ok = json!([{"to": h(VIEW), "accessList": [], "blobVersionedHashes": [],
-            "authorizationList": [], "chainId": "0x3af", "maxFeePerBlobGas": "0x1"}, "latest"]);
+        // Empty lists and the node's own chain ID change nothing.
+        let ok = json!([{"to": h(VIEW), "accessList": [], "authorizationList": [],
+            "chainId": "0x3af"}, "latest"]);
         result(&call(&r.api, m, ok).await);
+        // As geth: a blob fee without blob hashes is refused before any other check, and an
+        // empty list of blob hashes is refused as geth's state transition refuses it.
+        let no_hashes = "maxFeePerBlobGas specified without blobVersionedHashes";
+        for (req, want) in [
+            (json!({"to": h(VIEW), "maxFeePerBlobGas": "0x1"}), no_hashes),
+            (
+                json!({"to": h(VIEW), "maxFeePerBlobGas": "0x1", "blobVersionedHashes": []}),
+                no_hashes,
+            ),
+            (json!({"to": h(VIEW), "maxFeePerBlobGas": "0x1", "chainId": "0x171"}), no_hashes),
+            (
+                json!({"to": h(VIEW), "blobVersionedHashes": []}),
+                "blob transaction missing blob hashes",
+            ),
+        ] {
+            let v = call(&r.api, m, json!([req, "latest"])).await;
+            assert_eq!(error(&v), (-32000, want), "{m} {req}");
+        }
         // An access list is modelled: the call runs as an EIP-2930 transaction.
         let listed = json!([{"to": h(VIEW), "accessList": [{"address": h(VIEW), "storageKeys": []}]},
             "latest"]);
