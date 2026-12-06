@@ -150,6 +150,9 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   on 369 are rpc.pulsechain.com's too: they skip the coinbase's transactions and
   self-transfers, with no tip floor, and read each percentile of the gas of the transactions
   left. A block with none left has zero rewards. On 943 the rewards are geth's.
+* Request ids: a string, an integer of at most 64 bits, or null. As serde_json reads a number
+  with a fraction, an exponent or more digits as a float, whose text it cannot echo, such an id
+  gets `-32600` `invalid request` with a null id. geth echoes any number id as sent.
 * Batches: at most 1000 requests, as geth. A larger batch gets an array of one `-32600`
   `batch too large` error with the id of its first call, as geth answers it.
 * Responses: when a batch's answers pass 25,000,000 bytes, as geth, each later answer gets

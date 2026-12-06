@@ -2630,11 +2630,14 @@ impl std::fmt::Display for ReplyBody {
     }
 }
 
-/// The request id: a string, a number or null (JSON-RPC 2.0). `None` for any other value.
+/// The request id: a string, an integer or null (JSON-RPC 2.0). `None` for any other value, and
+/// for a number serde_json reads as a float (a fraction, an exponent or more than 64 bits): it
+/// cannot echo the client's text.
 fn request_id(req: &Value) -> Option<Value> {
     match req.get("id") {
         None => Some(Value::Null),
-        Some(id @ (Value::Null | Value::Number(_) | Value::String(_))) => Some(id.clone()),
+        Some(id @ (Value::Null | Value::String(_))) => Some(id.clone()),
+        Some(Value::Number(n)) if !n.is_f64() => Some(Value::Number(n.clone())),
         Some(_) => None,
     }
 }

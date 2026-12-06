@@ -273,8 +273,10 @@ fn is_notification(req: &Value) -> bool {
 fn check_reply(req: &Value, resp: &Value) {
     let o = resp.as_object().unwrap_or_else(|| panic!("not an object: {resp}"));
     assert_eq!(o.get("jsonrpc"), Some(&json!("2.0")), "{resp}");
+    // A number id read as a float is refused with a null id: its text cannot be echoed.
     let id = match req.get("id") {
-        Some(id @ (Value::Null | Value::Number(_) | Value::String(_))) => id.clone(),
+        Some(id @ (Value::Null | Value::String(_))) => id.clone(),
+        Some(Value::Number(n)) if !n.is_f64() => json!(n),
         _ => Value::Null,
     };
     assert_eq!(o.get("id"), Some(&id), "{resp}");
