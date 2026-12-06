@@ -359,10 +359,11 @@ impl BeaconClient {
     /// A source that does not send the `finalized` flag is taken at its word.
     pub async fn finalized_block(&self) -> Result<Value, SourceError> {
         let v = self.block("finalized").await?;
-        if v.get("finalized") == Some(&Value::Bool(false)) {
-            return Err(SourceError::NotFinalized);
+        match flag(&v, "finalized", true) {
+            Some(true) => Ok(v),
+            Some(false) => Err(SourceError::NotFinalized),
+            None => Err(SourceError::Body),
         }
-        Ok(v)
     }
 
     /// Opens the event stream of [`Topics::Head`]. Only a 200 with an event stream counts. A
@@ -606,12 +607,18 @@ impl<'de> serde::de::Visitor<'de> for &'static Shape {
 }
 
 /// Whether a beacon answer says the source has not validated the execution payload. A source
-/// that does not send the flag is taken as validating. The flag may be a bool or the string
-/// `"true"` or `"false"`, which checkpoint.pulsechain.com has sent. Any other flag is `None`: the
-/// answer is malformed.
+/// that does not send the flag is taken as validating. Any flag [`flag`] cannot read is `None`:
+/// the answer is malformed.
 pub(crate) fn optimistic(v: &Value) -> Option<bool> {
-    match v.get("execution_optimistic") {
-        None => Some(false),
+    flag(v, "execution_optimistic", false)
+}
+
+/// The bool flag `key` of a beacon answer, or `absent` when the answer does not send it. The flag
+/// may be a bool or the string `"true"` or `"false"`, as checkpoint.pulsechain.com has sent
+/// `execution_optimistic`. Any other value is `None`.
+pub(crate) fn flag(v: &Value, key: &str, absent: bool) -> Option<bool> {
+    match v.get(key) {
+        None => Some(absent),
         Some(Value::Bool(b)) => Some(*b),
         Some(Value::String(s)) => s.parse().ok(),
         Some(_) => None,

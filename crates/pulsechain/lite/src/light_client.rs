@@ -255,10 +255,12 @@ impl BeaconClient {
             Some(true) => return Err(SourceError::Optimistic),
             None => return Err(SourceError::Body),
         }
-        let answer: RootAnswer = serde_json::from_value(answer).map_err(|_| SourceError::Body)?;
-        if id == "finalized" && answer.finalized == Some(false) {
-            return Err(SourceError::NotFinalized);
+        match crate::beacon::flag(&answer, "finalized", true) {
+            Some(false) if id == "finalized" => return Err(SourceError::NotFinalized),
+            Some(_) => {}
+            None => return Err(SourceError::Body),
         }
+        let answer: RootAnswer = serde_json::from_value(answer).map_err(|_| SourceError::Body)?;
         Ok(answer.data.root)
     }
 
@@ -574,7 +576,6 @@ pub(crate) fn parse_update(
 
 #[derive(Deserialize)]
 struct RootAnswer {
-    finalized: Option<bool>,
     data: RootJson,
 }
 
