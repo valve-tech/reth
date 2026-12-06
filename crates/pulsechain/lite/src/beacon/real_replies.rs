@@ -9,7 +9,7 @@
 use super::*;
 use crate::{
     fake_beacon::Fake,
-    light_client::{check_pins, tests::pins_369},
+    light_client::{check_pins, tests::pins_369, ScheduledFork},
     payload::{parse_beacon_block, ForkSchedule, PayloadError, Profile},
 };
 
@@ -113,6 +113,15 @@ async fn the_real_genesis_and_fork_schedule_match_the_369_pins() {
     assert_eq!(genesis.genesis_time, 1_683_785_555);
     assert_eq!(schedule.len(), 4);
     check_pins(&genesis, &schedule, &pins_369()).unwrap();
+    // Checkpointz leaves out the genesis fork at epoch 0: the genesis answer still pins it.
+    assert!(schedule.iter().all(|f| f.epoch != 0));
+    let mut other = genesis;
+    other.genesis_fork_version = [0, 0, 3, 0x6a];
+    assert!(check_pins(&other, &schedule, &pins_369()).is_err());
+    // A schedule that does list epoch 0 must list the pinned version there.
+    let mut wrong = schedule.clone();
+    wrong.push(ScheduledFork { epoch: 0, ..wrong[0] });
+    assert!(check_pins(&genesis, &wrong, &pins_369()).is_err());
 }
 
 #[tokio::test]

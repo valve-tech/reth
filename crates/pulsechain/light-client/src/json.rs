@@ -113,7 +113,9 @@ pub enum PinError<E> {
 /// Checks a source's genesis and fork schedule against `pins`.
 ///
 /// Every pinned fork must be scheduled at its version and epoch. A fork the pins do not have may
-/// appear only at `FAR_FUTURE_EPOCH`, as Deneb and Electra do on `PulseChain` today.
+/// appear only at `FAR_FUTURE_EPOCH`, as Deneb and Electra do on `PulseChain` today. A schedule may
+/// leave out the genesis fork at epoch 0, as Checkpointz does: the genesis answer carries its
+/// version, which [`check_genesis`] checks.
 pub fn check_pins<E>(
     genesis: &Genesis,
     schedule: &[ScheduledFork],
@@ -125,6 +127,9 @@ pub fn check_pins<E>(
         .filter(|f| f.epoch != u64::MAX)
         .map(|f| (f.current_version, f.epoch))
         .collect();
+    if !got.iter().any(|&(_, epoch)| epoch == 0) {
+        got.push((genesis.genesis_fork_version, 0));
+    }
     got.sort_unstable_by_key(|&(version, epoch)| (epoch, version));
     let want: Vec<([u8; 4], u64)> = pins.forks.iter().map(|f| (f.version, f.epoch)).collect();
     if got != want {
