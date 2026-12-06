@@ -2450,6 +2450,22 @@ async fn a_batch_stops_at_the_response_cap_and_ids_must_be_scalars() {
         let req = json!({"jsonrpc": "2.0", "id": id, "method": "eth_chainId"});
         assert_eq!(handle(&r.api, req.to_string().as_bytes()).await["id"], id);
     }
+    // serde_json reads a number with a fraction, an exponent or more than 64 bits as a float,
+    // which cannot echo the client's text: such an id is an invalid request, not echoed.
+    for id in ["122222222222222222222222222222222222222222222222222", "1e2", "1.5", "-1.0"] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"eth_chainId"}}"#);
+        let v = handle(&r.api, body.as_bytes()).await;
+        assert_eq!(
+            (v["id"].clone(), error(&v)),
+            (Value::Null, (-32600, "invalid request")),
+            "{id}"
+        );
+    }
+    for id in ["18446744073709551615", "-9223372036854775808"] {
+        let body = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"eth_chainId"}}"#);
+        let v = handle(&r.api, body.as_bytes()).await;
+        assert_eq!(v["id"].to_string(), id);
+    }
 }
 
 #[tokio::test]
