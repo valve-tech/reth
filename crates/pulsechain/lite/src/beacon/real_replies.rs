@@ -185,3 +185,31 @@ async fn a_string_execution_optimistic_flag_reads_as_its_bool() {
         );
     }
 }
+
+/// A source that sends `execution_optimistic` as a string may send `finalized` the same way. A
+/// block marked `"false"` is not finalized, whatever the type of the mark.
+#[tokio::test]
+async fn a_string_finalized_flag_reads_as_its_bool() {
+    let block = |flag: &str| format!("{{\"finalized\":{flag},{}", &BLOCK[1..]);
+    let root = |flag: &str| format!(r#"{{"finalized":{flag},"data":{{"root":"{ROOT}"}}}}"#);
+    for (flag, want) in [
+        ("true", Ok(ROOT)),
+        ("\"true\"", Ok(ROOT)),
+        ("false", Err(SourceError::NotFinalized)),
+        ("\"false\"", Err(SourceError::NotFinalized)),
+        ("\"no\"", Err(SourceError::Body)),
+        ("1", Err(SourceError::Body)),
+    ] {
+        let (_fake, client) = anchor(&[
+            ("/eth/v2/beacon/blocks/finalized", "200 OK", &block(flag)),
+            ("/eth/v1/beacon/blocks/finalized/root", "200 OK", &root(flag)),
+        ])
+        .await;
+        let got = client
+            .finalized_block()
+            .await
+            .map(|v| parse_beacon_block(&v, ROOT, &schedule()).unwrap().block.beacon_root);
+        assert_eq!(got, want, "blocks/finalized {flag}");
+        assert_eq!(client.block_root("finalized").await, want, "blocks/finalized/root {flag}");
+    }
+}
