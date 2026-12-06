@@ -1840,6 +1840,8 @@ mod tests {
             LOG_BLOCKS_TOO_MANY,
             INVALID_BLOCK_RANGE,
             RANGE_PAST_HEAD,
+            BLOB_FEE_WITHOUT_HASHES,
+            MISSING_BLOB_HASHES,
             TOO_MANY_TOPICS,
             TOO_MANY_FILTER_VALUES,
             TX_TYPE_NOT_SUPPORTED,

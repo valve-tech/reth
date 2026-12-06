@@ -136,6 +136,10 @@ pub const LOG_BLOCKS_TOO_MANY: &str = "query needs the receipts of more than 32 
 pub const INVALID_BLOCK_RANGE: &str = "invalid block range params";
 /// geth's text for an `eth_getLogs` whose `toBlock` is above the head.
 pub const RANGE_PAST_HEAD: &str = "block range extends beyond current head block";
+/// geth's text for an `eth_call` or `eth_estimateGas` with `maxFeePerBlobGas` and no blob hashes.
+pub const BLOB_FEE_WITHOUT_HASHES: &str = "maxFeePerBlobGas specified without blobVersionedHashes";
+/// geth's text for an `eth_call` or `eth_estimateGas` with an empty `blobVersionedHashes`.
+pub const MISSING_BLOB_HASHES: &str = "blob transaction missing blob hashes";
 /// geth's text for an `eth_getLogs` filter with more than [`MAX_LOG_TOPICS`] topic positions.
 pub const TOO_MANY_TOPICS: &str = "exceed max topics";
 /// The prefix of the text for raw transaction bytes that do not decode:
@@ -2065,7 +2069,16 @@ fn warm_key(method: &str, p: &Value) -> (B256, usize) {
 /// list is modelled (the call runs as an EIP-2930 or EIP-1559 transaction); blobs and
 /// authorizations are not: the chain schedules neither Cancun nor Prague.
 fn check_call_fields(req: &TransactionRequest, chain_id: u64) -> Result<(), RpcError> {
-    if req.blob_versioned_hashes.as_ref().is_some_and(|h| !h.is_empty()) || req.sidecar.is_some() {
+    // As geth's `checkBlobFeeCap`, before any other check.
+    let hashes = req.blob_versioned_hashes.as_ref();
+    if req.max_fee_per_blob_gas.is_some() && hashes.is_none_or(Vec::is_empty) {
+        return Err(RpcError::other(BLOB_FEE_WITHOUT_HASHES));
+    }
+    // geth's state transition refuses an empty list (`ErrMissingBlobHashes`).
+    if hashes.is_some_and(Vec::is_empty) {
+        return Err(RpcError::other(MISSING_BLOB_HASHES));
+    }
+    if hashes.is_some() || req.sidecar.is_some() {
         return Err(RpcError::params("blob transactions are not supported by the lite node"));
     }
     if req.authorization_list.as_ref().is_some_and(|l| !l.is_empty()) {

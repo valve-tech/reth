@@ -220,6 +220,10 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   * `not available in lite node: outside the recent block window`: a state read or
     `eth_feeHistory` names a block above the head or a hash the node does not hold, or an
     `eth_getLogs` names a `blockHash` the node does not hold.
+  * `maxFeePerBlobGas specified without blobVersionedHashes`: an `eth_call` or
+    `eth_estimateGas` with a blob fee and no blob hashes, as geth answers it before any other
+    check. `blob transaction missing blob hashes`: one with an empty `blobVersionedHashes`.
+    geth wraps that text with the gas of the run (`err: ... (supplied gas N)`); the node does not.
   * `exceed max topics` and `exceed max addresses or topics per search position`: an
     `eth_getLogs` filter with more than 4 topic positions, or more than 1000 addresses or
     alternatives at one position, as geth answers them.
