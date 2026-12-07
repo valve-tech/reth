@@ -6,6 +6,9 @@ state on demand over `snap/1` and answers a fixed JSON-RPC method list on loopba
 state, code, bodies and receipts against the roots of that head (Merkle proofs, code hashes, body
 and receipt roots). It cannot verify the head itself: read the [trust model](#trust-model).
 
+For each mode, what the node proves, what it trusts, and what a hostile source can do, read
+[TRUST-MODEL.md](TRUST-MODEL.md).
+
 ```
 install -d -m 700 /etc/reth-lite
 install -m 600 /dev/null /etc/reth-lite/beacon-urls
