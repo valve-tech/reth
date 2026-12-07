@@ -125,7 +125,8 @@ names for one provider.
 
 With `--head.confirm=peer`, a static peer must also hold the head's block hash as its canonical
 block at that number. A static peer that holds a different block vetoes the head. Any one veto
-wins (`src/beacon.rs:890`). A peer that does not answer leaves the head unconfirmed, and the node
+wins (`src/beacon.rs:890`). This fails closed on purpose: a bad static peer can stall the
+node, but it cannot make the node follow a wrong head. A peer that does not answer leaves the head unconfirmed, and the node
 asks again.
 
 ### Per-source chain check
@@ -368,8 +369,9 @@ and it never falls back from sync-committee mode to quorum mode.
   node trusts the chain's validators (sync-committee mode) or your beacon providers (quorum mode)
   for that.
 * **The checkpoint ages out.** A pin or a saved store older than 30 days is refused. The 369 pin
-  is at slot 11169568, read on 2026-11-24. A release with that pin cannot start a new
-  sync-committee node without `--checkpoint` after about 2026-12-24.
+  is at slot 11289376, read on 2026-12-07. A release with that pin cannot start a new
+  sync-committee node without `--checkpoint` after about 2027-01-06, so each release needs a
+  fresh pin.
 * **Chain 943 has no pin.** Sync-committee mode there bootstraps from the anchor's root unless
   you give `--checkpoint`.
 * **Light-client data is scarce.** Sync-committee mode needs lighthouse-pulse with
@@ -393,8 +395,10 @@ The code does not settle these.
    depends on it. It is open whether a source with the right genesis but a wrong fork schedule can
    cause harm there.
 2. **Unchecked sources count at once.** In quorum mode a source whose genesis could not be read
-   counts toward the quorum until its check answers. It is open whether such a source should wait
-   for its check before it votes.
+   counts toward the quorum until its check answers. This is a choice, made 2026-12-07: one
+   timeout at start must not silence a source for good, and some providers do not serve
+   `/eth/v1/beacon/genesis`. With the majority quorum, one such source cannot choose a head
+   alone.
 3. **Wrong-chain sources in finality checks.** After the node withdraws a wrong-chain source's
    head reports, `beacons_finalized` and `anchor_confirmed` still ask every source
    (`src/beacon.rs:2043`, `src/beacon.rs:2211`). A wrong-chain block cannot match a held hash, so
