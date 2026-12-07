@@ -723,7 +723,7 @@ pub(crate) mod tests {
 
     /// The real 369 period: slot 11167808 is in period 1363.
     const REAL_PERIOD_UPDATES: &str =
-        "/eth/v1/beacon/light_client/updates?start_period=1378&count=1";
+        "/eth/v1/beacon/light_client/updates?start_period=1363&count=1";
 
     /// A beacon source with the 369 pins and, when `light_client`, the real 369 bootstrap and an
     /// `updates` answer for its period.
@@ -999,7 +999,7 @@ pub(crate) mod tests {
 
     /// The 369 pin's period: slot 11289376 is in period 1378.
     const PIN_PERIOD_UPDATES: &str =
-        "/eth/v1/beacon/light_client/updates?start_period=1363&count=1";
+        "/eth/v1/beacon/light_client/updates?start_period=1378&count=1";
 
     /// The 369 pin is the root of a real header, and its slot is that header's slot. The
     /// header fields are the ones the pin's comment in the network table names.
