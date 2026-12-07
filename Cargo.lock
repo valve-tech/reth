@@ -10603,6 +10603,7 @@ dependencies = [
  "reth-chainspec",
  "reth-cli-util",
  "reth-discv4",
+ "reth-dns-discovery",
  "reth-eth-wire",
  "reth-eth-wire-types",
  "reth-evm",

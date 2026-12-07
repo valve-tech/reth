@@ -760,6 +760,9 @@ impl LiteNetwork {
             .listener_port(0)
             .peer_config(peers_config)
             .add_rlpx_sub_protocol(snap.clone());
+        // reth's DNS discovery reads the system resolver config at start, and its error stops the
+        // node. hickory cannot parse a scoped nameserver such as `fe80::1%en0`, so run without it.
+        let dns = opts.dns && dns_resolver_usable();
         if opts.discovery {
             let boot = opts.bootnodes.unwrap_or_else(|| {
                 if mainnet {
@@ -774,14 +777,14 @@ impl LiteNetwork {
                 d.lookup_interval(every).ping_interval(every);
                 builder = builder.discovery(d);
             }
-            if !opts.dns {
+            if !dns {
                 builder = builder.disable_dns_discovery();
             }
         } else {
             builder = builder.disable_discovery();
         }
         let mut net_cfg = builder.build_with_noop_provider(chain);
-        if opts.discovery && opts.dns {
+        if opts.discovery && dns {
             let link = if mainnet {
                 spec::PULSECHAIN_DNS_NETWORK
             } else {
@@ -964,6 +967,17 @@ impl Transport for LiteNetwork {
             .map_err(|_| TransportError::Disconnected)?
             .map_err(|_| TransportError::Disconnected)?;
         Ok(reply.0.into_iter().next())
+    }
+}
+
+/// Whether reth can build its DNS resolver from the system config. Logs why when it cannot.
+fn dns_resolver_usable() -> bool {
+    match reth_dns_discovery::DnsResolver::from_system_conf() {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "cannot read the system DNS config; DNS discovery is off, discv4 still finds peers");
+            false
+        }
     }
 }
 

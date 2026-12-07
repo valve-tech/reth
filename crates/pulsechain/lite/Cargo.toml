@@ -30,6 +30,7 @@ reth-evm = { workspace = true, features = ["std"] }
 reth-evm-ethereum = { workspace = true, features = ["std"] }
 reth-eth-wire.workspace = true
 reth-libmdbx.workspace = true
+reth-dns-discovery.workspace = true
 reth-network = { workspace = true }
 reth-network-api.workspace = true
 reth-tasks = { workspace = true, features = ["rayon"] }
