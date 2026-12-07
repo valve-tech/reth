@@ -723,7 +723,7 @@ pub(crate) mod tests {
 
     /// The real 369 period: slot 11167808 is in period 1363.
     const REAL_PERIOD_UPDATES: &str =
-        "/eth/v1/beacon/light_client/updates?start_period=1363&count=1";
+        "/eth/v1/beacon/light_client/updates?start_period=1378&count=1";
 
     /// A beacon source with the 369 pins and, when `light_client`, the real 369 bootstrap and an
     /// `updates` answer for its period.
@@ -997,7 +997,7 @@ pub(crate) mod tests {
         assert!(matches!(err, SyncCommitteeStartError::NotServed { endpoint: UPDATES_PATH, .. }));
     }
 
-    /// The 369 pin's period: slot 11169568 is in period 1363.
+    /// The 369 pin's period: slot 11289376 is in period 1378.
     const PIN_PERIOD_UPDATES: &str =
         "/eth/v1/beacon/light_client/updates?start_period=1363&count=1";
 
@@ -1008,16 +1008,16 @@ pub(crate) mod tests {
         let network = reth_pulsechain_forks::network::pulsechain_network(369).unwrap();
         let pin = network.checkpoint.expect("369 has a pin");
         let header = BeaconBlockHeader {
-            slot: 11_169_568,
-            proposer_index: 103_648,
+            slot: 11_289_376,
+            proposer_index: 34_735,
             parent_root: alloy_primitives::b256!(
-                "0x8329ddc434cb2e3ce1beeecc1251a76713e401c453efa04ec1d5041b9cb85084"
+                "0x9c1a7a7956b022c26aa71912e04bf2e1f3937504ba604856e54d6fc4d41398ef"
             ),
             state_root: alloy_primitives::b256!(
-                "0x5c684f074e872f3391433d3efa59d20f613a0c6ccaed00e3840e195912d06268"
+                "0xa08830a9460279cfaf9c508eec55cc13504d647bb28096b68c4f7fa238a28394"
             ),
             body_root: alloy_primitives::b256!(
-                "0xc4b0e67b796e842b410ae3869524e01f8151a7971f698c8b5b43f5e9fe86062b"
+                "0x32cc9a7870d0bbdbd64bc997b5fd668bbca624ff834ac1dd2697e15412cfbe02"
             ),
         };
         assert_eq!(header.hash_tree_root(), pin.root);

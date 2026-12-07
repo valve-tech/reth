@@ -106,11 +106,11 @@ mod tests {
         // The 369 pin's execution block, as a public RPC gives it.
         let pin = pulsechain_network(369).unwrap().checkpoint;
         let execution = shipped_bootstrap(pin.unwrap().root, Preset::PULSECHAIN).unwrap().header;
-        assert_eq!(execution.execution.block_number, 28_135_111);
+        assert_eq!(execution.execution.block_number, 28_250_196);
         assert_eq!(
             execution.execution.block_hash,
             alloy_primitives::b256!(
-                "0x3d5b305b855dea5b1c3297d45cbe6b3f22bbbf6c858411d796cc78a52accd2a8"
+                "0xecbcf1038e372061316aa64215fbd37dca7cdc9208339884ca0b1e671d2df237"
             )
         );
         assert!(shipped_bootstrap(B256::repeat_byte(7), Preset::PULSECHAIN).is_none());

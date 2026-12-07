@@ -149,21 +149,20 @@ pub const PULSECHAIN_NETWORKS: [PulsechainNetwork; 2] = [
                 },
             ],
         },
-        // Read from `https://checkpoint.pulsechain.com` (Checkpointz v0.24.0) on 2026-11-24:
-        // `/eth/v1/beacon/blocks/finalized/root` and `states/finalized/finality_checkpoints`
-        // (epoch 349049) gave this root. It does not serve `headers`, so the root was hashed
-        // again from the header: slot, proposer and parent and state roots from
-        // `/eth/v2/beacon/blocks/{root}`, and the body root from `latest_block_header` in the
-        // SSZ of `/eth/v2/debug/beacon/states/finalized` (slot 11169568). That state hashes to
-        // the block's state root, and `light-client/checkpoints/369.json` is the bootstrap built
-        // from it (execution block 28135111, whose hash a public RPC gives too). A second,
-        // independent node, `https://rpc-pulsechain.g4mm4.io/beacon-api` (Lighthouse-Pulse
-        // v2.5.1), answers `headers/{root}` with `finalized: true`, `canonical: true` and the
-        // same header fields (checked 2026-11-24).
+        // Read from `https://checkpoint.pulsechain.com` on 2026-12-07 with
+        // `lite/scripts/checkpoint-root.sh`: the finalized root (epoch 352793), its block, and
+        // the SSZ of `/eth/v2/debug/beacon/states/finalized` (slot 11289376). Checkpointz does
+        // not serve `headers`, so the script hashed the root again from the header, with the
+        // body root from the state's `latest_block_header`. That state hashes to the block's
+        // state root, and `light-client/checkpoints/369.json` is the bootstrap built from it
+        // (execution block 28250196, whose hash `https://rpc.pulsechain.com` gives too). A
+        // second, independent node (a Lighthouse-Pulse v2.5.1 node of the valve fleet) answers
+        // `headers/{root}` with `finalized: true`, `canonical: true` and the same header fields.
+        // The 2026-11-24 check node, `rpc-pulsechain.g4mm4.io`, did not answer on 2026-12-07.
         checkpoint: Some(BeaconCheckpoint {
-            root: b256!("0xf82e4b1502b64aab652df724decfba3bc200a7a0548556c36af0c0a7977e19cd"),
-            slot: 11_169_568,
-            taken: "2026-11-24",
+            root: b256!("0xd56cd600cf65c69a25b02e9e8a3ea35a255af3c48e6b60ea029646a3946a4fa7"),
+            slot: 11_289_376,
+            taken: "2026-12-07",
         }),
     },
     PulsechainNetwork {
