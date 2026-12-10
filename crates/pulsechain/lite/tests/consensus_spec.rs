@@ -255,15 +255,18 @@ fn case_beacon(config: &Value, genesis_validators_root: B256) -> Result<Pulsecha
             .ok_or_else(|| Outcome::Fail(format!("bad {version_key}")))?;
         Ok(BeaconForkActivation { fork, version, epoch })
     };
+    let forks = vec![
+        fork(BeaconFork::Phase0, "GENESIS", 0)?,
+        fork(BeaconFork::Altair, "ALTAIR", 1)?,
+        fork(BeaconFork::Bellatrix, "BELLATRIX", 2)?,
+        fork(BeaconFork::Capella, "CAPELLA", 3)?,
+    ];
     Ok(PulsechainBeacon {
         genesis_validators_root,
         genesis_time: 0,
-        forks: [
-            fork(BeaconFork::Phase0, "GENESIS", 0)?,
-            fork(BeaconFork::Altair, "ALTAIR", 1)?,
-            fork(BeaconFork::Bellatrix, "BELLATRIX", 2)?,
-            fork(BeaconFork::Capella, "CAPELLA", 3)?,
-        ],
+        seconds_per_slot: number(config, "SECONDS_PER_SLOT").map_err(Outcome::Fail)?,
+        // The schedule lives for the life of the test process; a case builds one per run.
+        forks: Box::leak(forks.into_boxed_slice()),
     })
 }
 
@@ -415,6 +418,10 @@ fn state_schema(fork: BeaconFork, preset: Preset) -> Option<Container> {
             Container::new(bellatrix)
         }
         BeaconFork::Capella => capella,
+        // No vector directory names a fork after Capella (see `fork_of_dir`), so none reaches here.
+        BeaconFork::Deneb | BeaconFork::Electra | BeaconFork::Fulu | BeaconFork::Gloas => {
+            return None
+        }
     })
 }
 

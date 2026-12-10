@@ -1250,9 +1250,8 @@ pub fn fork_digest(version: [u8; 4], genesis_validators_root: B256) -> [u8; 4] {
 /// Returns the fork in `beacon`'s pinned schedule whose fork digest is `digest`.
 ///
 /// The spec vectors name the fork of some data with this digest. A digest of a fork the schedule
-/// does not have is refused. Test-only: it ignores Fulu's blob parameters, and the node reads the
-/// fork from a source's `version` name.
-#[cfg(test)]
+/// does not have is refused. It ignores Fulu's blob parameters, and the node reads the fork from a
+/// source's `version` name instead. The spec-vector tests of reth-lite use it.
 pub fn fork_of_digest(
     beacon: &PulsechainBeacon,
     digest: [u8; 4],
