@@ -1457,7 +1457,6 @@ mod invariants {
     }
 }
 
-
 /// A mainnet block after Osaka (and BPO2), recorded from a public endpoint by
 /// `scripts/record-call-fixture.py`: the block, two `eth_call`s with their results, and the
 /// proofs and code of every account and slot the calls touch.
