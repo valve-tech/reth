@@ -16,7 +16,7 @@ use std::{collections::HashMap, fmt};
 
 use alloy_eips::eip7892::BlobScheduleBlobParams;
 use futures_util::StreamExt;
-use reth_chainspec::{ChainSpec, ForkCondition, ForkId, Hardforks};
+use reth_chainspec::{ChainSpec, ForkCondition, ForkId, Hardfork, Hardforks};
 use reth_network::{events::PeerEvent, NetworkEvent, NetworkEventListenerProvider};
 use reth_network_peers::PeerId;
 use reth_primitives_traits::AlloyBlockHeader;
@@ -43,6 +43,16 @@ pub enum ForkScheduleError {
         fork: &'static str,
         /// The activation the spec gives it.
         activation: ForkCondition,
+    },
+    /// The network configures a fork that the spec does not activate, so the node would run
+    /// without it.
+    MissingFork {
+        /// The chain ID.
+        chain_id: u64,
+        /// The fork name.
+        fork: &'static str,
+        /// The activation the network uses.
+        expected: ForkCondition,
     },
     /// The spec activates a known fork at another point than the network does.
     MovedFork {
@@ -74,6 +84,11 @@ impl fmt::Display for ForkScheduleError {
                 f,
                 "chain {chain_id}: the chain spec schedules {fork} at {activation:?}, but \
                  PulseChain does not configure {fork} and this binary does not implement it"
+            ),
+            Self::MissingFork { chain_id, fork, expected } => write!(
+                f,
+                "chain {chain_id}: the chain spec does not activate {fork}, but PulseChain \
+                 activates it at {expected:?}"
             ),
             Self::MovedFork { chain_id, fork, expected, found } => write!(
                 f,
@@ -109,10 +124,7 @@ fn check_against(spec: &ChainSpec, network: &PulsechainNetwork) -> Result<(), Fo
     let configured = (network.hardforks)();
     for (fork, found) in spec.forks_iter() {
         let name = fork.name();
-        let expected = configured
-            .forks_iter()
-            .find_map(|(known, condition)| (known.name() == name).then_some(condition));
-        match expected {
+        match activation_named(configured.forks_iter(), name) {
             None => {
                 return Err(ForkScheduleError::UnconfiguredFork {
                     chain_id,
@@ -127,11 +139,28 @@ fn check_against(spec: &ChainSpec, network: &PulsechainNetwork) -> Result<(), Fo
         }
     }
 
+    // A fork the spec lacks reads as `Never`, which differs from every configured fork.
+    for (fork, expected) in configured.forks_iter() {
+        let name = fork.name();
+        if activation_named(spec.forks_iter(), name).unwrap_or(ForkCondition::Never) != expected {
+            return Err(ForkScheduleError::MissingFork { chain_id, fork: name, expected });
+        }
+    }
+
     if spec.blob_params != BlobScheduleBlobParams::default() {
         return Err(ForkScheduleError::BlobSchedule { chain_id });
     }
 
     Ok(())
+}
+
+/// Returns the activation the schedule gives the fork called `name`, or `None` if it has no
+/// such fork.
+fn activation_named<'a>(
+    mut forks: impl Iterator<Item = (&'a dyn Hardfork, ForkCondition)>,
+    name: &str,
+) -> Option<ForkCondition> {
+    forks.find_map(|(known, condition)| (known.name() == name).then_some(condition))
 }
 
 /// Returns the `next` value of a peer's fork ID if this binary's schedule has no fork there.
@@ -545,5 +574,30 @@ mod tests {
         assert!(!is_plausible_next_fork(u64::MAX, number, timestamp));
         assert!(!is_plausible_next_fork(number - 1, number, timestamp), "a past block");
         assert!(!is_plausible_next_fork(number + BLOCK_HORIZON + 1, number, timestamp));
+    }
+
+    /// A spec that leaves out a fork the network configures is refused, not run with it missing.
+    #[test]
+    fn rejects_a_missing_fork() {
+        let mut spec = pulsechain();
+        spec.hardforks.remove(&EthereumHardfork::Shanghai);
+        let err = check_fork_schedule(&spec).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "chain 369: the chain spec does not activate Shanghai, but PulseChain activates it at \
+             Timestamp(1683786515)"
+        );
+    }
+
+    #[test]
+    fn rejects_a_missing_fork_on_testnet() {
+        let mut spec = (**PULSECHAIN_TESTNET_V4).clone();
+        spec.hardforks.remove(&EthereumHardfork::London);
+        let err = check_fork_schedule(&spec).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "chain 943: the chain spec does not activate London, but PulseChain activates it at \
+             Block(12965000)"
+        );
     }
 }
