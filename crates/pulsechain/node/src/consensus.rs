@@ -13,9 +13,10 @@
 //! when validating headers for pre-PrimordialPulse blocks.
 //!
 //! On a known `PulseChain` network, a pre-fork header goes to a second
-//! [`EthBeaconConsensus`] built over [`EthereumReplaySpec`]. That spec answers Shanghai by
-//! Ethereum's timestamp, so every check after the withdrawals rule still runs. This keeps
-//! the upstream `EthBeaconConsensus` unpatched.
+//! [`EthBeaconConsensus`] built over [`EthereumReplaySpec`]. That spec answers Paris and
+//! Shanghai by Ethereum's schedule, so the proof-of-stake checks apply from Ethereum's Merge
+//! block and every check after the withdrawals rule still runs. This keeps the upstream
+//! `EthBeaconConsensus` unpatched.
 
 use core::fmt::Display;
 use std::{fmt, sync::Arc};
@@ -41,7 +42,7 @@ use reth_primitives_traits::{
 
 use reth_node_builder::node::{FullNodeTypes, NodeTypes};
 use reth_pulsechain_forks::hardfork::{
-    ETH_MAINNET_SHANGHAI_TIMESTAMP, PRIMORDIAL_PULSE_MAINNET_BLOCK,
+    ETH_MAINNET_MERGE_BLOCK, ETH_MAINNET_SHANGHAI_TIMESTAMP, PRIMORDIAL_PULSE_MAINNET_BLOCK,
 };
 
 use crate::spec::PulsechainChainSpec;
@@ -223,17 +224,25 @@ where
 // EthereumReplaySpec — the chain spec view for pre-fork headers
 // ---------------------------------------------------------------------------
 
-/// A [`PulsechainChainSpec`] that answers Shanghai by Ethereum's timestamp.
+/// A [`PulsechainChainSpec`] that answers Paris and Shanghai by Ethereum's own schedule.
 ///
-/// Every method delegates to the wrapped spec, except
-/// [`EthereumHardforks::is_shanghai_active_at_timestamp`]. [`PulsechainConsensus`] uses it
-/// only for headers below the `PrimordialPulse` block, which are Ethereum blocks.
+/// Every other method delegates to the wrapped spec. [`PulsechainConsensus`] uses it only for
+/// headers below the `PrimordialPulse` block, which are Ethereum blocks. Paris is the Ethereum
+/// Merge block, not `PulseChain`'s later Paris, so those headers take the post-merge checks.
+/// Erigon treats them as proof-of-stake headers, and `evm.rs` runs them under the merge rules.
+///
+/// Paris is a block condition here, not the terminal total difficulty form. The consensus check
+/// reads only the block number, and the `PulseChain` total difficulty does not apply to Ethereum
+/// blocks.
 #[derive(Debug, Clone)]
 pub struct EthereumReplaySpec(Arc<PulsechainChainSpec>);
 
 impl EthereumHardforks for EthereumReplaySpec {
     fn ethereum_fork_activation(&self, fork: EthereumHardfork) -> ForkCondition {
-        self.0.ethereum_fork_activation(fork)
+        match fork {
+            EthereumHardfork::Paris => ForkCondition::Block(ETH_MAINNET_MERGE_BLOCK),
+            _ => self.0.ethereum_fork_activation(fork),
+        }
     }
 
     fn is_shanghai_active_at_timestamp(&self, timestamp: u64) -> bool {
@@ -524,5 +533,148 @@ mod tests {
             Some(0),
         );
         HeaderValidator::validate_header(&consensus, &h).unwrap();
+    }
+
+    /// The networks the fixtures in `testdata/headers` cover.
+    const FIXTURE_NETWORKS: [u64; 2] = [369, 943];
+
+    /// Returns the consensus for a `PulseChain` network, by chain ID.
+    fn consensus_on(chain_id: u64) -> PulsechainConsensus {
+        match chain_id {
+            369 => mainnet_consensus(),
+            943 => consensus_for(reth_pulsechain_forks::chainspec::PULSECHAIN_TESTNET_V4.clone()),
+            other => panic!("no consensus for chain {other}"),
+        }
+    }
+
+    /// Returns a real header from `testdata/headers`, checked against the hash the RPC returned.
+    ///
+    /// The fixtures are `eth_getBlockByNumber` results, so decoding must reproduce the RPC hash.
+    fn fixture_header(chain_id: u64, number: u64) -> SealedHeader {
+        let json = match (chain_id, number) {
+            (369, 15_537_393) => include_str!("../testdata/headers/369/15537393.json"),
+            (369, 15_537_394) => include_str!("../testdata/headers/369/15537394.json"),
+            (369, 16_000_000) => include_str!("../testdata/headers/369/16000000.json"),
+            (369, 17_232_999) => include_str!("../testdata/headers/369/17232999.json"),
+            (369, 17_233_000) => include_str!("../testdata/headers/369/17233000.json"),
+            (369, 17_233_001) => include_str!("../testdata/headers/369/17233001.json"),
+            (943, 15_537_393) => include_str!("../testdata/headers/943/15537393.json"),
+            (943, 15_537_394) => include_str!("../testdata/headers/943/15537394.json"),
+            (943, 16_000_000) => include_str!("../testdata/headers/943/16000000.json"),
+            (943, 16_492_699) => include_str!("../testdata/headers/943/16492699.json"),
+            (943, 16_492_700) => include_str!("../testdata/headers/943/16492700.json"),
+            (943, 16_492_701) => include_str!("../testdata/headers/943/16492701.json"),
+            other => panic!("no fixture for chain and block {other:?}"),
+        };
+        let value: serde_json::Value = serde_json::from_str(json).unwrap();
+        let header: Header = serde_json::from_value(value.clone()).unwrap();
+        let sealed = SealedHeader::seal_slow(header);
+        let rpc_hash: B256 = value["hash"].as_str().unwrap().parse().unwrap();
+        assert_eq!(sealed.hash(), rpc_hash, "fixture {chain_id}/{number} decodes to another hash");
+        sealed
+    }
+
+    /// Returns a copy of `header` with one field changed, resealed.
+    fn edited(header: &SealedHeader, edit: impl FnOnce(&mut Header)) -> SealedHeader {
+        let mut inner = header.header().clone();
+        edit(&mut inner);
+        SealedHeader::seal_slow(inner)
+    }
+
+    /// Pre-fork headers on 369 and 943 are Ethereum's headers, so the fixtures match across both.
+    #[test]
+    fn fixture_pre_fork_headers_are_the_same_ethereum_blocks() {
+        for number in [15_537_393, 15_537_394, 16_000_000] {
+            assert_eq!(
+                fixture_header(369, number).hash(),
+                fixture_header(943, number).hash(),
+                "block {number}"
+            );
+        }
+    }
+
+    /// Real headers from both networks pass, across the merge, the fork, and the first
+    /// `PulseChain` blocks.
+    #[test]
+    fn real_headers_validate_across_the_merge_and_the_fork() {
+        let cases = [
+            (369, [15_537_393, 15_537_394, 16_000_000, 17_232_999, 17_233_000, 17_233_001]),
+            (943, [15_537_393, 15_537_394, 16_000_000, 16_492_699, 16_492_700, 16_492_701]),
+        ];
+        for (chain_id, numbers) in cases {
+            let consensus = consensus_on(chain_id);
+            for number in numbers {
+                HeaderValidator::validate_header(&consensus, &fixture_header(chain_id, number))
+                    .unwrap_or_else(|err| panic!("chain {chain_id} block {number}: {err}"));
+            }
+        }
+    }
+
+    /// A pre-fork header after Ethereum's Merge is post-merge, so nonzero difficulty is invalid.
+    #[test]
+    fn pre_fork_header_after_the_merge_rejects_nonzero_difficulty() {
+        for chain_id in FIXTURE_NETWORKS {
+            let header = edited(&fixture_header(chain_id, 16_000_000), |h| {
+                h.difficulty = U256::ONE;
+            });
+            assert!(
+                matches!(
+                    HeaderValidator::validate_header(&consensus_on(chain_id), &header),
+                    Err(ConsensusError::TheMergeDifficultyIsNotZero)
+                ),
+                "chain {chain_id}: block 16,000,000 with nonzero difficulty must be rejected",
+            );
+        }
+    }
+
+    /// A pre-fork header after Ethereum's Merge must have a zero nonce.
+    #[test]
+    fn pre_fork_header_after_the_merge_rejects_nonzero_nonce() {
+        for chain_id in FIXTURE_NETWORKS {
+            let header = edited(&fixture_header(chain_id, 16_000_000), |h| {
+                h.nonce = alloy_primitives::B64::with_last_byte(1);
+            });
+            assert!(
+                matches!(
+                    HeaderValidator::validate_header(&consensus_on(chain_id), &header),
+                    Err(ConsensusError::TheMergeNonceIsNotZero)
+                ),
+                "chain {chain_id}: block 16,000,000 with nonzero nonce must be rejected",
+            );
+        }
+    }
+
+    /// A pre-fork header after Ethereum's Merge must have an empty ommers hash.
+    #[test]
+    fn pre_fork_header_after_the_merge_rejects_ommers() {
+        for chain_id in FIXTURE_NETWORKS {
+            let header = edited(&fixture_header(chain_id, 16_000_000), |h| {
+                h.ommers_hash = B256::repeat_byte(0x11);
+            });
+            assert!(
+                matches!(
+                    HeaderValidator::validate_header(&consensus_on(chain_id), &header),
+                    Err(ConsensusError::TheMergeOmmerRootIsNotEmpty)
+                ),
+                "chain {chain_id}: block 16,000,000 with ommers must be rejected",
+            );
+        }
+    }
+
+    /// The Merge block itself is the first post-merge header, so its difficulty must be zero.
+    #[test]
+    fn merge_block_rejects_nonzero_difficulty() {
+        for chain_id in FIXTURE_NETWORKS {
+            let header = edited(&fixture_header(chain_id, 15_537_394), |h| {
+                h.difficulty = U256::ONE;
+            });
+            assert!(
+                matches!(
+                    HeaderValidator::validate_header(&consensus_on(chain_id), &header),
+                    Err(ConsensusError::TheMergeDifficultyIsNotZero)
+                ),
+                "chain {chain_id}: the Merge block with nonzero difficulty must be rejected",
+            );
+        }
     }
 }
