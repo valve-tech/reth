@@ -161,8 +161,8 @@ them from JSON, with the same size limits as other beacon answers.
 
 The first committee needs a trusted root. Each chain in the network table
 (`crates/pulsechain/hardforks/src/network.rs`) can pin a checkpoint: a finalized beacon block
-root, its slot and the date it was read. The 369 pin is slot 11289376, read from Checkpointz on
-2026-12-07. The comment next to it says how the root was checked. 943 has no pin: no 943 beacon
+root, its slot and the date it was read. The 369 pin is slot 11326080, read from Checkpointz on
+2026-12-12. The comment next to it says how the root was checked. 943 has no pin: no 943 beacon
 source was reachable.
 
 * **Order.** A usable store file wins. Else `--checkpoint=<root>` wins over the pin. Else the pin.

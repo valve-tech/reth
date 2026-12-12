@@ -163,20 +163,20 @@ pub const PULSECHAIN_NETWORKS: [PulsechainNetwork; 2] = [
                 },
             ],
         },
-        // Read from `https://checkpoint.pulsechain.com` on 2026-12-07 with
-        // `lite/scripts/checkpoint-root.sh`: the finalized root (epoch 352793), its block, and
-        // the SSZ of `/eth/v2/debug/beacon/states/finalized` (slot 11289376). Checkpointz does
+        // Read from `https://checkpoint.pulsechain.com` on 2026-12-12 with
+        // `lite/scripts/checkpoint-root.sh`: the finalized root (epoch 353940), its block, and
+        // the SSZ of `/eth/v2/debug/beacon/states/finalized` (slot 11326080). Checkpointz does
         // not serve `headers`, so the script hashed the root again from the header, with the
         // body root from the state's `latest_block_header`. That state hashes to the block's
         // state root, and `light-client/checkpoints/369.json` is the bootstrap built from it
-        // (execution block 28250196, whose hash `https://rpc.pulsechain.com` gives too). A
-        // second, independent node (a Lighthouse-Pulse v2.5.1 node of the valve fleet) answers
-        // `headers/{root}` with `finalized: true`, `canonical: true` and the same header fields.
-        // The 2026-11-24 check node, `rpc-pulsechain.g4mm4.io`, did not answer on 2026-12-07.
+        // (execution block 28285517, whose hash `https://rpc.pulsechain.com` gives too). A
+        // second, independent beacon node, `https://pulsechain-beacon-api.publicnode.com`,
+        // answers `headers/{root}` with `finalized: true`, `canonical: true` and the same header
+        // fields.
         checkpoint: Some(BeaconCheckpoint {
-            root: b256!("0xd56cd600cf65c69a25b02e9e8a3ea35a255af3c48e6b60ea029646a3946a4fa7"),
-            slot: 11_289_376,
-            taken: "2026-12-07",
+            root: b256!("0x0d013cf92276049f4a69d203dc7f0440a455f1d90efe5b5af55c721b467b8aef"),
+            slot: 11_326_080,
+            taken: "2026-12-12",
         }),
     },
     PulsechainNetwork {

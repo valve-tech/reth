@@ -369,8 +369,8 @@ and it never falls back from sync-committee mode to quorum mode.
   node trusts the chain's validators (sync-committee mode) or your beacon providers (quorum mode)
   for that.
 * **The checkpoint ages out.** A pin or a saved store older than 30 days is refused. The 369 pin
-  is at slot 11289376, read on 2026-12-07. A release with that pin cannot start a new
-  sync-committee node without `--checkpoint` after about 2027-01-06, so each release needs a
+  is at slot 11326080, read on 2026-12-12. A release with that pin cannot start a new
+  sync-committee node without `--checkpoint` after about 2027-01-11, so each release needs a
   fresh pin.
 * **Chain 943 has no pin.** Sync-committee mode there bootstraps from the anchor's root unless
   you give `--checkpoint`.
