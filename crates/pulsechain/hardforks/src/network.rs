@@ -299,14 +299,14 @@ pub const ETHEREUM_NETWORKS: [BeaconNetwork; 2] = [
         },
         // Made by `checkpoint-root.sh -o light-client/checkpoints/1.json
         // https://mainnet.checkpoint.sigp.io https://ethereum-beacon-api.publicnode.com` on
-        // 2026-12-04: Sigma Prime's Checkpointz gave the finalized root, and publicnode called it
+        // 2026-12-12: Sigma Prime's Checkpointz gave the finalized root, and publicnode called it
         // finalized and canonical with the same header and served the bootstrap, whose header
-        // hashes to the root. `lodestar-mainnet.chainsafe.io` serves the same bootstrap, and a
-        // public RPC gives its execution block hash (block 26554900).
+        // hashes to the root. A public RPC, `https://ethereum-rpc.publicnode.com`, gives its
+        // execution block hash (block 26611459).
         checkpoint: Some(BeaconCheckpoint {
-            root: b256!("0x900aa46287a00997ec0d6369a9c16e42f69db8f6974004e41452227c28d3a205"),
-            slot: 15_795_040,
-            taken: "2026-12-04",
+            root: b256!("0x870ddc2895ba9ad77f931ff951bc8a81de0bddb3873c380380b7e67a898ab5d2"),
+            slot: 15_851_840,
+            taken: "2026-12-12",
         }),
     },
     BeaconNetwork {

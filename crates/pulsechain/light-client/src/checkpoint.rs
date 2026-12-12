@@ -169,11 +169,11 @@ mod tests {
         // The mainnet pin's execution block, as a public RPC gives it.
         let pin = beacon_network(1).unwrap().checkpoint.unwrap();
         let execution = shipped_bootstrap(pin.root, Preset::MAINNET).unwrap().header.execution;
-        assert_eq!(execution.block_number, 26_554_900);
+        assert_eq!(execution.block_number, 26_611_459);
         assert_eq!(
             execution.block_hash,
             alloy_primitives::b256!(
-                "0x00575905ca03763ac075734122a4ad496b77e73ddc3389e584dcf75d34ed2b1a"
+                "0x7f15853d2ba50a6b2169093b504c4a162091142e0ce5c42f081890daf6b11df5"
             )
         );
         assert!(shipped_bootstrap(B256::repeat_byte(7), Preset::PULSECHAIN).is_none());
