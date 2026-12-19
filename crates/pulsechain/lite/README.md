@@ -70,6 +70,8 @@ trusted peer by its id and keeps it past the inbound limit.
 | `--upstream.mode` | `fallback` with an upstream URL on 369 and 943; `only` on 1 and 11155111 | `fallback`: state comes from peers, and from the upstreams when no state peer is connected or the peers do not serve it; `only`: from the upstreams alone. Refused without an upstream URL. Receipts always come from peers |
 | `--rpc.evmtimeout` | `5s` | EVM time limit of one `eth_call` or `eth_estimateGas`; `0` sets no limit. The text and the default are as geth's `--rpc.evmtimeout` for `eth_call`. The limit on `eth_estimateGas` is reth-lite's: geth bounds an estimate by the gas cap only. It covers the EVM time of one run over the state held, not the state fetches between runs, and for `eth_estimateGas` the whole search |
 
+DNS discovery reads the system nameservers. When the system config cannot be read, for example on macOS when one nameserver has a zone such as `fe80::1%en0`, the node queries the other nameservers in `/etc/resolv.conf` and logs the skipped ones once. It never adds a nameserver of its own. With no usable nameserver, DNS discovery is off and discv4 still runs.
+
 Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same parser. Durations take the forms of pulse-reth's humantime flags, such as `--engine.state-root-task-timeout`:
 
 * A size is a whole number with an optional unit `B KB MB GB TB`, in any case, with or without a space: `512MB`, `16 MB`, `3gb`. The units are binary, so `1GB` is 2^30 bytes. No unit means bytes. Fractions and `KiB MiB GiB` are refused, and so is a size above 2^64 - 1 bytes (2^32 - 1 on a 32-bit host).

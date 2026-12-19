@@ -977,12 +977,13 @@ impl Transport for LiteNetwork {
     }
 }
 
-/// Whether reth can build its DNS resolver from the system config. Logs why when it cannot.
+/// Whether reth can build its DNS resolver from the system config or its usable nameservers.
+/// Logs why when it cannot.
 fn dns_resolver_usable() -> bool {
-    match reth_dns_discovery::DnsResolver::from_system_conf() {
+    match reth_dns_discovery::DnsResolver::from_system_conf_or_usable_nameservers() {
         Ok(_) => true,
         Err(error) => {
-            tracing::warn!(%error, "cannot read the system DNS config; DNS discovery is off, discv4 still finds peers");
+            tracing::warn!(%error, "no usable DNS nameserver; DNS discovery is off, discv4 still finds peers");
             false
         }
     }
