@@ -117,6 +117,10 @@ pub trait Transport: Send + Sync + 'static {
     }
     /// `peer` sent data that failed verification: drop and ban it at the network level.
     fn ban(&self, _peer: PeerId) {}
+    /// `peer` answered a fetch with data that verified against the head. Not the snap/1 probe:
+    /// an empty probe answer shows only that the peer speaks snap/1. No default, as for
+    /// [`Self::drop_peer`].
+    fn proven(&self, peer: PeerId);
     /// `peer` has given nothing useful for [`DROP_AFTER`](super::peers::DROP_AFTER) requests in a
     /// row: end its session so its slot can go to another peer. It is not banned and may connect
     /// again. No default: a wrapper that forgets to forward it would keep such peers forever.
@@ -810,6 +814,7 @@ fn judge<T: Transport, R>(
             if was_quiet {
                 wake.notify_waiters();
             }
+            transport.proven(peer);
             return Some(r);
         }
         Ok(Check::Bad) => {
@@ -958,6 +963,7 @@ mod tests {
         max_inflight: AtomicUsize,
         /// Per-peer delays by call number, in place of the fixed delay.
         delays: Mutex<HashMap<PeerId, Delays>>,
+        proofs: Mutex<Vec<PeerId>>,
     }
 
     /// Counts a mock request as ended also when the fetcher drops it.
@@ -983,6 +989,7 @@ mod tests {
                 inflight: AtomicUsize::new(0),
                 max_inflight: AtomicUsize::new(0),
                 delays: Mutex::default(),
+                proofs: Mutex::default(),
             })
         }
         fn add(&self, p: PeerId, delay: Duration, b: Behavior) {
@@ -1004,6 +1011,9 @@ mod tests {
         }
         fn drop_peer(&self, peer: PeerId) {
             self.dropped.lock().push(peer);
+        }
+        fn proven(&self, peer: PeerId) {
+            self.proofs.lock().push(peer);
         }
         async fn snap(
             &self,
@@ -1094,6 +1104,20 @@ mod tests {
         let Lookup::Hit(Some(a)) = st.account(&A1) else { panic!("not held") };
         assert_eq!((a.balance, a.nonce), (U256::from(100), 1));
         assert!(t.seen.lock()[&pid(1)] >= 1, "the liar was asked");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_verified_answer_is_reported_as_proof_of_state() {
+        let (w, store, root) = setup();
+        let t = Mock::new();
+        // The liar is faster, so it is asked first and its bad answer is judged before the honest
+        // one.
+        t.add(pid(1), Duration::from_millis(1), liar(w.clone()));
+        t.add(pid(2), Duration::from_millis(50), honest(w.clone()));
+        let f = fetcher(t.clone(), store.clone());
+        f.book().lock().success(pid(1), Duration::from_millis(1));
+        f.fetch_account(root, A1).await.unwrap();
+        assert_eq!(*t.proofs.lock(), vec![pid(2)]);
     }
 
     #[tokio::test(start_paused = true)]

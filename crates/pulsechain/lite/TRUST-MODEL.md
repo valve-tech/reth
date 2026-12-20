@@ -32,7 +32,7 @@ for an honest head. It can only refuse to answer, or answer slowly.
 | beacon source | one `--beacon.url`. It reports heads and serves beacon blocks. |
 | beacon quorum | the number of beacon sources that must report the same head root (`--beacon.quorum`). |
 | static peer | one `--peer`: an execution node that serves `snap/1` and can confirm heads. |
-| discovered peer | a peer that discv4 or DNS discovery found. It serves state, never confirms a head. |
+| discovered peer | a peer that discv4 or DNS discovery found. It serves state, never confirms a head. A remembered peer (README, "Remembered peers") is a discovered peer dialed again at the next start. |
 | upstream | one `--upstream.url`: a JSON-RPC node that serves `eth_getProof` and `eth_getCode`. |
 | anchor | the `--finalized.url` source. It gives the first block, and the node checks it again later. |
 | checkpoint | a trusted finalized beacon block root. It gives the first sync committee. |

@@ -47,6 +47,7 @@ impl Transport for NoNetwork {
         Vec::new()
     }
     fn drop_peer(&self, _: PeerId) {}
+    fn proven(&self, _: PeerId) {}
     async fn snap(&self, _: PeerId, _: Snap1Message) -> Result<Snap1Message, TransportError> {
         Err(TransportError::Disconnected)
     }
@@ -90,6 +91,12 @@ impl Transport for AnyNet {
         match self {
             Self::Real(n) => n.drop_peer(peer),
             Self::None(n) => n.drop_peer(peer),
+        }
+    }
+    fn proven(&self, peer: PeerId) {
+        match self {
+            Self::Real(n) => n.proven(peer),
+            Self::None(n) => n.proven(peer),
         }
     }
     async fn snap(&self, peer: PeerId, msg: Snap1Message) -> Result<Snap1Message, TransportError> {
@@ -1270,6 +1277,7 @@ mod tests {
             dns: false,
             ban_for: BAN_FOR,
             snap_probe: None,
+            known_path: None,
         };
         // B only accepts, so the two sides do not race their dials.
         let b = LiteNetwork::start_with(opts(0), rt.clone()).await.unwrap();
