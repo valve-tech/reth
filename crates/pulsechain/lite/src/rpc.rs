@@ -12,7 +12,10 @@ use crate::{
     call::{eth_call, eth_estimate_gas, CallError, CallOutcome, ExecCtx},
     chain::{HaltReason, HeaderChain, HeldBlock},
     config::{LiteConfig, OnMiss},
-    exec::{run_rounds, FetchError, Fetcher, JoinedFetch, RoundsError},
+    exec::{
+        batch_place, run_rounds, BatchShare, FetchError, Fetcher, JoinedFetch, RoundsError,
+        BATCH_SHARE,
+    },
     hot_set::{Hot, HotSet},
     metrics::{LiteMetrics, Outcome, RoundMetrics},
     net::client::{WireReceipt, MAX_CONCURRENT_FETCHES},
@@ -215,6 +218,9 @@ const MAX_BATCH: usize = 1000;
 /// Batch items answered at once. Past the EVM permits an item waits on peers, not the CPU, so more
 /// than the fetches that may run at once gains nothing.
 const BATCH_CONCURRENCY: usize = MAX_CONCURRENT_FETCHES;
+/// Reads of one block's receipts a batch runs at once. A read over a block's whole receipts or many
+/// blocks takes every place: it may hold [`MAX_LOG_BYTES`] before its answer is charged.
+const BATCH_RECEIPT_READS: usize = 4;
 /// Concurrent warm jobs.
 const MAX_WARM: usize = 64;
 /// Params memory ([`JsonCost`]) all warm jobs hold at once: each job keeps a copy until it ends.
@@ -2336,11 +2342,12 @@ async fn run_blocking<T: Send + 'static>(
     permits: &Arc<tokio::sync::Semaphore>,
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, RpcError> {
+    let place = batch_place(BatchShare::current().as_ref(), |share| &share.renders).await;
     let permit = permits.clone().acquire_owned().await.map_err(|e| render_failed(&e))?;
     // The permit moves into the task: a request that times out does not free it early.
     tokio::task::spawn_blocking(move || {
         let out = f();
-        drop(permit);
+        drop((permit, place));
         out
     })
     .await
@@ -2819,6 +2826,21 @@ impl<'a, 'b> Replies<'a, 'b> {
     }
 }
 
+/// Waits for the places in `share` that the receipts `req` reads take, if any. They are held until
+/// the result is dropped.
+async fn receipt_places(
+    share: &BatchShare,
+    req: &Value,
+) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    let places = match method_of(req) {
+        "eth_getTransactionReceipt" => 1,
+        "eth_getLogs" | "eth_getBlockReceipts" | "eth_feeHistory" => BATCH_RECEIPT_READS,
+        _ => return None,
+    };
+    // The semaphore is never closed.
+    share.receipt_reads.clone().acquire_many_owned(places as u32).await.ok()
+}
+
 /// Whether item `next` of `batch` may start while `running` items before it run. A transaction is
 /// sent alone, so it keeps its place among the items before and after it.
 fn may_start(batch: &[Value], next: usize, running: usize) -> bool {
@@ -2836,17 +2858,22 @@ async fn answer_all(
     charge: &mut ResponseCharge<'_>,
 ) -> Vec<Answer> {
     let mut replies = Replies::new(batch.len(), charge);
+    let share = BatchShare::new(BATCH_RECEIPT_READS);
     let mut running = FuturesUnordered::new();
     let mut next = 0;
     loop {
         while next < replies.end && may_start(batch, next, running.len()) {
-            let (index, req) = (next, &batch[next]);
+            let (index, req, share) = (next, &batch[next], &share);
             running.push(async move {
                 // `timeout_at` polls its future once even past the deadline.
                 if Instant::now() >= deadline {
                     return (index, timed_out(req));
                 }
-                let answer = tokio::time::timeout_at(deadline, handle_one(api, req)).await;
+                let answer = async {
+                    let _places = receipt_places(share, req).await;
+                    BATCH_SHARE.scope(share.clone(), handle_one(api, req)).await
+                };
+                let answer = tokio::time::timeout_at(deadline, answer).await;
                 (index, answer.unwrap_or_else(|_| timed_out(req)))
             });
             next += 1;

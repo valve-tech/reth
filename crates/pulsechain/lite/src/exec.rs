@@ -13,6 +13,7 @@ use alloy_primitives::{map::B256Map, Address, B256};
 use async_trait::async_trait;
 use futures::{future::WeakShared, FutureExt};
 use std::sync::Arc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Why fetching state failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -52,7 +53,7 @@ pub struct JoinedFetch {
 }
 
 /// One state fetch: its root, misses, and owners (sorted, so equal maps give equal keys).
-type FlightKey = (B256, Vec<MissKey>, Vec<(B256, Address)>);
+type FlightKey = (B256, Arc<[MissKey]>, Arc<[(B256, Address)]>);
 type FetchFuture = futures::future::BoxFuture<'static, Result<(), FetchError>>;
 /// The fetches in flight. Held weakly: a fetch every caller has left is dropped with them.
 type FlightMap = std::collections::HashMap<FlightKey, WeakShared<FetchFuture>>;
@@ -100,12 +101,13 @@ impl Fetcher for JoinedFetch {
         let mut owner_list: Vec<(B256, Address)> = owners.iter().map(|(h, a)| (*h, *a)).collect();
         owner_list.sort_unstable();
         // Dropped after this caller's share of the fetch.
-        let leave = Leave { flights: &self.flights, key: (root, misses.to_vec(), owner_list) };
+        let leave = Leave { flights: &self.flights, key: (root, misses.into(), owner_list.into()) };
         let flight = {
             let mut flights = self.flights.lock();
             let running = flights.get(&leave.key).and_then(WeakShared::upgrade);
             running.unwrap_or_else(|| {
-                let (inner, misses, owners) = (self.inner.clone(), misses.to_vec(), owners.clone());
+                let (inner, misses, owners) =
+                    (self.inner.clone(), leave.key.1.clone(), owners.clone());
                 let started = async move { inner.fetch_with_owners(root, &misses, &owners).await }
                     .boxed()
                     .shared();
@@ -123,6 +125,56 @@ impl Fetcher for JoinedFetch {
 pub trait WarmSink: Send + Sync {
     /// Queues `misses` at `root`. Must not block.
     fn warm(&self, root: B256, misses: Vec<MissKey>);
+}
+
+/// A round that misses more keys than this is large, see [`BatchShare::large_rounds`].
+const LARGE_ROUND: usize = 256;
+
+/// What the items of one batch may use together, so that a batch, whose items run at once, takes
+/// no more from other clients than a few requests do.
+#[derive(Debug)]
+pub struct BatchShare {
+    /// EVM runs: fewer than [`MAX_CONCURRENT_EXECUTIONS`](crate::call::MAX_CONCURRENT_EXECUTIONS).
+    executions: Arc<Semaphore>,
+    /// Requests with a round of more than [`LARGE_ROUND`] misses. The misses are held, uncharged,
+    /// until the fetch ends.
+    large_rounds: Arc<Semaphore>,
+    /// Blocking renders.
+    pub renders: Arc<Semaphore>,
+    /// Reads of one block's receipts. What such a read holds is uncharged until it is rendered.
+    pub receipt_reads: Arc<Semaphore>,
+}
+
+impl BatchShare {
+    /// A share with `receipt_reads` places for reads of receipts.
+    pub fn new(receipt_reads: usize) -> Arc<Self> {
+        let places = |n| Arc::new(Semaphore::new(n));
+        Arc::new(Self {
+            executions: places(2),
+            large_rounds: places(1),
+            renders: places(1),
+            receipt_reads: places(receipt_reads),
+        })
+    }
+
+    /// The share of the batch this task answers an item of, if it does.
+    pub fn current() -> Option<Arc<Self>> {
+        BATCH_SHARE.try_with(Arc::clone).ok()
+    }
+}
+
+tokio::task_local! {
+    /// Set while a batch item is answered.
+    pub static BATCH_SHARE: Arc<BatchShare>;
+}
+
+/// A place in `share`, if there is one. It is held until the result is dropped.
+pub async fn batch_place(
+    share: Option<&Arc<BatchShare>>,
+    of: impl FnOnce(&BatchShare) -> &Arc<Semaphore>,
+) -> Option<OwnedSemaphorePermit> {
+    // The semaphores are never closed.
+    of(share?).clone().acquire_owned().await.ok()
 }
 
 /// Why the rounds did not produce a result.
@@ -232,27 +284,45 @@ where
     let mut f = f;
     let mut runs = Runs { metrics, runs: 0 };
     let mut stuck = Stuck::default();
+    let share = BatchShare::current();
+    let mut large_round = None;
     for round in 1..=max_rounds {
-        // Dropped with this future, so the closure can see that no one waits for it.
-        let caller = std::sync::Arc::new(());
-        let mut db = MissingDb::new(state.clone(), hashes.clone())
-            .watching(std::sync::Arc::downgrade(&caller));
-        // The permit moves into the blocking task: a caller that gives up (a request timeout)
-        // does not free the slot while the run is still going.
-        let permit = permits.clone().acquire_owned().await.map_err(|_| RoundsError::Aborted)?;
-        let (back, value, misses, owners) = tokio::task::spawn_blocking(move || {
-            let value = f(&mut db);
-            drop(permit);
-            (f, value, db.take_misses(), db.take_code_owners())
-        })
-        .await
-        .map_err(|_| RoundsError::Aborted)?;
-        drop(caller);
-        f = back;
+        let (value, misses, owners) = loop {
+            // Dropped with this future, so the closure can see that no one waits for it.
+            let caller = Arc::new(());
+            let mut db =
+                MissingDb::new(state.clone(), hashes.clone()).watching(Arc::downgrade(&caller));
+            let place = batch_place(share.as_ref(), |share| &share.executions).await;
+            // The permits move into the blocking task: a caller that gives up (a request timeout)
+            // does not free the slot while the run is still going.
+            let permit = permits.clone().acquire_owned().await.map_err(|_| RoundsError::Aborted)?;
+            let (back, value, misses, owners) = tokio::task::spawn_blocking(move || {
+                let value = f(&mut db);
+                drop((permit, place));
+                (f, value, db.take_misses(), db.take_code_owners())
+            })
+            .await
+            .map_err(|_| RoundsError::Aborted)?;
+            drop(caller);
+            f = back;
+            let Some(share) = &share else { break (value, misses, owners) };
+            if misses.len() <= LARGE_ROUND || large_round.is_some() {
+                break (value, misses, owners);
+            }
+            large_round = share.large_rounds.clone().try_acquire_owned().ok();
+            if large_round.is_some() {
+                break (value, misses, owners);
+            }
+            // Many items that wait with large misses would hold them all: run again in turn.
+            drop((value, misses, owners));
+            large_round = batch_place(Some(share), |share| &share.large_rounds).await;
+        };
         runs.runs = round;
         if misses.is_empty() {
             return Ok(Rounds { value, rounds: round });
         }
+        // The output of a run over missing state is void: not held while the fetch runs.
+        drop(value);
         let got =
             handle_misses(state, fetcher, warm, mode, misses, &owners, round, &mut stuck).await?;
         metrics.fetched(state_keys(&got));

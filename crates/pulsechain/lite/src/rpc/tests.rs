@@ -6197,6 +6197,94 @@ mod batch_concurrency {
         assert!(!may_start(&batch, 3, BATCH_CONCURRENCY));
     }
 
+    #[tokio::test]
+    async fn a_batch_reads_receipts_of_one_wide_item_at_a_time() {
+        let share = BatchShare::new(BATCH_RECEIPT_READS);
+        let item = |method: &str| json!({"method": method});
+        let wide = receipt_places(&share, &item("eth_getLogs")).await;
+        for waits in ["eth_getBlockReceipts", "eth_feeHistory", "eth_getTransactionReceipt"] {
+            let turn = receipt_places(&share, &item(waits)).now_or_never();
+            assert!(turn.is_none(), "{waits} ran beside eth_getLogs");
+        }
+        assert!(
+            receipt_places(&share, &item("eth_call")).now_or_never().is_some(),
+            "a state read waited"
+        );
+        drop(wide);
+        let mut single = Vec::new();
+        for _ in 0..BATCH_RECEIPT_READS {
+            let turn = receipt_places(&share, &item("eth_getTransactionReceipt")).now_or_never();
+            single.push(turn.expect("a single receipt read waited"));
+        }
+        assert!(receipt_places(&share, &item("eth_getTransactionReceipt"))
+            .now_or_never()
+            .is_none());
+    }
+
+    /// Never answers. Records the keys of each fetch.
+    #[derive(Default)]
+    struct SilentFetcher(Mutex<Vec<usize>>);
+
+    #[async_trait]
+    impl Fetcher for SilentFetcher {
+        async fn fetch(&self, _: B256, misses: &[crate::state::MissKey]) -> Result<(), FetchError> {
+            self.0.lock().push(misses.len());
+            std::future::pending().await
+        }
+    }
+
+    /// Init code that reads the balances of 1,000 accounts from address `first` on.
+    fn reads_many_accounts(first: u16) -> String {
+        format!("0x61{first:04x}5b8031506001018061{:04x}1160035700", first + 1_000)
+    }
+
+    #[tokio::test]
+    async fn one_item_of_a_batch_waits_on_a_large_fetch_at_a_time() {
+        let silent = Arc::new(SilentFetcher::default());
+        let r = warm_rig(silent.clone());
+        let api = api_with(&r, cfg_943(), silent.clone(), Arc::new(Receipts(vec![])));
+        let mut items: Vec<Value> = (0..8u16)
+            .map(|i| {
+                json!({"jsonrpc": "2.0", "id": i, "method": "eth_call",
+                    "params": [{"data": reads_many_accounts(0x1000 * (i + 1))}, "latest"]})
+            })
+            .collect();
+        items.push(json!({"jsonrpc": "2.0", "id": 8, "method": "eth_getBalance",
+            "params": [h(ALICE), "latest"]}));
+        let budget = Arc::new(tokio::sync::Semaphore::new(8 << 20));
+        let body = Value::Array(items).to_string();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        handle_body(&api, body.as_bytes(), deadline, &budget).await.unwrap();
+        let fetches = silent.0.lock().clone();
+        assert_eq!(fetches.iter().filter(|keys| **keys >= 1_000).count(), 1, "{fetches:?}");
+        assert!(fetches.contains(&1), "a small read waited for a large one: {fetches:?}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_leaves_execution_permits_for_other_clients() {
+        let r = rig(OnMiss::Fetch, true);
+        let items: Vec<Value> = (0..8)
+            .map(|i| {
+                json!({"jsonrpc": "2.0", "id": i, "method": "eth_call",
+                    "params": [{"to": h(LOOPER)}, "latest"]})
+            })
+            .collect();
+        let body = Value::Array(items).to_string();
+        let budget = Arc::new(tokio::sync::Semaphore::new(8 << 20));
+        let deadline = Instant::now() + Duration::from_millis(800);
+        let batch = handle_body(&r.api, body.as_bytes(), deadline, &budget);
+        let least_free = async {
+            let mut least = usize::MAX;
+            for _ in 0..30 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                least = least.min(r.api.exec.exec_permits.available_permits());
+            }
+            least
+        };
+        let (_, least_free) = tokio::join!(batch, least_free);
+        assert_eq!(least_free, crate::call::MAX_CONCURRENT_EXECUTIONS - 2);
+    }
+
     /// An answer whose text is a little over `len` bytes.
     fn answer_of(len: usize) -> Answer {
         Answer::new(&json!(1), Err(RpcError::new(3, "x".repeat(len))))
