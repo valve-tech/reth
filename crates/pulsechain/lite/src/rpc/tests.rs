@@ -1409,9 +1409,12 @@ async fn a_timed_out_batch_is_an_array_that_keeps_its_finished_answers() {
     let items = body.as_array().unwrap_or_else(|| panic!("not an array: {body}"));
     assert_eq!(items.len(), 3);
     assert_eq!((items[0]["id"].clone(), result(&items[0]).clone()), (json!(1), json!("0x3eb")));
-    for (it, id) in items[1..].iter().zip([json!(2), json!("three")]) {
-        assert_eq!((it["id"].clone(), error(it)), (id, (-32002, REQUEST_TIMED_OUT)));
-    }
+    assert_eq!((items[1]["id"].clone(), error(&items[1])), (json!(2), (-32002, REQUEST_TIMED_OUT)));
+    // The third item finished before the deadline, so its answer is kept.
+    assert_eq!(
+        (items[2]["id"].clone(), result(&items[2]).clone()),
+        (json!("three"), json!("0x3af"))
+    );
     // A single request that times out keeps its id.
     let one = json!({"jsonrpc": "2.0", "id": 7, "method": "eth_call",
         "params": [{"to": h(LOOPER)}, "latest"]})
@@ -3063,7 +3066,8 @@ async fn warm_calls_hold_at_most_their_share_of_the_warm_keys() {
     let stuck = Arc::new(Stuck::default());
     let r = warm_rig(stuck.clone());
     for i in 0..MAX_WARM {
-        let req = json!([{"to": h(VIEW), "data": format!("0x{i:04x}")}, "latest"]);
+        // A contract each, as calls that miss the same state share one fetch.
+        let req = json!([{"to": h(Address::with_last_byte(i as u8))}, "latest"]);
         assert_eq!(error(&call(&r.api, "eth_call", req).await).0, MISS_CODE, "{i}");
     }
     assert_eq!(r.api.warming.lock().keys.len(), WARM_CALLS_HELD);
@@ -6099,5 +6103,140 @@ mod bombs {
         assert!(resp.starts_with("HTTP/1.1 413"), "{resp:.200}");
         assert!(held < MIB, "{held} bytes held");
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+}
+
+#[cfg(test)]
+mod batch_concurrency {
+    use super::*;
+
+    /// A state peer that takes `delay` to answer each fetch, then answers from `inner`.
+    struct SlowFetcher {
+        inner: Arc<Honest>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl Fetcher for SlowFetcher {
+        async fn fetch(
+            &self,
+            root: B256,
+            misses: &[crate::state::MissKey],
+        ) -> Result<(), FetchError> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.fetch(root, misses).await
+        }
+    }
+
+    /// [`rig`] whose state peer takes `delay` for each fetch.
+    fn slow_rig(delay: Duration) -> Rig {
+        let r = rig(OnMiss::Fetch, true);
+        let api = Api::new(ApiParts {
+            cfg: LiteConfig { chain_id: 943, on_miss: OnMiss::Fetch, ..LiteConfig::default() },
+            chain: r.chain.clone(),
+            store: r.honest.store.clone(),
+            fetcher: Arc::new(SlowFetcher { inner: r.honest.clone(), delay }),
+            receipts: Arc::new(Receipts(vec![wire_receipt(21_000), wire_receipt(42_000)])),
+            metrics: r.metrics.clone(),
+            hot: Arc::new(HotSet::new(0)),
+            net: Arc::new(NoPeers),
+            trust_label: "follows test; finalized checked against test".into(),
+        })
+        .unwrap();
+        Rig { api, ..r }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cold_items_of_a_batch_fetch_at_once_and_answer_in_request_order() {
+        let r = slow_rig(Duration::from_millis(50));
+        let accounts = [ALICE, sender(), VIEW, REVERTER, LOOPER, BRANCHER];
+        let batch = Value::Array(
+            accounts
+                .iter()
+                .enumerate()
+                .map(|(i, a)| {
+                    json!({"jsonrpc": "2.0", "id": i, "method": "eth_getBalance",
+                        "params": [h(*a), "latest"]})
+                })
+                .collect(),
+        );
+        let start = tokio::time::Instant::now();
+        let v = handle(&r.api, batch.to_string().as_bytes()).await;
+        let took = start.elapsed();
+        let items = v.as_array().unwrap();
+        assert_eq!(items.len(), accounts.len());
+        for (i, it) in items.iter().enumerate() {
+            assert_eq!(it["id"], i);
+            result(it);
+        }
+        // Six fetches of 50 ms: in turn they take 300 ms, at once about 50 ms.
+        assert!(took < Duration::from_millis(150), "six cold reads took {took:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identical_cold_reads_at_once_fetch_from_the_peer_once() {
+        let r = slow_rig(Duration::from_millis(50));
+        let item = json!({"jsonrpc": "2.0", "id": 0, "method": "eth_getBalance",
+            "params": [h(ALICE), "latest"]});
+        let batch = Value::Array(vec![item; 6]);
+        let v = handle(&r.api, batch.to_string().as_bytes()).await;
+        assert_eq!(v.as_array().unwrap().len(), 6);
+        assert_eq!(r.honest.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_send_starts_alone_and_nothing_starts_during_it() {
+        let item = |method: &str| json!({"method": method});
+        let (read, send) = (item("eth_call"), item("eth_sendRawTransaction"));
+        let batch = [read.clone(), send, read.clone(), read];
+        assert!(!may_start(&batch, 1, 1), "a send started beside a read");
+        assert!(may_start(&batch, 1, 0));
+        assert!(!may_start(&batch, 2, 1), "a read started beside a send");
+        assert!(may_start(&batch, 2, 0));
+        assert!(may_start(&batch, 3, BATCH_CONCURRENCY - 1));
+        assert!(!may_start(&batch, 3, BATCH_CONCURRENCY));
+    }
+
+    /// An answer whose text is a little over `len` bytes.
+    fn answer_of(len: usize) -> Answer {
+        Answer::new(&json!(1), Err(RpcError::new(3, "x".repeat(len))))
+    }
+
+    /// Finishes four 1 MiB answers in `order` and returns which are kept, and the size of those.
+    fn finish(order: &[usize], cap: usize, budget: usize) -> (Vec<Option<i64>>, usize) {
+        const MIB: usize = 1 << 20;
+        let budget = Arc::new(tokio::sync::Semaphore::new(budget * MIB + MIB / 2));
+        let total = budget.available_permits();
+        let mut charge = ResponseCharge::new(&budget, cap * MIB + MIB / 2);
+        let mut replies = Replies::new(4, &mut charge);
+        for &index in order {
+            replies.keep(index, answer_of(MIB));
+        }
+        let batch = vec![json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call"}); 4];
+        let codes = replies.into_answers(&batch).iter().map(|a| a.code).collect();
+        assert_eq!(total - budget.available_permits(), charge.size - FREE_RESPONSE);
+        (codes, charge.size / MIB)
+    }
+
+    #[test]
+    fn answers_that_finish_out_of_order_are_kept_as_if_in_order() {
+        for (cap, budget, code) in [(2, 9, -32003), (9, 2, -32005)] {
+            for order in [[0, 1, 2, 3], [3, 2, 1, 0], [2, 0, 3, 1], [1, 3, 0, 2]] {
+                let kept = finish(&order, cap, budget);
+                let want = vec![Some(3), Some(3), Some(code), Some(code)];
+                assert_eq!(kept, (want, 2), "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_refused_unrendered_frees_the_room_of_the_later_ones() {
+        let budget = Arc::new(tokio::sync::Semaphore::new(8 << 20));
+        let mut charge = ResponseCharge::new(&budget, 8 << 20);
+        let mut replies = Replies::new(3, &mut charge);
+        replies.keep(2, answer_of(1 << 20));
+        replies.keep(1, Answer::new(&json!(1), Err(RpcError::new(-32003, RESPONSE_TOO_LARGE))));
+        replies.keep(0, answer_of(1));
+        assert_eq!(budget.available_permits(), 8 << 20);
     }
 }

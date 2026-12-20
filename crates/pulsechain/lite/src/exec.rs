@@ -11,6 +11,8 @@ use crate::{
 };
 use alloy_primitives::{map::B256Map, Address, B256};
 use async_trait::async_trait;
+use futures::{future::WeakShared, FutureExt};
+use std::sync::Arc;
 
 /// Why fetching state failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -38,6 +40,82 @@ pub trait Fetcher: Send + Sync {
         _owners: &B256Map<Address>,
     ) -> Result<(), FetchError> {
         self.fetch(root, misses).await
+    }
+}
+
+/// Joins identical fetches that are in flight at once: the same root, misses and owners go to the
+/// inner fetcher once, and each caller gets its answer. Nothing is cached: a fetch that starts
+/// after the first one ended goes out again.
+pub struct JoinedFetch {
+    inner: Arc<dyn Fetcher>,
+    flights: parking_lot::Mutex<FlightMap>,
+}
+
+/// One state fetch: its root, misses, and owners (sorted, so equal maps give equal keys).
+type FlightKey = (B256, Vec<MissKey>, Vec<(B256, Address)>);
+type FetchFuture = futures::future::BoxFuture<'static, Result<(), FetchError>>;
+/// The fetches in flight. Held weakly: a fetch every caller has left is dropped with them.
+type FlightMap = std::collections::HashMap<FlightKey, WeakShared<FetchFuture>>;
+
+/// Removes a fetch from the map once its last caller has left it.
+struct Leave<'a> {
+    flights: &'a parking_lot::Mutex<FlightMap>,
+    key: FlightKey,
+}
+
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        let mut flights = self.flights.lock();
+        if flights.get(&self.key).is_some_and(|flight| flight.upgrade().is_none()) {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+impl JoinedFetch {
+    /// Joins the fetches of `inner`.
+    pub fn new(inner: Arc<dyn Fetcher>) -> Self {
+        Self { inner, flights: parking_lot::Mutex::new(FlightMap::default()) }
+    }
+}
+
+impl std::fmt::Debug for JoinedFetch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JoinedFetch").finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl Fetcher for JoinedFetch {
+    async fn fetch(&self, root: B256, misses: &[MissKey]) -> Result<(), FetchError> {
+        self.fetch_with_owners(root, misses, &B256Map::default()).await
+    }
+
+    async fn fetch_with_owners(
+        &self,
+        root: B256,
+        misses: &[MissKey],
+        owners: &B256Map<Address>,
+    ) -> Result<(), FetchError> {
+        let mut owner_list: Vec<(B256, Address)> = owners.iter().map(|(h, a)| (*h, *a)).collect();
+        owner_list.sort_unstable();
+        // Dropped after this caller's share of the fetch.
+        let leave = Leave { flights: &self.flights, key: (root, misses.to_vec(), owner_list) };
+        let flight = {
+            let mut flights = self.flights.lock();
+            let running = flights.get(&leave.key).and_then(WeakShared::upgrade);
+            running.unwrap_or_else(|| {
+                let (inner, misses, owners) = (self.inner.clone(), misses.to_vec(), owners.clone());
+                let started = async move { inner.fetch_with_owners(root, &misses, &owners).await }
+                    .boxed()
+                    .shared();
+                if let Some(weak) = started.downgrade() {
+                    flights.insert(leave.key.clone(), weak);
+                }
+                started
+            })
+        };
+        flight.await
     }
 }
 
@@ -1400,5 +1478,63 @@ mod props {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod joined_fetch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    /// Counts the fetches it gets; each takes 50 ms.
+    struct CountingFetcher(AtomicUsize);
+
+    #[async_trait]
+    impl Fetcher for CountingFetcher {
+        async fn fetch(&self, _: B256, _: &[MissKey]) -> Result<(), FetchError> {
+            self.0.fetch_add(1, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn identical_fetches_in_flight_share_one_and_a_later_one_goes_out_again() {
+        let inner = Arc::new(CountingFetcher(AtomicUsize::new(0)));
+        let joined = JoinedFetch::new(inner.clone());
+        let root = B256::repeat_byte(1);
+        let (a, b) = tokio::join!(joined.fetch(root, &[]), joined.fetch(root, &[]));
+        assert_eq!((a, b), (Ok(()), Ok(())));
+        assert_eq!(inner.0.load(SeqCst), 1, "identical fetches in flight went out twice");
+        joined.fetch(root, &[]).await.unwrap();
+        assert_eq!(inner.0.load(SeqCst), 2, "a fetch after the first ended was joined to it");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_its_callers_left_is_forgotten_and_not_joined() {
+        let inner = Arc::new(CountingFetcher(AtomicUsize::new(0)));
+        let joined = JoinedFetch::new(inner.clone());
+        let root = B256::repeat_byte(1);
+        let soon = std::time::Duration::from_millis(10);
+        assert!(tokio::time::timeout(soon, joined.fetch(root, &[])).await.is_err());
+        assert!(joined.flights.lock().is_empty(), "an abandoned fetch keeps its entry");
+        joined.fetch(root, &[]).await.unwrap();
+        assert_eq!(inner.0.load(SeqCst), 2, "a fetch joined one that nobody drives");
+        assert!(joined.flights.lock().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_caller_that_leaves_does_not_stop_the_others() {
+        let inner = Arc::new(CountingFetcher(AtomicUsize::new(0)));
+        let joined = JoinedFetch::new(inner.clone());
+        let root = B256::repeat_byte(1);
+        let soon = std::time::Duration::from_millis(10);
+        let (left, stayed) = tokio::join!(
+            tokio::time::timeout(soon, joined.fetch(root, &[])),
+            joined.fetch(root, &[])
+        );
+        assert!(left.is_err());
+        assert_eq!(stayed, Ok(()));
+        assert_eq!(inner.0.load(SeqCst), 1);
     }
 }

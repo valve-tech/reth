@@ -12,10 +12,10 @@ use crate::{
     call::{eth_call, eth_estimate_gas, CallError, CallOutcome, ExecCtx},
     chain::{HaltReason, HeaderChain, HeldBlock},
     config::{LiteConfig, OnMiss},
-    exec::{run_rounds, FetchError, Fetcher, RoundsError},
+    exec::{run_rounds, FetchError, Fetcher, JoinedFetch, RoundsError},
     hot_set::{Hot, HotSet},
     metrics::{LiteMetrics, Outcome, RoundMetrics},
-    net::client::WireReceipt,
+    net::client::{WireReceipt, MAX_CONCURRENT_FETCHES},
     state::{BlockHashes, MissingDb, PartialState},
     store::NodeStore,
 };
@@ -34,7 +34,11 @@ use alloy_rpc_types_eth::{
 };
 use async_trait::async_trait;
 use evm2::evm::Database;
-use futures::future::{BoxFuture, FutureExt, Shared};
+use futures::{
+    future::{BoxFuture, FutureExt, Shared},
+    stream::FuturesUnordered,
+    StreamExt,
+};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
     body::{Body, Bytes as HBytes, Frame, SizeHint},
@@ -208,6 +212,9 @@ const MAX_SINGLE_RESPONSE: usize = 64 << 20;
 const FREE_RESPONSE: usize = 64 << 10;
 /// Largest batch (geth's limit). The request timeout and [`MAX_RESPONSE`] bound its work.
 const MAX_BATCH: usize = 1000;
+/// Batch items answered at once. Past the EVM permits an item waits on peers, not the CPU, so more
+/// than the fetches that may run at once gains nothing.
+const BATCH_CONCURRENCY: usize = MAX_CONCURRENT_FETCHES;
 /// Concurrent warm jobs.
 const MAX_WARM: usize = 64;
 /// Params memory ([`JsonCost`]) all warm jobs hold at once: each job keeps a copy until it ends.
@@ -570,11 +577,12 @@ impl Api {
             tip::Rules::Erigon
         };
         let hashes: BlockHashes = Arc::new(move |n| chain.by_number(n).map(|b| b.hash));
+        let fetcher: Arc<dyn Fetcher> = Arc::new(JoinedFetch::new(p.fetcher));
         let mut exec = ExecCtx::new(
             p.cfg.chain_id,
             p.store.clone(),
             hashes.clone(),
-            p.fetcher.clone(),
+            fetcher.clone(),
             p.cfg.on_miss,
             p.cfg.max_rounds,
         )?;
@@ -586,7 +594,7 @@ impl Api {
             render_permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_RENDERS)),
             store: p.store,
             hashes,
-            fetcher: p.fetcher,
+            fetcher,
             receipt_source: p.receipts,
             metrics: p.metrics,
             hot: p.hot,
@@ -2704,78 +2712,154 @@ async fn handle_one(api: &Arc<Api>, req: &Value) -> Answer {
     Answer::new(&id, api.handle(method, params).await)
 }
 
-/// The answers of one response so far: the size of their text and its charge to the server's
-/// response budget. An answer is held only as its text, so the charge bounds the memory the
-/// answers hold.
+/// The size of one response's answers so far, and its charge to the server's response budget. An
+/// answer is held only as its text, so the charge bounds the memory the answers hold.
 struct ResponseCharge<'a> {
     budget: &'a Arc<tokio::sync::Semaphore>,
     /// [`MAX_RESPONSE`] for a batch, [`MAX_SINGLE_RESPONSE`] for a single request.
     cap: usize,
     size: usize,
     permit: Option<tokio::sync::OwnedSemaphorePermit>,
-    /// The budget refused an answer: the later ones are refused without being computed.
-    full: bool,
 }
 
 impl<'a> ResponseCharge<'a> {
     const fn new(budget: &'a Arc<tokio::sync::Semaphore>, cap: usize) -> Self {
-        Self { budget, cap, size: 0, permit: None, full: false }
+        Self { budget, cap, size: 0, permit: None }
+    }
+
+    /// Makes the charge match `size`: its part past [`FREE_RESPONSE`]. Fails with the refusal to
+    /// answer when `size` is past the cap or the budget has no room: geth's response-too-large
+    /// code, or EIP-1474's retryable limit-exceeded code, as room frees when other replies are
+    /// written.
+    fn settle(&mut self) -> Result<(), Refusal> {
+        if self.size > self.cap {
+            return Err((-32003, RESPONSE_TOO_LARGE));
+        }
+        let wanted = self.size.saturating_sub(FREE_RESPONSE);
+        let held = self.permit.as_ref().map_or(0, |p| p.num_permits());
+        if wanted <= held {
+            drop(self.permit.as_mut().and_then(|p| p.split(held - wanted)));
+            return Ok(());
+        }
+        // No wait for room: an answer waiting would hold its bytes uncharged.
+        let more = u32::try_from(wanted - held)
+            .ok()
+            .and_then(|n| self.budget.clone().try_acquire_many_owned(n).ok())
+            .ok_or((-32005, RESPONSE_BUDGET_FULL))?;
+        match &mut self.permit {
+            Some(held) => held.merge(more),
+            None => self.permit = Some(more),
+        }
+        Ok(())
     }
 }
 
-/// [`answer_capped`], with the reply counted.
-async fn handle_capped(api: &Arc<Api>, req: &Value, charge: &mut ResponseCharge<'_>) -> Answer {
-    let reply = answer_capped(api, req, charge).await;
-    api.count_reply(method_of(req), &reply);
-    reply
-}
+/// The code and message of an answer refused for its size.
+type Refusal = (i64, &'static str);
 
 /// The method `req` names, or the empty string (counted as `other`).
 fn method_of(req: &Value) -> &str {
     req.get("method").and_then(Value::as_str).unwrap_or_default()
 }
 
-/// Answers `req` unless the response so far is over its cap or the budget is full, and
-/// charges the answer's bytes past [`FREE_RESPONSE`] to `charge`. An answer that crosses the cap,
-/// or that the budget has no room for, is replaced.
-async fn answer_capped(api: &Arc<Api>, req: &Value, charge: &mut ResponseCharge<'_>) -> Answer {
-    // geth's response-too-large code, and EIP-1474's retryable limit-exceeded code for a full
-    // budget, which frees as other replies are written.
-    let refuse = |code: i64, msg: &str| {
-        Answer::new(&request_id(req).unwrap_or(Value::Null), Err(RpcError::new(code, msg)))
-    };
-    if charge.size > charge.cap {
-        return refuse(-32003, RESPONSE_TOO_LARGE);
+/// The answers of one response, which may finish in any order. They are kept as if they had
+/// finished in request order: an answer that does not fit takes the room of later ones, and
+/// every item from the first refused one on is refused.
+struct Replies<'a, 'b> {
+    charge: &'a mut ResponseCharge<'b>,
+    answers: Vec<Option<Answer>>,
+    /// The first refused item, or the number of items.
+    end: usize,
+    refusal: Refusal,
+}
+
+impl<'a, 'b> Replies<'a, 'b> {
+    fn new(items: usize, charge: &'a mut ResponseCharge<'b>) -> Self {
+        let answers = std::iter::repeat_with(|| None).take(items).collect();
+        Self { charge, answers, end: items, refusal: (-32003, RESPONSE_TOO_LARGE) }
     }
-    if charge.full {
-        return refuse(-32005, RESPONSE_BUDGET_FULL);
+
+    /// Keeps `answer` as item `index`'s, or refuses items until the rest fit.
+    fn keep(&mut self, index: usize, answer: Answer) {
+        if index >= self.end {
+            return;
+        }
+        // A result refused before it was rendered was past every cap.
+        if answer.code == Some(-32003) {
+            self.refuse_from(index, (-32003, RESPONSE_TOO_LARGE));
+        } else {
+            self.charge.size = self.charge.size.saturating_add(answer.len);
+            self.answers[index] = Some(answer);
+        }
+        while let Err(refusal) = self.charge.settle() {
+            // Each item before the last finished one counts toward the reply too, so the last one
+            // could not have fitted in request order either.
+            let Some(last) = self.answers[..self.end].iter().rposition(Option::is_some) else {
+                return;
+            };
+            self.refuse_from(last, refusal);
+        }
     }
-    let resp = handle_one(api, req).await;
-    // A result refused before it was rendered was past every cap.
-    let len = if resp.code == Some(-32003) { usize::MAX } else { resp.len };
-    let before = charge.size;
-    charge.size = charge.size.saturating_add(len);
-    if charge.size > charge.cap {
-        return refuse(-32003, RESPONSE_TOO_LARGE);
+
+    fn refuse_from(&mut self, first: usize, refusal: Refusal) {
+        let freed: usize =
+            self.answers[first..self.end].iter_mut().filter_map(Option::take).map(|a| a.len).sum();
+        self.charge.size -= freed;
+        self.end = first;
+        self.refusal = refusal;
     }
-    // The part of the reply past `FREE_RESPONSE` is charged.
-    let cost = charge.size.saturating_sub(FREE_RESPONSE) - before.saturating_sub(FREE_RESPONSE);
-    if cost == 0 {
-        return resp;
+
+    /// The answers to `batch`, in request order.
+    fn into_answers(self, batch: &[Value]) -> Vec<Answer> {
+        let (code, message) = self.refusal;
+        let refuse = |req: &Value| {
+            Answer::new(&request_id(req).unwrap_or(Value::Null), Err(RpcError::new(code, message)))
+        };
+        batch.iter().zip(self.answers).map(|(r, a)| a.unwrap_or_else(|| refuse(r))).collect()
     }
-    // No wait for room: an answer waiting would hold its bytes uncharged.
-    let permit =
-        u32::try_from(cost).ok().and_then(|n| charge.budget.clone().try_acquire_many_owned(n).ok());
-    let Some(permit) = permit else {
-        charge.size = before;
-        charge.full = true;
-        return refuse(-32005, RESPONSE_BUDGET_FULL);
-    };
-    match &mut charge.permit {
-        Some(held) => held.merge(permit),
-        None => charge.permit = Some(permit),
+}
+
+/// Whether item `next` of `batch` may start while `running` items before it run. A transaction is
+/// sent alone, so it keeps its place among the items before and after it.
+fn may_start(batch: &[Value], next: usize, running: usize) -> bool {
+    let sends = |req: &Value| method_of(req) == "eth_sendRawTransaction";
+    running == 0 ||
+        (running < BATCH_CONCURRENCY && !sends(&batch[next]) && !sends(&batch[next - 1]))
+}
+
+/// The answers to `batch`, in request order, with up to [`BATCH_CONCURRENCY`] items running at
+/// once. An item unanswered at `deadline` gets [`REQUEST_TIMED_OUT`].
+async fn answer_all(
+    api: &Arc<Api>,
+    batch: &[Value],
+    deadline: Instant,
+    charge: &mut ResponseCharge<'_>,
+) -> Vec<Answer> {
+    let mut replies = Replies::new(batch.len(), charge);
+    let mut running = FuturesUnordered::new();
+    let mut next = 0;
+    loop {
+        while next < replies.end && may_start(batch, next, running.len()) {
+            let (index, req) = (next, &batch[next]);
+            running.push(async move {
+                // `timeout_at` polls its future once even past the deadline.
+                if Instant::now() >= deadline {
+                    return (index, timed_out(req));
+                }
+                let answer = tokio::time::timeout_at(deadline, handle_one(api, req)).await;
+                (index, answer.unwrap_or_else(|_| timed_out(req)))
+            });
+            next += 1;
+        }
+        // Items that ran beside a refused one are waited for: dropped, they would go on rendering
+        // answers that no budget counts.
+        let Some((index, answer)) = running.next().await else { break };
+        replies.keep(index, answer);
+        // Items that never suspend would otherwise run the whole batch in one poll, out of reach of
+        // every other task on this worker.
+        tokio::task::yield_now().await;
     }
-    resp
+    replies.into_answers(batch)
 }
 
 /// Memory a parsed [`Value`] may take per value or object entry, peak included: 112 bytes
@@ -2883,13 +2967,6 @@ fn timed_out(req: &Value) -> Answer {
     Answer::new(&request_id(req).unwrap_or(Value::Null), Err(err))
 }
 
-/// [`timed_out`], counted.
-fn count_timed_out(api: &Api, req: &Value) -> Answer {
-    let reply = timed_out(req);
-    api.count_reply(method_of(req), &reply);
-    reply
-}
-
 /// Handles one HTTP body: a request or a batch. A request still unanswered at `deadline` gets
 /// [`REQUEST_TIMED_OUT`]; a batch keeps the answers it finished before it. The answers are
 /// charged to `budget`, and the reply comes with the permit to hold until it is written. Each
@@ -2928,19 +3005,7 @@ pub async fn handle_body(
                 return Some((ReplyBody::batch(vec![reply]), None));
             }
             let epoch = api.chain.epoch();
-            let mut out = Vec::with_capacity(batch.len());
-            for r in &batch {
-                // `timeout_at` polls its future once even past the deadline.
-                let resp = if Instant::now() < deadline {
-                    tokio::time::timeout_at(deadline, answer_capped(api, r, &mut charge)).await.ok()
-                } else {
-                    None
-                };
-                out.push(resp.unwrap_or_else(|| timed_out(r)));
-                // Items that never suspend would otherwise run the whole batch in one poll, out
-                // of reach of the request timeout and of every other task on this worker.
-                tokio::task::yield_now().await;
-            }
+            let mut out = answer_all(api, &batch, deadline, &mut charge).await;
             drop_stale_answers(api, epoch, &batch, &mut out);
             // Counted only now: a halt or a re-seed replaces answers computed before it.
             for (r, v) in batch.iter().zip(&out) {
@@ -2957,9 +3022,9 @@ pub async fn handle_body(
         }
         Ok(single) => {
             charge.cap = MAX_SINGLE_RESPONSE;
-            let resp = tokio::time::timeout_at(deadline, handle_capped(api, &single, &mut charge))
-                .await
-                .unwrap_or_else(|_| count_timed_out(api, &single));
+            let batch = std::slice::from_ref(&single);
+            let resp = answer_all(api, batch, deadline, &mut charge).await.remove(0);
+            api.count_reply(method_of(&single), &resp);
             (!is_notification(&single)).then(|| ReplyBody::one(resp))
         }
     };
