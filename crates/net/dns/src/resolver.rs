@@ -2,12 +2,14 @@
 
 use crate::tree::has_entry_prefix;
 use dashmap::DashMap;
-pub use hickory_resolver::{net::NetError, TokioResolver};
 use hickory_resolver::{
+    config::{NameServerConfig, ResolverConfig},
+    net::runtime::TokioRuntimeProvider,
     proto::rr::{rdata::TXT, RData, Record},
     ConnectionProvider,
 };
-use std::future::Future;
+pub use hickory_resolver::{net::NetError, TokioResolver};
+use std::{future::Future, net::IpAddr};
 use tracing::trace;
 
 /// A type that can lookup DNS entries
@@ -134,6 +136,65 @@ impl Resolver for TimeoutResolver {
     }
 }
 
+impl DnsResolver {
+    /// Builds a resolver that queries only `addresses`, with the default search and options.
+    ///
+    /// Fails on an empty list: a resolver with no nameserver cannot answer a query.
+    pub fn from_nameservers(addresses: Vec<IpAddr>) -> Result<Self, NetError> {
+        if addresses.is_empty() {
+            return Err(std::io::Error::other("no nameserver address to query").into());
+        }
+        let servers = addresses.into_iter().map(NameServerConfig::udp_and_tcp).collect();
+        let config = ResolverConfig::from_parts(None, vec![], servers);
+        TokioResolver::builder_with_config(config, TokioRuntimeProvider::default())
+            .build()
+            .map(Self::new)
+    }
+
+    /// Builds the system resolver, or one over the usable `/etc/resolv.conf` nameservers when
+    /// hickory cannot read the system config.
+    ///
+    /// hickory's macOS reader fails on the first nameserver it cannot parse, such as
+    /// `fe80::1%en0`, and that drops every nameserver. This fallback keeps the others. It queries
+    /// only the nameservers the system already lists.
+    pub fn from_system_conf_or_usable_nameservers() -> Result<Self, NetError> {
+        let system_error = match Self::from_system_conf() {
+            Ok(resolver) => return Ok(resolver),
+            Err(error) => error,
+        };
+        let Ok(resolv_conf) = std::fs::read_to_string("/etc/resolv.conf") else {
+            return Err(system_error);
+        };
+        let (addresses, skipped) = nameservers_from_resolv_conf(&resolv_conf);
+        let Ok(resolver) = Self::from_nameservers(addresses) else {
+            return Err(system_error);
+        };
+        tracing::warn!(%system_error, ?skipped, "hickory cannot read the system DNS config; using the usable /etc/resolv.conf nameservers");
+        Ok(resolver)
+    }
+}
+
+/// Splits `resolv_conf` into the nameserver addresses that parse, and the values that did not.
+///
+/// A value such as `fe80::1%en0` has a zone, which `IpAddr` cannot hold, so it is skipped. The
+/// other lines still count, so one unusable nameserver does not hide the rest.
+pub fn nameservers_from_resolv_conf(resolv_conf: &str) -> (Vec<IpAddr>, Vec<&str>) {
+    let mut addresses = Vec::new();
+    let mut skipped = Vec::new();
+    for line in resolv_conf.lines() {
+        let mut words = line.split_whitespace();
+        if words.next() != Some("nameserver") {
+            continue;
+        }
+        let value = words.next().unwrap_or_default();
+        match value.parse::<IpAddr>() {
+            Ok(address) => addresses.push(address),
+            Err(_) => skipped.push(value),
+        }
+    }
+    (addresses, skipped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +309,54 @@ mod tests {
         ];
 
         assert_eq!(find_txt_entry(&records).as_deref(), Some(entry));
+    }
+}
+
+#[cfg(test)]
+mod resolv_conf_tests {
+    use super::nameservers_from_resolv_conf;
+    use std::net::IpAddr;
+
+    /// The nameservers of a Mac on a home network, as `/etc/resolv.conf` lists them.
+    const MAC_RESOLV_CONF: &str = "search example.net\n\
+        nameserver fe80::1%en0\n\
+        nameserver fe80::2%en0\n\
+        nameserver 2001:db8::53\n\
+        nameserver 192.168.1.1\n";
+
+    #[test]
+    fn keeps_the_plain_addresses_and_skips_the_scoped_ones() {
+        let (addresses, skipped) = nameservers_from_resolv_conf(MAC_RESOLV_CONF);
+        assert_eq!(
+            addresses,
+            vec![
+                "2001:db8::53".parse::<IpAddr>().unwrap(),
+                "192.168.1.1".parse::<IpAddr>().unwrap(),
+            ]
+        );
+        assert_eq!(skipped, vec!["fe80::1%en0", "fe80::2%en0"]);
+    }
+
+    #[test]
+    fn no_usable_address_is_an_error_not_an_empty_resolver() {
+        assert!(super::DnsResolver::from_nameservers(vec![]).is_err());
+        assert!(super::DnsResolver::from_nameservers(vec!["127.0.0.1".parse().unwrap()]).is_ok());
+    }
+
+    #[test]
+    fn one_bad_line_does_not_drop_the_others() {
+        let (addresses, skipped) =
+            nameservers_from_resolv_conf("nameserver not-an-ip\nnameserver 10.0.0.53\n");
+        assert_eq!(addresses, vec!["10.0.0.53".parse::<IpAddr>().unwrap()]);
+        assert_eq!(skipped, vec!["not-an-ip"]);
+    }
+
+    #[test]
+    fn comments_and_other_directives_are_ignored() {
+        let (addresses, skipped) = nameservers_from_resolv_conf(
+            "# nameserver 10.9.9.9\n; nameserver 10.9.9.8\noptions ndots:1\nnameserver 10.0.0.1\n",
+        );
+        assert_eq!(addresses, vec!["10.0.0.1".parse::<IpAddr>().unwrap()]);
+        assert!(skipped.is_empty());
     }
 }

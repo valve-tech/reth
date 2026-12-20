@@ -18,6 +18,7 @@
 use super::{
     admit::{admit_peer, Expect},
     client::{Transport, TransportError, WireReceipt, CODE_BYTES},
+    known::{dial_plan, Known, FLUSH_EVERY, KNOWN_PEERS_FILE, REDIAL_AFTER},
     peers::BAN_FOR,
 };
 use crate::beacon::{HeadConfirm, PeerHeader};
@@ -510,6 +511,18 @@ const LIST_PEERS_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long one peer has to answer a backfill request.
 const HISTORY_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// The current Unix second.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Dials each of `nodes` as a normal peer.
+fn dial_all(net: &LiteNetwork, nodes: &[NodeRecord]) {
+    for node in nodes {
+        net.connect(*node);
+    }
+}
+
 /// The peers a transaction goes to, or a backfill asks, out of the `connected` ones: the static
 /// ones first, then the others, at most [`TX_PEERS`].
 fn preferred_peers(statics: &HashSet<PeerId>, mut connected: Vec<PeerId>) -> Vec<PeerId> {
@@ -545,6 +558,9 @@ pub struct NetOptions {
     /// How long a new peer has to answer the `snap/1` probe: `--snap.probe-timeout` in a real run;
     /// `None` sends no probe.
     pub snap_probe: Option<Duration>,
+    /// The file of remembered peers, read at start and written as peers are proven. `None`
+    /// remembers nothing and writes nothing.
+    pub known_path: Option<std::path::PathBuf>,
 }
 
 impl NetOptions {
@@ -565,6 +581,7 @@ impl NetOptions {
             dns: true,
             ban_for: BAN_FOR,
             snap_probe: Some(cfg.snap_probe_timeout),
+            known_path: cfg.discovery.then(|| cfg.datadir.join(KNOWN_PEERS_FILE)),
         }
     }
 }
@@ -575,8 +592,12 @@ pub struct LiteNetwork {
     handle: NetworkHandle<EthNetworkPrimitives>,
     snap: Snap1Client,
     statics: Arc<HashSet<PeerId>>,
-    /// Discovered peers that passed the keep rule.
-    admitted: Arc<Mutex<HashSet<PeerId>>>,
+    /// Discovered peers that passed the keep rule, with their addresses.
+    admitted: Arc<Mutex<HashMap<PeerId, SocketAddr>>>,
+    /// The `--peer` nodes' addresses, so a proven one can be remembered.
+    static_addrs: Arc<HashMap<PeerId, SocketAddr>>,
+    /// The remembered peers that proved they serve state.
+    known: Arc<Known>,
 }
 
 impl std::fmt::Debug for LiteNetwork {
@@ -590,13 +611,16 @@ impl LiteNetwork {
     pub fn new(
         handle: NetworkHandle<EthNetworkPrimitives>,
         snap: Snap1Client,
-        statics: HashSet<PeerId>,
+        static_addrs: HashMap<PeerId, SocketAddr>,
+        known: Arc<Known>,
     ) -> Self {
         Self {
             handle,
             snap,
-            statics: Arc::new(statics),
-            admitted: Arc::new(Mutex::new(HashSet::new())),
+            statics: Arc::new(static_addrs.keys().copied().collect()),
+            admitted: Arc::new(Mutex::new(HashMap::new())),
+            static_addrs: Arc::new(static_addrs),
+            known,
         }
     }
 
@@ -664,14 +688,14 @@ impl LiteNetwork {
     /// rest, and returns how many are kept.
     pub async fn audit(&self, expect: &Expect) -> usize {
         let Ok(all) = self.handle.get_all_peers().await else { return 0 };
-        let mut keep = HashSet::new();
+        let mut keep = HashMap::new();
         for info in &all {
             if self.statics.contains(&info.remote_id) {
                 continue;
             }
             match admit_peer(expect, info) {
                 Ok(()) => {
-                    keep.insert(info.remote_id);
+                    keep.insert(info.remote_id, info.remote_addr);
                 }
                 Err(why) => {
                     tracing::debug!(peer = %info.remote_id, %why, "dropping a peer that does not fit");
@@ -725,13 +749,7 @@ impl LiteNetwork {
             _ => spec::PULSECHAIN_TESTNET_V4.clone(),
         };
         // Present the chain's current fork id: a stale head would advertise the genesis one.
-        let head = Head {
-            number: u64::MAX,
-            timestamp: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs()),
-            ..Default::default()
-        };
+        let head = Head { number: u64::MAX, timestamp: now_secs(), ..Default::default() };
         let expect = Expect { genesis: chain.genesis_hash(), fork_filter: chain.fork_filter(head) };
 
         let statics: HashSet<PeerId> = opts.statics.iter().map(|n| n.id).collect();
@@ -814,13 +832,32 @@ impl LiteNetwork {
         let handle = manager.handle().clone();
         runtime.spawn_task(manager);
         runtime.spawn_task(eth_requests);
-        let net = Self::new(handle, snap, statics);
+        let known = Arc::new(Known::open(opts.known_path.clone(), now_secs()));
+        let static_addrs: HashMap<PeerId, SocketAddr> =
+            opts.statics.iter().map(|n| (n.id, n.tcp_addr())).collect();
+        let net = Self::new(handle, snap, static_addrs, known.clone());
         if opts.discovery {
             let audit = net.clone();
             runtime.spawn_task(async move {
                 loop {
                     audit.audit(&expect).await;
                     tokio::time::sleep(AUDIT_EVERY).await;
+                }
+            });
+            // Remembered peers are dialed beside discovery. The second dial covers a refusal
+            // right after a quick restart (see `REDIAL_AFTER`).
+            let remembered = dial_plan(&known.peers(), opts.max_peers);
+            dial_all(&net, &remembered);
+            let again = net.clone();
+            runtime.spawn_task(async move {
+                tokio::time::sleep(REDIAL_AFTER).await;
+                dial_all(&again, &remembered);
+            });
+            let flusher = known;
+            runtime.spawn_task(async move {
+                loop {
+                    tokio::time::sleep(FLUSH_EVERY).await;
+                    flusher.flush(now_secs());
                 }
             });
         }
@@ -932,8 +969,18 @@ impl Transport for LiteNetwork {
         self.snap
             .peers()
             .into_iter()
-            .filter(|p| self.statics.contains(p) || admitted.contains(p))
+            .filter(|p| self.statics.contains(p) || admitted.contains_key(p))
             .collect()
+    }
+
+    fn proven(&self, peer: PeerId) {
+        let addr = self
+            .static_addrs
+            .get(&peer)
+            .copied()
+            .or_else(|| self.admitted.lock().get(&peer).copied());
+        let Some(addr) = addr else { return };
+        self.known.proven(NodeRecord::new(addr, peer), now_secs());
     }
 
     fn is_static(&self, peer: &PeerId) -> bool {
@@ -977,12 +1024,13 @@ impl Transport for LiteNetwork {
     }
 }
 
-/// Whether reth can build its DNS resolver from the system config. Logs why when it cannot.
+/// Whether reth can build its DNS resolver from the system config or its usable nameservers.
+/// Logs why when it cannot.
 fn dns_resolver_usable() -> bool {
-    match reth_dns_discovery::DnsResolver::from_system_conf() {
+    match reth_dns_discovery::DnsResolver::from_system_conf_or_usable_nameservers() {
         Ok(_) => true,
         Err(error) => {
-            tracing::warn!(%error, "cannot read the system DNS config; DNS discovery is off, discv4 still finds peers");
+            tracing::warn!(%error, "no usable DNS nameserver; DNS discovery is off, discv4 still finds peers");
             false
         }
     }
@@ -1569,6 +1617,7 @@ mod tests {
             dns: false,
             ban_for: BAN_FOR,
             snap_probe: None,
+            known_path: None,
         }
     }
 

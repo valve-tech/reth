@@ -277,7 +277,7 @@ impl Discovery {
         let (_dns_discovery, dns_discovery_updates, _dns_disc_service) =
             if let Some(dns_config) = dns_discovery_config {
                 let (mut service, dns_disc) = DnsDiscoveryService::new_pair(
-                    Arc::new(DnsResolver::from_system_conf()?),
+                    Arc::new(DnsResolver::from_system_conf_or_usable_nameservers()?),
                     dns_config,
                 );
                 let dns_discovery_updates = service.node_record_stream();

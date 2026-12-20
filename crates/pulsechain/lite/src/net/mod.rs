@@ -2,5 +2,6 @@
 
 pub mod admit;
 pub mod client;
+pub mod known;
 pub mod peers;
 pub mod wire;
