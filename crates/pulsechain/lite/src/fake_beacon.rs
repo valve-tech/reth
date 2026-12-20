@@ -217,7 +217,10 @@ fn route(st: &Mutex<State>, path: &str, query: &str, anchor: bool) -> (&'static 
         "/eth/v1/beacon/headers/head" => match s.head {
             Some(h) => ok(json!({
                 "execution_optimistic": s.optimistic,
-                "data": {"root": hx(h.as_slice())},
+                "data": {
+                    "root": hx(h.as_slice()),
+                    "header": {"message": {"slot": s.blocks.get(&h).map(|b| b.json["data"]["message"]["slot"].clone())}},
+                },
             })),
             None => not_found(),
         },

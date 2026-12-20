@@ -34,6 +34,9 @@ const MIB: u64 = 1 << 20;
 /// The shortest `--beacon.poll`: a shorter one hammers the beacon (or spins on a refused loopback
 /// connection) for no gain with 10 s or 12 s slots.
 const MIN_POLL: Duration = Duration::from_secs(1);
+/// The `--beacon.poll` of a source without an event stream when the flag is not given, on chains
+/// with a known slot grid (see `PollSchedule`). Such a chain polls by the schedule instead.
+pub(crate) const DEFAULT_BEACON_POLL: Duration = Duration::from_secs(10);
 /// The chains the node follows, for the `--chain` help and errors.
 const CHAINS: &str = "369, 943, 1 or 11155111";
 
@@ -465,9 +468,10 @@ pub struct LiteArgs {
     /// committee's signature decides the head: the default is 1, and a quorum above 1 is refused.
     #[arg(long = "beacon.quorum")]
     pub beacon_quorum: Option<u32>,
-    /// Poll interval when there is no SSE. At least 1s.
-    #[arg(long = "beacon.poll", value_parser = parse_duration, default_value = "10s")]
-    pub beacon_poll: Duration,
+    /// Poll interval when there is no SSE. At least 1s. Unset: poll near each slot start, timed
+    /// from the chain's genesis and slot time (see the README).
+    #[arg(long = "beacon.poll", value_parser = parse_duration)]
+    pub beacon_poll: Option<Duration>,
     /// Finalized anchor source. Default on 369: `https://checkpoint.pulsechain.com`; on 1:
     /// `https://mainnet.checkpoint.sigp.io`; on 11155111:
     /// `https://checkpoint-sync.sepolia.ethpandaops.io`. 943 has no default: give this flag or
@@ -862,8 +866,11 @@ pub struct LiteConfig {
     pub beacon_urls: Vec<Url>,
     /// Beacons that must agree.
     pub beacon_quorum: u32,
-    /// Poll interval.
+    /// Poll interval. Without `--beacon.poll`, the interval a source without an event stream waits
+    /// when it has no slot schedule.
     pub beacon_poll: Duration,
+    /// True when `--beacon.poll` is not given: the poll follows the chain's slot grid.
+    pub beacon_poll_scheduled: bool,
     /// Finalized anchor source.
     pub anchor_url: Url,
     /// Anchor re-check interval.
@@ -999,7 +1006,8 @@ impl Default for LiteConfig {
             disk_limit: 3 * GIB,
             beacon_urls: Vec::new(),
             beacon_quorum: 1,
-            beacon_poll: Duration::from_secs(10),
+            beacon_poll: DEFAULT_BEACON_POLL,
+            beacon_poll_scheduled: false,
             anchor_url: Url::parse("https://checkpoint.pulsechain.com").expect("valid"),
             anchor_recheck: Duration::from_secs(600),
             peers: Vec::new(),
@@ -1044,6 +1052,7 @@ impl LiteArgs {
 
     /// [`Self::into_config`] on a box with `memory`, or one whose memory is not found.
     fn into_config_with(self, memory: Option<Memory>) -> Result<LiteConfig, ConfigError> {
+        let beacon_poll = self.beacon_poll.unwrap_or(DEFAULT_BEACON_POLL);
         if looks_like_url(&self.datadir.display().to_string()) {
             return Err(ConfigError::DatadirLooksLikeUrl);
         }
@@ -1110,7 +1119,7 @@ impl LiteArgs {
             return Err(ConfigError::SharedBeaconHost);
         }
         for (flag, value) in [
-            ("--beacon.poll", self.beacon_poll),
+            ("--beacon.poll", beacon_poll),
             ("--finalized.recheck", self.finalized_recheck),
             ("--head.max-age", self.head_max_age),
             ("--rpc.evmtimeout", self.rpc_evmtimeout),
@@ -1126,7 +1135,7 @@ impl LiteArgs {
                 min: MIN_SNAP_PROBE,
             });
         }
-        if self.beacon_poll < MIN_POLL {
+        if beacon_poll < MIN_POLL {
             return Err(ConfigError::DurationTooShort { flag: "--beacon.poll", min: MIN_POLL });
         }
         // The anchor check downloads a block from a third-party server each time.
@@ -1184,19 +1193,19 @@ impl LiteArgs {
         // A sync-committee head is a slot older: its signature comes in the next block.
         let slot = slot_of(self.chain);
         if sync_committee {
-            if self.head_max_age <= slot * 2 + self.beacon_poll {
+            if self.head_max_age <= slot * 2 + beacon_poll {
                 tracing::warn!(
                     head_max_age = ?self.head_max_age,
-                    beacon_poll = ?self.beacon_poll,
+                    beacon_poll = ?beacon_poll,
                     "--head.max-age is not above two slots plus --beacon.poll: a sync-committee \
                      head is one slot behind, so latest and state reads answer \"head is stale\" \
                      between updates"
                 );
             }
-        } else if self.head_max_age <= slot + self.beacon_poll {
+        } else if self.head_max_age <= slot + beacon_poll {
             tracing::warn!(
                 head_max_age = ?self.head_max_age,
-                beacon_poll = ?self.beacon_poll,
+                beacon_poll = ?beacon_poll,
                 "--head.max-age is not above one slot plus --beacon.poll: without an event stream \
                  latest and state reads answer \"head is stale\" between polls"
             );
@@ -1234,7 +1243,8 @@ impl LiteArgs {
             disk_limit,
             beacon_urls,
             beacon_quorum,
-            beacon_poll: self.beacon_poll,
+            beacon_poll,
+            beacon_poll_scheduled: self.beacon_poll.is_none(),
             anchor_url,
             anchor_recheck: self.finalized_recheck,
             discovery: self.discovery.map_or(self.peer.is_empty(), |t| t == Toggle::On),
@@ -1577,7 +1587,7 @@ mod tests {
     fn duration_flag(flag: &str, s: &str) -> Result<Duration, clap::Error> {
         let a = parse(&["--beacon.url=https://a", &format!("--{flag}={s}")])?;
         Ok(match flag {
-            "beacon.poll" => a.beacon_poll,
+            "beacon.poll" => a.beacon_poll.unwrap_or(DEFAULT_BEACON_POLL),
             "finalized.recheck" => a.finalized_recheck,
             "rpc.evmtimeout" => a.rpc_evmtimeout,
             "snap.probe-timeout" => a.snap_probe_timeout,
@@ -1989,6 +1999,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unset_poll_follows_the_slot_grid_and_a_set_one_does_not() {
+        let config = |args: &[&str]| {
+            parse(&[&["--beacon.url=https://a"], args].concat()).unwrap().into_config().unwrap()
+        };
+        assert!(config(&[]).beacon_poll_scheduled);
+        assert!(!config(&["--beacon.poll=10s"]).beacon_poll_scheduled);
+    }
+
+    #[test]
     fn poll_and_recheck_have_a_floor() {
         let cfg = |flag: &str| parse(&["--beacon.url=https://a", flag]).unwrap().into_config();
         for (flag, want) in [
@@ -2271,6 +2290,7 @@ mod tests {
                     MAX_CACHE_BYTES >> 30
                 ),
             ),
+            ("beacon.poll", "the chain's slot grid, `10s` on a chain without one".to_owned()),
             ("checkpoint", {
                 let slot = |chain| beacon_network(chain).unwrap().checkpoint.unwrap().slot;
                 format!(

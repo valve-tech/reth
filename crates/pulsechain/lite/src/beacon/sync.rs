@@ -1527,6 +1527,7 @@ mod tests {
             let file = setup.datadir.map(|dir| SyncCommitteeFile::new(&dir, 369));
             let chain = Arc::new(HeaderChain::new());
             let cfg = FollowConfig {
+                schedule: None,
                 urls: sources.iter().map(Fake::beacon_url).collect(),
                 quorum: setup.quorum,
                 poll: Duration::from_millis(50),
@@ -2768,6 +2769,7 @@ mod tests {
         anchor.set_anchor_block(&block);
         let chain = Arc::new(HeaderChain::new());
         let cfg = FollowConfig {
+            schedule: None,
             urls: vec![fake.beacon_url()],
             quorum: 1,
             poll: Duration::from_millis(50),

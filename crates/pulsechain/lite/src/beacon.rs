@@ -6,11 +6,12 @@
 //! of the host (see [`host_label`]).
 //!
 //! Per source, SSE (`/eth/v1/events`) is used when it works, with `headers/head` fetched once at
-//! start. Otherwise the source is polled: `headers/head` every `--beacon.poll`, the finality
-//! checkpoint every sixth poll, SSE retried at most once a minute. A head reported by at least
-//! `--beacon.quorum` sources is turned into an execution block (see [`crate::payload`]), its
-//! ancestry is completed through beacon `parent_root`s down to a held block, and the head moves.
-//! A head or block a source marks `execution_optimistic` is not used: that source has not
+//! start. Otherwise the source is polled: without `--beacon.poll`, near each slot start from the
+//! chain's genesis and slot time (see [`poll_wait`]), and with it every `--beacon.poll`. The
+//! finality checkpoint is read once a minute, SSE retried at most once a minute. A head reported by
+//! at least `--beacon.quorum` sources is turned into an execution block (see [`crate::payload`]),
+//! its ancestry is completed through beacon `parent_root`s down to a held block, and the head
+//! moves. A head or block a source marks `execution_optimistic` is not used: that source has not
 //! validated the payload.
 //!
 //! With `--head.confirm=peer` (the default) a new head also needs a static `--peer` to report
@@ -41,7 +42,7 @@ use crate::{
 };
 use alloy_primitives::B256;
 use futures::StreamExt;
-use reth_pulsechain_forks::network::PulsechainBeacon;
+use reth_pulsechain_forks::network::{beacon_network, PulsechainBeacon};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -79,8 +80,14 @@ pub const MAX_BACKWARD_SECS: u64 = 20;
 pub const MIN_SSE_IDLE: Duration = Duration::from_secs(15);
 /// The shortest interval of the `headers/head` poll while an event stream is open.
 pub const MIN_SSE_WATCHDOG: Duration = Duration::from_secs(2);
-/// The finality checkpoint is read every this many polls.
+/// The finality checkpoint is read every this many `--beacon.poll` intervals.
 pub const FINALITY_EVERY: u64 = 6;
+/// A scheduled source is polled this often while the slot's block is due, see [`poll_wait`].
+pub const POLL_STEP: Duration = Duration::from_millis(500);
+/// How far into a slot its block is due. The slot's proposer has missed it, or is late, after it.
+pub const POLL_WINDOW: Duration = Duration::from_secs(3);
+/// A scheduled source is polled this often for a block later than [`POLL_WINDOW`].
+pub const LATE_POLL_STEP: Duration = Duration::from_secs(2);
 /// The shortest poll and anchor re-check interval: at zero, the poll and anchor loops spin.
 pub const MIN_POLL: Duration = Duration::from_millis(100);
 
@@ -335,6 +342,12 @@ impl BeaconClient {
 
     /// The beacon head root (`headers/head`), unless the source has not validated its payload.
     pub async fn head_root(&self) -> Result<B256, SourceError> {
+        self.head().await.map(|(root, _)| root)
+    }
+
+    /// [`Self::head_root`], with the slot the source says the head is of. The slot only times the
+    /// next poll of this source.
+    async fn head(&self) -> Result<(B256, Option<u64>), SourceError> {
         let v = self
             .get_json(
                 "/eth/v1/beacon/headers/head",
@@ -345,7 +358,11 @@ impl BeaconClient {
             )
             .await?;
         match optimistic(&v) {
-            Some(false) => root_at(&v, &["data", "root"]),
+            Some(false) => {
+                let slot = v.pointer("/data/header/message/slot").and_then(Value::as_str);
+                let slot = slot.and_then(|slot| slot.parse().ok());
+                root_at(&v, &["data", "root"]).map(|root| (root, slot))
+            }
             Some(true) => Err(SourceError::Optimistic),
             None => Err(SourceError::Body),
         }
@@ -565,8 +582,16 @@ pub(crate) enum Shape {
 
 use Shape::{List, Object, Scalar};
 
-pub(crate) static HEAD_SHAPE: Shape =
-    Object(&[("execution_optimistic", Scalar), ("data", Object(&[("root", Scalar)]))]);
+pub(crate) static HEAD_SHAPE: Shape = Object(&[
+    ("execution_optimistic", Scalar),
+    (
+        "data",
+        Object(&[
+            ("root", Scalar),
+            ("header", Object(&[("message", Object(&[("slot", Scalar)]))])),
+        ]),
+    ),
+]);
 pub(crate) static FINALITY_SHAPE: Shape =
     Object(&[("data", Object(&[("finalized", Object(&[("root", Scalar)]))]))]);
 pub(crate) static SSE_HEAD_SHAPE: Shape =
@@ -947,6 +972,62 @@ pub(crate) fn parse_sse_block(block: &str, topics: Topics) -> Option<Event> {
     }
 }
 
+/// The chain's slot grid, for polls timed to the blocks due at slot starts.
+#[derive(Clone)]
+pub struct PollSchedule {
+    /// The beacon chain's genesis time, in Unix seconds.
+    pub genesis_time: u64,
+    /// The slot length.
+    pub slot: Duration,
+    /// The local clock as Unix time. A test replaces it.
+    pub clock: Arc<dyn Fn() -> Duration + Send + Sync>,
+}
+
+impl std::fmt::Debug for PollSchedule {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PollSchedule")
+            .field("genesis_time", &self.genesis_time)
+            .field("slot", &self.slot)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The local clock as Unix time.
+pub fn system_clock() -> Arc<dyn Fn() -> Duration + Send + Sync> {
+    Arc::new(|| SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+/// The wait before the next poll at Unix time `now`, when the source's head is of `head_slot`.
+/// Once it has the block of the slot, the next poll is one [`POLL_STEP`] into the next slot. Until
+/// then polls are a step apart in the [`POLL_WINDOW`], and a [`LATE_POLL_STEP`] apart after it.
+fn poll_wait(now: Duration, head_slot: Option<u64>, schedule: &PollSchedule) -> Duration {
+    let since_genesis = now.saturating_sub(Duration::from_secs(schedule.genesis_time));
+    let slot = since_genesis.as_secs() / schedule.slot.as_secs().max(1);
+    let into_slot =
+        since_genesis.saturating_sub(Duration::from_secs(slot * schedule.slot.as_secs()));
+    let next_slot = schedule.slot.saturating_sub(into_slot) + POLL_STEP;
+    if head_slot.is_some_and(|head| head >= slot) {
+        return next_slot;
+    }
+    if into_slot < POLL_WINDOW {
+        return POLL_STEP;
+    }
+    LATE_POLL_STEP.min(next_slot)
+}
+
+/// The slot grid of `config`'s chain, when `--beacon.poll` is not given; `None` for a fixed poll.
+fn poll_schedule(config: &LiteConfig) -> Option<PollSchedule> {
+    if !config.beacon_poll_scheduled {
+        return None;
+    }
+    let network = beacon_network(config.chain_id)?;
+    Some(PollSchedule {
+        genesis_time: network.beacon.genesis_time,
+        slot: Duration::from_secs(network.beacon.seconds_per_slot),
+        clock: system_clock(),
+    })
+}
+
 /// What the follower needs from the configuration.
 #[derive(Clone)]
 pub struct FollowConfig {
@@ -970,6 +1051,8 @@ pub struct FollowConfig {
     pub max_anchor_age: Duration,
     /// The chain's fork schedule: a payload must have the shape of the fork at its timestamp.
     pub forks: ForkSchedule,
+    /// The poll schedule of a source without an event stream, or `None` for a fixed `poll`.
+    pub schedule: Option<PollSchedule>,
 }
 
 impl std::fmt::Debug for FollowConfig {
@@ -1000,6 +1083,7 @@ impl From<&LiteConfig> for FollowConfig {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: MAX_ANCHOR_AGE,
+            schedule: poll_schedule(c),
             forks: ForkSchedule::for_chain(c.chain_id)
                 .unwrap_or_else(|| ForkSchedule::fixed(crate::payload::Profile::Shanghai)),
         }
@@ -2090,7 +2174,7 @@ impl Follower {
         let mut reconnect = false;
         // Immediate event-stream reconnects in a row, see `quick_reconnect`.
         let mut quick: u32 = 0;
-        let mut polls: u64 = 0;
+        let mut last_finality_read = Instant::now();
         let mut last_fin: Option<B256> = None;
         loop {
             if reconnect || last_sse.is_none_or(|t| t.elapsed() >= self.cfg.sse_retry) {
@@ -2147,12 +2231,22 @@ impl Follower {
                     }
                 }
             }
-            if let Some(root) =
-                note_answer(&mut failing, "headers/head", client.host(), client.head_root().await)
+            let head = client.head().await;
+            // A source validates a new block within its slot: worth the next step of the schedule.
+            let backs_off = head.as_ref().is_err_and(|e| *e != SourceError::Optimistic);
+            let mut head_slot = None;
+            if let Some((root, slot)) =
+                note_answer(&mut failing, "headers/head", client.host(), head)
             {
+                head_slot = slot;
                 tx.send(idx, root);
             }
-            if polls % FINALITY_EVERY == FINALITY_EVERY - 1 &&
+            let finality_due =
+                last_finality_read.elapsed() >= self.cfg.poll * FINALITY_EVERY as u32;
+            if finality_due {
+                last_finality_read = Instant::now();
+            }
+            if finality_due &&
                 let Some(root) = note_answer(
                     &mut finality_failing,
                     "finality_checkpoints",
@@ -2166,8 +2260,11 @@ impl Follower {
                 }
                 last_fin = Some(root);
             }
-            polls += 1;
-            sleep(self.cfg.poll).await;
+            let wait = match &self.cfg.schedule {
+                Some(schedule) if !backs_off => poll_wait((schedule.clock)(), head_slot, schedule),
+                _ => self.cfg.poll,
+            };
+            sleep(wait).await;
         }
     }
 
@@ -3367,6 +3464,8 @@ mod tests {
     use parking_lot::Mutex;
 
     const START: u64 = 1000;
+    /// The genesis of the scheduled rig, in Unix seconds.
+    const GENESIS_UNIX: u64 = 1_700_000_000;
     /// The fake chain's timestamps are from 2023: accept any anchor age.
     const TEST_ANCHOR_AGE: Duration = Duration::from_secs(1 << 40);
 
@@ -3385,6 +3484,23 @@ mod tests {
         }
 
         async fn start_with(sse: bool, fork: Fork, poll_ms: u64, peer: Option<Arc<Peer>>) -> Self {
+            Self::start_on(sse, fork, poll_ms, peer, None).await
+        }
+
+        /// A rig whose source polls by the slot grid of `GENESIS_UNIX` (10 s slots) on `clock`.
+        async fn start_scheduled(clock: Arc<dyn Fn() -> Duration + Send + Sync>) -> Self {
+            let schedule =
+                PollSchedule { genesis_time: GENESIS_UNIX, slot: Duration::from_secs(10), clock };
+            Self::start_on(false, Fork::Cancun, 10_000, None, Some(schedule)).await
+        }
+
+        async fn start_on(
+            sse: bool,
+            fork: Fork,
+            poll_ms: u64,
+            peer: Option<Arc<Peer>>,
+            schedule: Option<PollSchedule>,
+        ) -> Self {
             let beacon = Fake::start(sse, false).await;
             let anchor = Fake::start(false, true).await;
             let fc = FakeChain::new(fork, START);
@@ -3403,6 +3519,7 @@ mod tests {
                 anchor_gap: MIN_ANCHOR_GAP,
                 failed_ttl: Duration::from_secs(60),
                 max_anchor_age: TEST_ANCHOR_AGE,
+                schedule,
                 forks: crate::payload::fake::forks(fork),
             };
             let metrics = LiteMetrics::new();
@@ -3434,6 +3551,79 @@ mod tests {
         fn drop(&mut self) {
             self.task.abort();
         }
+    }
+
+    /// The follower reads each block within a step of its arrival, and then leaves the source alone
+    /// until the next slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_scheduled_source_follows_each_slot_within_a_step() {
+        let origin = tokio::time::Instant::now();
+        let clock: Arc<dyn Fn() -> Duration + Send + Sync> =
+            Arc::new(move || Duration::from_secs(GENESIS_UNIX + 10 * START) + origin.elapsed());
+        let mut r = Rig::start_scheduled(clock).await;
+        r.wait_head(START).await;
+        // Past the polls of the start.
+        tokio::time::sleep_until(origin + Duration::from_secs(5)).await;
+        let polls_before = r.beacon.calls("/eth/v1/beacon/headers/head");
+        let mut delays = Vec::new();
+        for slot in 1..=5u32 {
+            // The block of slot `slot` reaches the beacon 0.2 s after the slot starts.
+            tokio::time::sleep_until(
+                origin + Duration::from_secs(10 * u64::from(slot)) + Duration::from_millis(200),
+            )
+            .await;
+            let block = r.fc.next();
+            r.beacon.push(&block);
+            let pushed = tokio::time::Instant::now();
+            r.wait_head(START + u64::from(slot)).await;
+            delays.push(pushed.elapsed());
+        }
+        delays.sort();
+        assert!(delays[2] < Duration::from_secs(1), "median delay {:?} in {delays:?}", delays[2]);
+        assert!(delays[4] < Duration::from_millis(1_500), "worst delay {:?}", delays[4]);
+        let polls = r.beacon.calls("/eth/v1/beacon/headers/head") - polls_before;
+        assert_eq!(polls, 5, "headers/head polls for five blocks");
+        // A block 6 s into its slot is read in that slot.
+        tokio::time::sleep_until(origin + Duration::from_secs(66)).await;
+        let late = r.fc.next();
+        r.beacon.push(&late);
+        let pushed = tokio::time::Instant::now();
+        r.wait_head(START + 6).await;
+        assert!(pushed.elapsed() <= LATE_POLL_STEP + POLL_STEP, "{:?}", pushed.elapsed());
+    }
+
+    /// A source still validating the slot's block is asked again in the slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_scheduled_source_with_an_optimistic_head_is_asked_again_in_the_slot() {
+        let origin = tokio::time::Instant::now();
+        let clock: Arc<dyn Fn() -> Duration + Send + Sync> =
+            Arc::new(move || Duration::from_secs(GENESIS_UNIX + 10 * START) + origin.elapsed());
+        let mut r = Rig::start_scheduled(clock).await;
+        r.wait_head(START).await;
+        tokio::time::sleep_until(origin + Duration::from_secs(10)).await;
+        r.beacon.state.lock().optimistic = true;
+        let block = r.fc.next();
+        r.beacon.push(&block);
+        tokio::time::sleep_until(origin + Duration::from_millis(11_200)).await;
+        r.beacon.state.lock().optimistic = false;
+        r.wait_head(START + 1).await;
+        assert!(origin.elapsed() < Duration::from_secs(12), "{:?}", origin.elapsed());
+    }
+
+    /// A source whose headers/head fails keeps the fixed `--beacon.poll`, so its error backoff
+    /// is as it was: about six requests a minute, not six a slot.
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_scheduled_source_keeps_the_fixed_poll() {
+        let origin = tokio::time::Instant::now();
+        let clock: Arc<dyn Fn() -> Duration + Send + Sync> =
+            Arc::new(move || Duration::from_secs(GENESIS_UNIX + 10 * START) + origin.elapsed());
+        let r = Rig::start_scheduled(clock).await;
+        r.wait_head(START).await;
+        r.beacon.answer("/eth/v1/beacon/headers/head", "500 Internal Server Error", "{}");
+        let before = r.beacon.calls("/eth/v1/beacon/headers/head");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        let polls = r.beacon.calls("/eth/v1/beacon/headers/head") - before;
+        assert!((5..=8).contains(&polls), "{polls} headers/head polls in 60 s");
     }
 
     #[tokio::test]
@@ -3645,6 +3835,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_millis(200),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let follower = Arc::new(
@@ -3846,6 +4037,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let f = Follower::new(cfg, chain.clone(), LiteMetrics::new()).with_confirm(peer);
@@ -3868,6 +4060,7 @@ mod tests {
         anchor.set_anchor_block(fc.head());
         let chain = Arc::new(HeaderChain::new());
         let cfg = FollowConfig {
+            schedule: None,
             urls: vec![beacon.beacon_url()],
             quorum: 1,
             poll: Duration::from_millis(50),
@@ -3897,6 +4090,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let task =
@@ -4159,6 +4353,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let f = Follower::new(cfg, Arc::new(HeaderChain::new()), LiteMetrics::new());
@@ -4374,6 +4569,7 @@ mod tests {
             anchor_gap: Duration::from_millis(100),
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let task =
@@ -4489,6 +4685,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_millis(200),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let task =
@@ -4986,6 +5183,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let f = Arc::new(Follower::new(cfg, chain.clone(), LiteMetrics::new()));
@@ -5028,6 +5226,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let task =
@@ -5076,6 +5275,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_millis(200),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(fork),
         };
         let follower = Arc::new(Follower::new(cfg, chain.clone(), LiteMetrics::new()));
@@ -5182,6 +5382,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         }
     }
@@ -6992,6 +7193,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let f = Follower::new(cfg, chain.clone(), LiteMetrics::new()).with_confirm(peers.clone());
@@ -7046,6 +7248,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let f = Follower::new(cfg, chain.clone(), LiteMetrics::new()).with_confirm(peer.clone());
@@ -7354,6 +7557,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let f = Arc::new(Follower::new(cfg, chain.clone(), LiteMetrics::new()));
@@ -7410,6 +7614,7 @@ mod tests {
             sse_retry: Duration::from_secs(60),
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             anchor_gap: MIN_ANCHOR_GAP,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
@@ -7618,6 +7823,7 @@ mod tests {
                 anchor_gap: MIN_ANCHOR_GAP,
                 failed_ttl: Duration::ZERO,
                 max_anchor_age: TEST_ANCHOR_AGE,
+                schedule: None,
                 forks: crate::payload::fake::forks(Fork::Cancun),
             }),
             "follows https://one.example; finalized checked against https://checkpoint.example"
@@ -8191,6 +8397,7 @@ mod tests {
             anchor_gap: MIN_ANCHOR_GAP,
             failed_ttl: Duration::from_secs(60),
             max_anchor_age: TEST_ANCHOR_AGE,
+            schedule: None,
             forks: crate::payload::fake::forks(Fork::Cancun),
         };
         let task =
@@ -8736,5 +8943,78 @@ mod tests {
             Some(SourceError::Timeout)
         );
         assert!(started.elapsed() < Duration::from_millis(450), "{:?}", started.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    const GENESIS: u64 = 1_000;
+
+    fn schedule(slot_secs: u64) -> PollSchedule {
+        PollSchedule {
+            genesis_time: GENESIS,
+            slot: Duration::from_secs(slot_secs),
+            clock: system_clock(),
+        }
+    }
+
+    /// The wait `ms` after genesis, in milliseconds, when the source's head is of `head_slot`.
+    fn wait_at(ms: u64, head_slot: Option<u64>) -> u128 {
+        let now = Duration::from_secs(GENESIS) + Duration::from_millis(ms);
+        poll_wait(now, head_slot, &schedule(10)).as_millis()
+    }
+
+    #[test]
+    fn a_source_with_the_block_of_the_slot_is_left_until_the_next_one() {
+        assert_eq!(wait_at(20_500, Some(2)), 10_000);
+        assert_eq!(wait_at(29_000, Some(2)), 1_500);
+        // A slot from the future holds back only this source, and only for a slot.
+        assert_eq!(wait_at(20_500, Some(u64::MAX)), 10_000);
+    }
+
+    #[test]
+    fn a_source_without_it_is_asked_often_while_it_is_due_then_less() {
+        for head_slot in [None, Some(1)] {
+            assert_eq!(wait_at(20_500, head_slot), 500);
+            assert_eq!(wait_at(22_900, head_slot), 500);
+            assert_eq!(wait_at(23_000, head_slot), 2_000);
+            assert_eq!(wait_at(29_000, head_slot), 1_500, "the next slot's first poll");
+        }
+    }
+
+    #[test]
+    fn before_genesis_the_source_is_still_asked() {
+        assert_eq!(poll_wait(Duration::ZERO, None, &schedule(10)), POLL_STEP);
+    }
+
+    #[test]
+    fn each_chain_has_its_own_genesis_and_slot() {
+        let expected = [
+            (369, 1_683_785_555, 10),
+            (943, 1_681_356_369, 10),
+            (1, 1_606_824_023, 12),
+            (11_155_111, 1_655_733_600, 12),
+        ];
+        for (chain_id, genesis_time, slot_secs) in expected {
+            let config =
+                LiteConfig { chain_id, beacon_poll_scheduled: true, ..LiteConfig::default() };
+            let schedule = poll_schedule(&config).unwrap();
+            assert_eq!(
+                (schedule.genesis_time, schedule.slot),
+                (genesis_time, Duration::from_secs(slot_secs)),
+                "chain {chain_id}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_fixed_poll_or_an_unknown_chain_has_no_schedule() {
+        let fixed = LiteConfig { chain_id: 369, ..LiteConfig::default() };
+        let unknown =
+            LiteConfig { chain_id: 5, beacon_poll_scheduled: true, ..LiteConfig::default() };
+        assert!(poll_schedule(&fixed).is_none());
+        assert!(poll_schedule(&unknown).is_none());
     }
 }
