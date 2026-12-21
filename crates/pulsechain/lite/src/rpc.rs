@@ -1686,7 +1686,8 @@ impl Api {
         let missing = self.tips.missing(&blocks);
         let rules = self.tips.rules;
         if !missing.is_empty() {
-            let computed = run_blocking(&self.render_permits, move || {
+            // Not under the batch's one render place: every client waits while this is computed.
+            let computed = run_blocking_in(None, &self.render_permits, move || {
                 missing
                     .iter()
                     .map(|b| (b.hash, b.body.transactions.len(), tip::block_tips(b, rules)))
@@ -2343,6 +2344,15 @@ async fn run_blocking<T: Send + 'static>(
     f: impl FnOnce() -> T + Send + 'static,
 ) -> Result<T, RpcError> {
     let place = batch_place(BatchShare::current().as_ref(), |share| &share.renders).await;
+    run_blocking_in(place, permits, f).await
+}
+
+/// [`run_blocking`] with the batch's render `place` already taken, or none.
+async fn run_blocking_in<T: Send + 'static>(
+    place: Option<tokio::sync::OwnedSemaphorePermit>,
+    permits: &Arc<tokio::sync::Semaphore>,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RpcError> {
     let permit = permits.clone().acquire_owned().await.map_err(|e| render_failed(&e))?;
     // The permit moves into the task: a request that times out does not free it early.
     tokio::task::spawn_blocking(move || {

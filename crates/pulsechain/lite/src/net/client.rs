@@ -806,15 +806,18 @@ fn judge<T: Transport, R>(
     let (peer, started, seq) = sent;
     let due = match res {
         Ok(Check::Good(r)) => {
-            let was_quiet = {
+            let (was_quiet, banned) = {
+                let now = Instant::now().into_std();
                 let mut book = book.lock();
                 book.success(peer, started.elapsed());
-                book.answered(peer, Instant::now().into_std())
+                (book.answered(peer, now), book.is_banned(&peer, now))
             };
             if was_quiet {
                 wake.notify_waiters();
             }
-            transport.proven(peer);
+            if !banned {
+                transport.proven(peer);
+            }
             return Some(r);
         }
         Ok(Check::Bad) => {
@@ -1118,6 +1121,20 @@ mod tests {
         f.book().lock().success(pid(1), Duration::from_millis(1));
         f.fetch_account(root, A1).await.unwrap();
         assert_eq!(*t.proofs.lock(), vec![pid(2)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_good_answer_from_a_banned_peer_is_not_proof() {
+        let t = Mock::new();
+        let book = Mutex::new(PeerBook::default());
+        let judged = |answer| {
+            let sent = (pid(1), Instant::now(), None);
+            let (metrics, wake) = (LiteMetrics::new(), Notify::new());
+            judge(&book, t.as_ref(), &metrics, &wake, sent, Ok(answer), &mut false)
+        };
+        assert_eq!(judged(Check::Bad), None);
+        assert_eq!(judged(Check::Good(7)), Some(7), "a verified answer is still used");
+        assert!(t.proofs.lock().is_empty(), "a banned peer was remembered");
     }
 
     #[tokio::test(start_paused = true)]

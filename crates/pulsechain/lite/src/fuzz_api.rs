@@ -73,7 +73,7 @@ pub fn size_flags(raw: &str) -> [Option<usize>; 2] {
 /// order.
 pub fn duration_flags(raw: &str) -> [Option<Duration>; 3] {
     [
-        parse_flag("beacon.poll", raw).map(|a| a.beacon_poll),
+        parse_flag("beacon.poll", raw).and_then(|a| a.beacon_poll),
         parse_flag("finalized.recheck", raw).map(|a| a.finalized_recheck),
         parse_flag("head.max-age", raw).map(|a| a.head_max_age),
     ]

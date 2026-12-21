@@ -713,6 +713,7 @@ impl LiteNetwork {
     /// The session is also dropped directly: reth ignores a reputation change for a peer it does
     /// not track. The peer book's own ban keeps the peer from being asked again either way.
     fn ban_discovered(&self, peer: PeerId) {
+        self.known.forget(peer);
         self.handle.reputation_change(peer, ReputationChangeKind::BadProtocol);
         self.handle.disconnect_peer(peer);
     }
@@ -781,8 +782,8 @@ impl LiteNetwork {
             .listener_port(0)
             .peer_config(peers_config)
             .add_rlpx_sub_protocol(snap.clone());
-        // reth's DNS discovery reads the system resolver config at start, and its error stops the
-        // node. hickory cannot parse a scoped nameserver such as `fe80::1%en0`, so run without it.
+        // reth's DNS discovery builds its resolver at start, and an error there stops the node, so
+        // run without it when the system lists no usable nameserver.
         let dns = opts.dns && dns_resolver_usable();
         if opts.discovery {
             let boot = opts.bootnodes.unwrap_or_else(|| match opts.chain_id {
@@ -846,7 +847,7 @@ impl LiteNetwork {
             });
             // Remembered peers are dialed beside discovery. The second dial covers a refusal
             // right after a quick restart (see `REDIAL_AFTER`).
-            let remembered = dial_plan(&known.peers(), opts.max_peers);
+            let remembered = dial_plan(&known.peers(), &net.statics, opts.max_peers);
             dial_all(&net, &remembered);
             let again = net.clone();
             runtime.spawn_task(async move {
@@ -990,6 +991,7 @@ impl Transport for LiteNetwork {
     fn ban(&self, peer: PeerId) {
         if self.statics.contains(&peer) {
             // The operator's node: drop the session; the peer book ignores it for a while.
+            self.known.forget(peer);
             self.handle.disconnect_peer(peer);
         } else {
             self.ban_discovered(peer);

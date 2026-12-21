@@ -308,7 +308,8 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   `lite_rounds_fetched_keys_total{method}`
   counts the keys of state (an account, a slot or a code hash) the runs missed and the node fetched
   and stored, and the code of each account an `eth_call` or `eth_estimateGas` round fetched. One
-  key can take several trie nodes. `lite_rounds_exhausted_total{method}` counts the requests that
+  key can take several trie nodes, and a key that several requests wait for in one fetch counts
+  once for each. `lite_rounds_exhausted_total{method}` counts the requests that
   still missed state after the round limit, 40 runs. The node's own state probe counts in none.
   In `error` and `error-and-warm` modes a request with misses makes one run and fetches nothing.
 

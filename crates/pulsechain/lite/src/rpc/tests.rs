@@ -6211,11 +6211,13 @@ mod batch_concurrency {
             "a state read waited"
         );
         drop(wide);
-        let mut single = Vec::new();
-        for _ in 0..BATCH_RECEIPT_READS {
-            let turn = receipt_places(&share, &item("eth_getTransactionReceipt")).now_or_never();
-            single.push(turn.expect("a single receipt read waited"));
-        }
+        let _held: Vec<_> = (0..BATCH_RECEIPT_READS)
+            .map(|_| {
+                let turn =
+                    receipt_places(&share, &item("eth_getTransactionReceipt")).now_or_never();
+                turn.expect("a single receipt read waited")
+            })
+            .collect();
         assert!(receipt_places(&share, &item("eth_getTransactionReceipt"))
             .now_or_never()
             .is_none());
@@ -6258,6 +6260,18 @@ mod batch_concurrency {
         let fetches = silent.0.lock().clone();
         assert_eq!(fetches.iter().filter(|keys| **keys >= 1_000).count(), 1, "{fetches:?}");
         assert!(fetches.contains(&1), "a small read waited for a large one: {fetches:?}");
+    }
+
+    /// Other clients wait for the one that computes the tip, so it must not wait for its batch.
+    #[tokio::test]
+    async fn the_tip_is_computed_while_a_batch_renders_another_item() {
+        let (_r, api, _) = tipped_chain(3);
+        let share = BatchShare::new(BATCH_RECEIPT_READS);
+        let _rendering = share.renders.clone().try_acquire_owned().unwrap();
+        let head = api.chain.head().unwrap();
+        let tip = BATCH_SHARE.scope(share, api.suggested_tip(&head));
+        let tip = tokio::time::timeout(Duration::from_secs(5), tip).await;
+        assert!(tip.expect("the tip waited for the batch").is_ok());
     }
 
     #[tokio::test]

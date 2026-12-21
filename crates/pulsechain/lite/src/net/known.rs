@@ -4,7 +4,7 @@
 //! in it stops a start.
 
 use parking_lot::Mutex;
-use reth_network_peers::NodeRecord;
+use reth_network_peers::{NodeRecord, PeerId};
 use std::{
     collections::HashSet,
     io,
@@ -75,11 +75,11 @@ pub fn render(peers: &[KnownPeer]) -> String {
 /// Reads the file at `path` at `now`, bounded. A missing or unreadable file gives no peers.
 pub fn load(path: &Path, now: u64) -> Vec<KnownPeer> {
     use std::io::Read;
-    let mut text = String::new();
+    let mut bytes = Vec::new();
     let read = std::fs::File::open(path)
-        .and_then(|file| file.take(MAX_FILE_BYTES).read_to_string(&mut text));
+        .and_then(|file| file.take(MAX_FILE_BYTES).read_to_end(&mut bytes));
     match read {
-        Ok(_) => parse(&text, now),
+        Ok(_) => parse(&String::from_utf8_lossy(&bytes), now),
         Err(_) => Vec::new(),
     }
 }
@@ -111,10 +111,16 @@ pub fn prune(peers: &mut Vec<KnownPeer>, now: u64) -> bool {
     peers.len() != before
 }
 
-/// The peers to dial at start: the most recent `max_peers`. Capped at the discovered budget, so
-/// remembered peers never take a static peer's slot.
-pub fn dial_plan(peers: &[KnownPeer], max_peers: usize) -> Vec<NodeRecord> {
-    peers.iter().take(max_peers).map(|p| p.node).collect()
+/// The peers to dial at start: the most recent `max_peers` that are not in `statics`. Capped at the
+/// discovered budget, so remembered peers never take a static peer's slot. reth dials the static
+/// peers itself, and a dial from here would make one an ordinary peer.
+pub fn dial_plan(
+    peers: &[KnownPeer],
+    statics: &HashSet<PeerId>,
+    max_peers: usize,
+) -> Vec<NodeRecord> {
+    let nodes = peers.iter().map(|p| p.node).filter(|node| !statics.contains(&node.id));
+    nodes.take(max_peers).collect()
 }
 
 #[derive(Debug, Default)]
@@ -150,6 +156,14 @@ impl Known {
         if remember(&mut state.peers, node, now) {
             state.dirty = true;
         }
+    }
+
+    /// Forgets `peer`: it sent data that failed verification, or does not fit this chain.
+    pub fn forget(&self, peer: PeerId) {
+        let mut state = self.state.lock();
+        let before = state.peers.len();
+        state.peers.retain(|p| p.node.id != peer);
+        state.dirty |= state.peers.len() != before;
     }
 
     /// Forgets stale peers and writes the file when it changed. A write error is logged and does
@@ -236,8 +250,8 @@ mod tests {
     #[test]
     fn a_dial_plan_takes_the_most_recent_up_to_the_budget() {
         let peers = vec![known(1, 50), known(2, 40), known(3, 30)];
-        assert_eq!(dial_plan(&peers, 2), vec![node(1), node(2)]);
-        assert!(dial_plan(&peers, 0).is_empty());
+        assert_eq!(dial_plan(&peers, &HashSet::new(), 2), vec![node(1), node(2)]);
+        assert!(dial_plan(&peers, &HashSet::new(), 0).is_empty());
     }
 
     #[test]
@@ -248,5 +262,35 @@ mod tests {
         save(&path, &[known(1, 50), known(2, 60)]).unwrap();
         assert_eq!(load(&path, 100), vec![known(2, 60), known(1, 50)]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_remembered_static_peer_is_left_to_the_static_dial() {
+        let statics = HashSet::from([node(2).id]);
+        let peers = [known(2, 30), known(1, 20), known(3, 10)];
+        assert_eq!(dial_plan(&peers, &statics, 2), vec![node(1), node(3)]);
+    }
+
+    #[test]
+    fn a_line_that_is_not_utf8_drops_only_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KNOWN_PEERS_FILE);
+        let mut bytes = render(&[known(1, 10)]).into_bytes();
+        bytes.extend(b"\xff\n");
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(load(&path, 100), vec![known(1, 10)]);
+    }
+
+    #[test]
+    fn a_forgotten_peer_leaves_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(KNOWN_PEERS_FILE);
+        let store = Known::open(Some(path.clone()), 100);
+        store.proven(node(1), 100);
+        store.proven(node(2), 100);
+        store.flush(100);
+        store.forget(node(1).id);
+        store.flush(101);
+        assert_eq!(load(&path, 101), vec![known(2, 100)]);
     }
 }
