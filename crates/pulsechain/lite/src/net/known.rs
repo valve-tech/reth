@@ -177,6 +177,7 @@ impl Known {
         state.dirty = false;
         let Some(path) = &self.path else { return };
         if let Err(e) = save(path, &state.peers) {
+            state.dirty = true;
             tracing::warn!(%e, "could not write the remembered peers file");
         }
     }
@@ -279,6 +280,21 @@ mod tests {
         bytes.extend(b"\xff\n");
         std::fs::write(&path, bytes).unwrap();
         assert_eq!(load(&path, 100), vec![known(1, 10)]);
+    }
+
+    #[test]
+    fn a_change_whose_write_failed_is_written_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, "a file where the directory belongs").unwrap();
+        let path = blocked.join(KNOWN_PEERS_FILE);
+        let store = Known::open(Some(path.clone()), 100);
+        store.proven(node(1), 100);
+        store.flush(100);
+        assert!(load(&path, 100).is_empty(), "the write did not fail");
+        std::fs::remove_file(&blocked).unwrap();
+        store.flush(101);
+        assert_eq!(load(&path, 101), vec![known(1, 100)]);
     }
 
     #[test]

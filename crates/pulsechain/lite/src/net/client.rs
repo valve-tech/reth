@@ -817,6 +817,11 @@ fn judge<T: Transport, R>(
             }
             if !banned {
                 transport.proven(peer);
+                // Another answer may have banned it since: the ban must come last. Not under the
+                // book's lock, as `proven` can wait for a disk write.
+                if book.lock().is_banned(&peer, Instant::now().into_std()) {
+                    transport.ban(peer);
+                }
             }
             return Some(r);
         }
@@ -967,6 +972,8 @@ mod tests {
         /// Per-peer delays by call number, in place of the fixed delay.
         delays: Mutex<HashMap<PeerId, Delays>>,
         proofs: Mutex<Vec<PeerId>>,
+        /// Runs once inside `proven`, as another request's answer would.
+        during_proof: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     /// Counts a mock request as ended also when the fetcher drops it.
@@ -993,6 +1000,7 @@ mod tests {
                 max_inflight: AtomicUsize::new(0),
                 delays: Mutex::default(),
                 proofs: Mutex::default(),
+                during_proof: Mutex::default(),
             })
         }
         fn add(&self, p: PeerId, delay: Duration, b: Behavior) {
@@ -1016,6 +1024,9 @@ mod tests {
             self.dropped.lock().push(peer);
         }
         fn proven(&self, peer: PeerId) {
+            if let Some(run) = self.during_proof.lock().take() {
+                run();
+            }
             self.proofs.lock().push(peer);
         }
         async fn snap(
@@ -1135,6 +1146,21 @@ mod tests {
         assert_eq!(judged(Check::Bad), None);
         assert_eq!(judged(Check::Good(7)), Some(7), "a verified answer is still used");
         assert!(t.proofs.lock().is_empty(), "a banned peer was remembered");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_banned_while_its_proof_is_recorded_is_banned_again_after_it() {
+        let t = Mock::new();
+        let book = Arc::new(Mutex::new(PeerBook::default()));
+        let other = book.clone();
+        *t.during_proof.lock() =
+            Some(Box::new(move || other.lock().ban(pid(1), Instant::now().into_std())));
+        let sent = (pid(1), Instant::now(), None);
+        let (metrics, wake) = (LiteMetrics::new(), Notify::new());
+        let good = Ok(Check::Good(7));
+        assert_eq!(judge(&book, t.as_ref(), &metrics, &wake, sent, good, &mut false), Some(7));
+        assert_eq!(*t.proofs.lock(), vec![pid(1)]);
+        assert_eq!(*t.banned.lock(), vec![pid(1)], "the late proof outlived the ban");
     }
 
     #[tokio::test(start_paused = true)]
