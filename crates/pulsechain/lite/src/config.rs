@@ -46,8 +46,8 @@ pub(crate) fn slot_of(chain_id: u64) -> Duration {
 }
 
 /// The execution chain spec of chain `chain_id`: `PulseChain`'s own, or reth's Ethereum mainnet
-/// and Sepolia specs, whose fork lists reach Osaka with its blob-parameter forks, and Amsterdam on
-/// Sepolia. `None` for a chain the node does not follow.
+/// and Sepolia specs, whose fork lists reach Amsterdam (on mainnet at 1800974423, 2027-01-26).
+/// `None` for a chain the node does not follow.
 pub fn chain_spec(chain_id: u64) -> Option<std::sync::Arc<reth_chainspec::ChainSpec>> {
     use reth_pulsechain_forks::chainspec as pulse;
     Some(match chain_id {
@@ -1339,6 +1339,23 @@ fn memory_budgets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Mainnet calls run Amsterdam's rules from its Gloas slot on; `PulseChain` schedules no
+    /// Amsterdam.
+    #[test]
+    fn mainnet_runs_amsterdam_from_1800974423_and_pulsechain_never() {
+        use reth_chainspec::{EthereumHardfork, EthereumHardforks};
+        let mainnet = chain_spec(ETHEREUM_MAINNET_CHAIN_ID).unwrap();
+        assert!(!mainnet.is_amsterdam_active_at_timestamp(1_800_974_422));
+        assert!(mainnet.is_amsterdam_active_at_timestamp(1_800_974_423));
+        for id in [369, 943] {
+            let spec = chain_spec(id).unwrap();
+            assert!(!spec.is_amsterdam_active_at_timestamp(u64::MAX));
+            assert!(!spec
+                .ethereum_fork_activation(EthereumHardfork::Amsterdam)
+                .active_at_timestamp(u64::MAX));
+        }
+    }
     use crate::memory::{MemorySource, CACHE_PERCENT, MIN_CACHE_BYTES};
     use proptest::prelude::*;
 

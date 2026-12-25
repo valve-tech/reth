@@ -248,9 +248,10 @@ pub const SEPOLIA_CHAIN_ID: u64 = 11_155_111;
 /// `/eth/v1/beacon/genesis` and `/eth/v1/config/fork_schedule` of two independent beacon APIs per
 /// chain: `ethereum-beacon-api.publicnode.com` and `lodestar-mainnet.chainsafe.io` for 1,
 /// `ethereum-sepolia-beacon-api.publicnode.com` and `lodestar-sepolia.chainsafe.io` for
-/// 11155111. Mainnet schedules no fork after Fulu; Sepolia runs Gloas since epoch 353024
-/// (2026-10-06). A new fork is one new entry here, and a source that schedules a fork the entry
-/// lacks fails the start checks.
+/// 11155111. Sepolia runs Gloas since epoch 353024 (2026-10-06). Mainnet's Gloas, epoch 505600
+/// (2027-01-26 14:40:23 UTC), was read on 2026-12-25 from the same mainnet config and from the
+/// `fork_schedule` of both mainnet APIs, and Lighthouse v9.0.0 schedules it. A new fork is one new
+/// entry here, and a source that schedules a fork the entry lacks fails the start checks.
 ///
 /// Mainnet has a checkpoint pin; refresh it as [`PulsechainNetwork::checkpoint`] says. Sepolia has
 /// none: give `--checkpoint` (see the reth-lite README).
@@ -294,6 +295,11 @@ pub const ETHEREUM_NETWORKS: [BeaconNetwork; 2] = [
                     fork: BeaconFork::Fulu,
                     version: [6, 0, 0, 0],
                     epoch: 411_392,
+                },
+                BeaconForkActivation {
+                    fork: BeaconFork::Gloas,
+                    version: [7, 0, 0, 0],
+                    epoch: 505_600,
                 },
             ],
         },
@@ -443,7 +449,11 @@ mod tests {
         assert_eq!(mainnet.seconds_per_slot, 12);
         assert_eq!(mainnet.fork_at_epoch(411_391).fork, BeaconFork::Electra);
         assert_eq!(mainnet.fork_at_epoch(411_392).fork, BeaconFork::Fulu);
-        assert_eq!(mainnet.fork_at_epoch(u64::MAX).version, [6, 0, 0, 0]);
+        assert_eq!(mainnet.fork_at_epoch(505_599).fork, BeaconFork::Fulu);
+        assert_eq!(mainnet.fork_at_epoch(505_600).fork, BeaconFork::Gloas);
+        assert_eq!(mainnet.fork_at_epoch(u64::MAX).version, [7, 0, 0, 0]);
+        // Gloas starts at the `amsterdamTime` of mainnet's execution spec.
+        assert_eq!(mainnet.genesis_time + 505_600 * 32 * 12, 1_800_974_423);
         let sepolia = beacon_network(SEPOLIA_CHAIN_ID).unwrap().beacon;
         assert_eq!(sepolia.fork_at_epoch(353_023).fork, BeaconFork::Fulu);
         assert_eq!(sepolia.fork_at_epoch(353_024).fork, BeaconFork::Gloas);

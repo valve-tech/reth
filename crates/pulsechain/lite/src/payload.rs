@@ -498,17 +498,19 @@ mod tests {
     }
 
     /// Ethereum's schedules come from reth's chain specs: Cancun and Prague payloads read, Osaka
-    /// keeps the Prague payload, and Sepolia's Amsterdam (Gloas) payload needs the envelope fields.
+    /// keeps the Prague payload, and Amsterdam's (Gloas) payload needs the envelope fields.
     #[test]
     fn ethereum_schedules_follow_the_chain_specs() {
-        // Mainnet: Shanghai 1681338455, Cancun 1710338135, Prague 1746612311, Osaka 1764798551.
+        // Mainnet: Shanghai 1681338455, Cancun 1710338135, Prague 1746612311, Osaka 1764798551,
+        // Amsterdam 1800974423.
         let m = ForkSchedule::for_chain(1).unwrap();
         assert_eq!(m.at(1_681_338_454), Profile::Paris);
         assert_eq!(m.at(1_681_338_455), Profile::Shanghai);
         assert_eq!(m.at(1_710_338_135), Profile::Cancun);
         assert_eq!(m.at(1_746_612_311), Profile::Prague);
         assert_eq!(m.at(1_764_798_551), Profile::Prague);
-        assert_eq!(m.at(u64::MAX), Profile::Prague);
+        assert_eq!(m.at(1_800_974_422), Profile::Prague);
+        assert_eq!(m.at(1_800_974_423), Profile::Amsterdam);
         // Sepolia: Prague 1741159776, Amsterdam 1791294816.
         let s = ForkSchedule::for_chain(11_155_111).unwrap();
         assert_eq!(s.at(1_741_159_776), Profile::Prague);

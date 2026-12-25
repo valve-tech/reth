@@ -1352,7 +1352,8 @@ Post-merge hard forks (timestamp based):
 - Prague                           @1746612311          blob: (target: 6, max: 9, fraction: 5007716)
 - Osaka                            @1764798551          blob: (target: 6, max: 9, fraction: 5007716)
 - Bpo1                             @1765290071          blob: (target: 10, max: 15, fraction: 8346193)
-- Bpo2                             @1767747671          blob: (target: 14, max: 21, fraction: 11684671)"
+- Bpo2                             @1767747671          blob: (target: 14, max: 21, fraction: 11684671)
+- Amsterdam                        @1800974423          blob: (target: 14, max: 21, fraction: 11684671)"
         );
     }
 
@@ -1785,6 +1786,60 @@ Post-merge hard forks (timestamp based):
                         next: mainnet::MAINNET_BPO1_TIMESTAMP,
                     },
                 ),
+                // First BPO1 block
+                (
+                    Head {
+                        number: 20000004,
+                        timestamp: mainnet::MAINNET_BPO1_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0xcba2a1c0")),
+                        next: mainnet::MAINNET_BPO2_TIMESTAMP,
+                    },
+                ),
+                // First BPO2 block
+                (
+                    Head {
+                        number: 20000004,
+                        timestamp: mainnet::MAINNET_BPO2_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x07c9462e")),
+                        next: mainnet::MAINNET_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // Last block before Amsterdam
+                (
+                    Head {
+                        number: 20000004,
+                        timestamp: mainnet::MAINNET_AMSTERDAM_TIMESTAMP - 1,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x07c9462e")),
+                        next: mainnet::MAINNET_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // First Amsterdam block
+                (
+                    Head {
+                        number: 20000004,
+                        timestamp: mainnet::MAINNET_AMSTERDAM_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0xb58019c7")), next: 0 },
+                ),
+                // After Amsterdam
+                (
+                    Head {
+                        number: 20000004,
+                        timestamp: mainnet::MAINNET_AMSTERDAM_TIMESTAMP + 1,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0xb58019c7")), next: 0 },
+                ),
             ],
         );
     }
@@ -1837,7 +1892,40 @@ Post-merge hard forks (timestamp based):
                         timestamp: hoodi::HOODI_BPO2_TIMESTAMP,
                         ..Default::default()
                     },
-                    ForkId { hash: ForkHash(hex!("0x23aa1351")), next: 0 },
+                    ForkId {
+                        hash: ForkHash(hex!("0x23aa1351")),
+                        next: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // Last block before Amsterdam.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP - 1,
+                        ..Default::default()
+                    },
+                    ForkId {
+                        hash: ForkHash(hex!("0x23aa1351")),
+                        next: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                    },
+                ),
+                // First Amsterdam block.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 },
+                ),
+                // After Amsterdam.
+                (
+                    Head {
+                        number: 0,
+                        timestamp: hoodi::HOODI_AMSTERDAM_TIMESTAMP + 1,
+                        ..Default::default()
+                    },
+                    ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 },
                 ),
             ],
         )
@@ -2852,14 +2940,14 @@ Post-merge hard forks (timestamp based):
 
     #[test]
     fn latest_eth_mainnet_fork_id() {
-        // BPO2
-        assert_eq!(ForkId { hash: ForkHash(hex!("0x07c9462e")), next: 0 }, MAINNET.latest_fork_id())
+        // Amsterdam
+        assert_eq!(ForkId { hash: ForkHash(hex!("0xb58019c7")), next: 0 }, MAINNET.latest_fork_id())
     }
 
     #[test]
     fn latest_hoodi_mainnet_fork_id() {
-        // BPO2
-        assert_eq!(ForkId { hash: ForkHash(hex!("0x23aa1351")), next: 0 }, HOODI.latest_fork_id())
+        // Amsterdam.
+        assert_eq!(ForkId { hash: ForkHash(hex!("0x3ae0b2e6")), next: 0 }, HOODI.latest_fork_id())
     }
 
     #[test]
