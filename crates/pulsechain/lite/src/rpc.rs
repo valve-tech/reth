@@ -297,14 +297,25 @@ const MAX_LOG_FILTER_VALUES: usize = 1000;
 const WIDE_FETCHES: usize = 16;
 /// Disk reads of stored receipt sets that run at once, across all requests.
 pub(crate) const DISK_READS: usize = 4;
+/// Single-block disk reads that run at once. They have their own permits, so a scan cannot queue
+/// them.
+const DISK_POINT_READS: usize = 2;
+/// Which permits a stored-set read takes. A scan's reads take [`DISK_READS`] permits; a single
+/// block's take [`DISK_POINT_READS`] of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum DiskKind {
+    Point,
+    Scan,
+}
 /// The encoded bytes of stored receipt sets that one `eth_getLogs` or fee history may read.
 /// Past it the request is refused: a scan that needs more would decode the whole window at once.
-const MAX_LOG_DISK_BYTES: u64 = 64 << 20;
+pub(crate) const MAX_LOG_DISK_BYTES: u64 = 64 << 20;
 /// A stored set read by a shared [`Api::disk_read`]; every read that waits on it takes the set.
 type DiskReadFuture = futures::future::BoxFuture<'static, Option<Arc<Vec<WireReceipt>>>>;
 type DiskRead = futures::future::Shared<DiskReadFuture>;
 
 /// The encoded bytes of stored receipt sets one wide read may take.
+#[derive(Debug)]
 pub(crate) struct DiskBudget {
     used: std::sync::atomic::AtomicU64,
     limit: u64,
@@ -549,10 +560,14 @@ pub struct Api {
     receipt_source: Arc<dyn ReceiptSource>,
     /// The on-disk receipt sets, read before a peer is asked; `None` without `--datadir`.
     receipt_disk: Option<Arc<ReceiptDisk>>,
-    /// The stored-set reads running, by block: reads of one block share one.
-    disk_reads: Mutex<B256Map<futures::future::WeakShared<DiskReadFuture>>>,
-    /// Bounds the decodes of stored sets at once, across all requests.
+    /// The stored-set reads running, by block and kind: reads of one block share one.
+    disk_reads: Mutex<
+        std::collections::HashMap<(B256, DiskKind), futures::future::WeakShared<DiskReadFuture>>,
+    >,
+    /// Bounds the decodes of stored sets that wide reads make at once, across all requests.
     disk_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds the decodes of stored sets that single-block reads make at once.
+    disk_point_permits: Arc<tokio::sync::Semaphore>,
     metrics: LiteMetrics,
     hot: Arc<HotSet>,
     net: Arc<dyn PeerNetwork>,
@@ -652,6 +667,7 @@ impl Api {
             receipt_disk,
             disk_reads: Mutex::default(),
             disk_permits: Arc::new(tokio::sync::Semaphore::new(DISK_READS)),
+            disk_point_permits: Arc::new(tokio::sync::Semaphore::new(DISK_POINT_READS)),
             metrics: p.metrics,
             hot: p.hot,
             net: p.net,
@@ -1316,7 +1332,7 @@ impl Api {
         if let Some(r) = self.cached_receipts(&b.hash) {
             return Ok(r);
         }
-        if let Some(set) = self.stored_receipts(b, Keep::Always, None).await? {
+        if let Some(set) = self.stored_receipts(b, Keep::Always, DiskKind::Point, None).await? {
             return Ok(set);
         }
         let (fetch, _waiter) = match self.join_receipt_fetch(b, mode, Keep::Always, None)? {
@@ -1332,6 +1348,7 @@ impl Api {
         self: &Arc<Self>,
         b: &HeldBlock,
         keep: Keep,
+        kind: DiskKind,
         budget: Option<&DiskBudget>,
     ) -> Result<Option<Arc<Vec<WireReceipt>>>, RpcError> {
         let Some(disk) = self.receipt_disk.clone() else { return Ok(None) };
@@ -1340,9 +1357,13 @@ impl Api {
         {
             return Err(RpcError::new(-32005, LOG_STORED_TOO_LARGE));
         }
+        let permits = match kind {
+            DiskKind::Point => self.disk_point_permits.clone(),
+            DiskKind::Scan => self.disk_permits.clone(),
+        };
         // Declared before the read, so the read's handle drops first when this request ends.
-        let leave = DiskLeave { api: self.clone(), hash: b.hash };
-        let read = self.disk_read(b, disk, keep);
+        let leave = DiskLeave { api: self.clone(), key: (b.hash, kind) };
+        let read = self.disk_read(b, disk, keep, (kind, permits));
         let set = read.await;
         drop(leave);
         if set.is_some() {
@@ -1359,12 +1380,20 @@ impl Api {
     /// The map holds only a weak handle. The read runs while some request holds a strong one, so a
     /// read that every request has left stops with it: its queued permit wait is dropped and no
     /// permit is handed to it.
-    fn disk_read(self: &Arc<Self>, b: &HeldBlock, disk: Arc<ReceiptDisk>, keep: Keep) -> DiskRead {
+    fn disk_read(
+        self: &Arc<Self>,
+        b: &HeldBlock,
+        disk: Arc<ReceiptDisk>,
+        keep: Keep,
+        (kind, permits): (DiskKind, Arc<tokio::sync::Semaphore>),
+    ) -> DiskRead {
         let mut running = self.disk_reads.lock();
-        if let Some(read) = running.get(&b.hash).and_then(futures::future::WeakShared::upgrade) {
+        if let Some(read) =
+            running.get(&(b.hash, kind)).and_then(futures::future::WeakShared::upgrade)
+        {
             return read;
         }
-        let (api, permits) = (Arc::downgrade(self), self.disk_permits.clone());
+        let api = Arc::downgrade(self);
         let (header, hash) = (b.header.clone(), b.hash);
         let fut: DiskReadFuture = async move {
             let set = match permits.acquire_owned().await {
@@ -1390,7 +1419,7 @@ impl Api {
         .boxed();
         let read = fut.shared();
         if let Some(weak) = read.downgrade() {
-            running.insert(b.hash, weak);
+            running.insert((b.hash, kind), weak);
         }
         read
     }
@@ -1430,7 +1459,7 @@ impl Api {
         if let Some(r) = self.cached_receipts(&b.hash) {
             return Ok(r);
         }
-        if let Some(set) = self.stored_receipts(b, Keep::Wide, Some(disk)).await? {
+        if let Some(set) = self.stored_receipts(b, Keep::Wide, DiskKind::Scan, Some(disk)).await? {
             return Ok(set);
         }
         if mode != OnMiss::Fetch {
@@ -1757,8 +1786,8 @@ impl Api {
         }
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
-        let budget = DiskBudget::new(MAX_LOG_DISK_BYTES);
-        let disk = &budget;
+        let budget = wide_disk_budget();
+        let disk: &DiskBudget = &budget;
         let mut reads = futures::stream::iter(blocks)
             .map(|b| async move {
                 let r = self.receipts_wide(&b, mode, fetches, MAX_LOG_FETCHES, disk).await;
@@ -1914,8 +1943,8 @@ impl Api {
         // At most `MAX_REWARD_BLOCKS` blocks, so the fetch cap is never reached.
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
-        let budget = DiskBudget::new(MAX_LOG_DISK_BYTES);
-        let disk = &budget;
+        let budget = wide_disk_budget();
+        let disk: &DiskBudget = &budget;
         futures::stream::iter(blocks.iter().cloned())
             .map(|b| async move {
                 let receipts =
@@ -3836,21 +3865,29 @@ mod tests;
 #[cfg(test)]
 mod xapi;
 
+/// The disk budget of the wide reads this task answers: the batch's, which every item of a batch
+/// shares, or the request's own when the task answers no batch item.
+fn wide_disk_budget() -> Arc<DiskBudget> {
+    BatchShare::current()
+        .map(|share| share.disk.clone())
+        .unwrap_or_else(|| Arc::new(DiskBudget::new(MAX_LOG_DISK_BYTES)))
+}
+
 /// A request's hold on a stored-set read: when the last request holding the read leaves, the
 /// read's map entry is removed, as `exec.rs`'s `Leave` does for joined fetches. Dropping the
 /// request (a timeout, a disconnect, a refusal) or a panic runs this too.
 struct DiskLeave {
     api: Arc<Api>,
-    hash: B256,
+    key: (B256, DiskKind),
 }
 
 impl Drop for DiskLeave {
     fn drop(&mut self) {
         let stale = {
             let mut running = self.api.disk_reads.lock();
-            let gone = running.get(&self.hash).is_some_and(|read| read.upgrade().is_none());
+            let gone = running.get(&self.key).is_some_and(|read| read.upgrade().is_none());
             if gone {
-                running.remove(&self.hash)
+                running.remove(&self.key)
             } else {
                 None
             }

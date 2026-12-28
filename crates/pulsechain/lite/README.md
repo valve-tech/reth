@@ -182,7 +182,7 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   more than 32 blocks with transactions whose receipts the node does not hold gets `-32005`
   `query needs the receipts of more than 32 blocks the node does not hold: narrow the block
   range or the filter`. Ask for a smaller range. An `eth_getLogs` or fee history that would read more than
-  64 MiB (encoded) of stored receipts gets `-32005` `query needs more than 64 MiB of stored receipts: narrow the
+  64 MiB (encoded) of stored receipts in one request body gets `-32005` `query needs more than 64 MiB of stored receipts: narrow the
   block range or the filter`.
 * Timeout: a request still unanswered after 60 s gets `-32002` `request timed out`, as geth. So
   does a large request body that sends nothing for 10 s or arrives slower than 256 KiB/s. A
@@ -654,9 +654,11 @@ With discovery on, the node keeps the peers that answered a fetch with data that
   frees: a steady sync lets it reuse them. `lite_receipt_file_bytes` reports the file, and
   `lite_receipt_bytes` the encoded sets. A database that the storage library finds damaged is deleted and
   started empty.
-* Stored receipts in a read: at most 4 stored sets decode at once across all requests, and concurrent reads of
-  one block share one decode. An `eth_getLogs` or fee history reads at most 64 MiB (encoded) of stored sets;
-  past that it fails with `-32005` `query needs more than 64 MiB of stored receipts: narrow the block range or
+* Stored receipts in a read: at most 4 stored sets decode at once for the wide reads (`eth_getLogs`, fee
+  history) across all requests, and at most 2 for single-block reads, which have their own permits so a scan
+  cannot queue them. Concurrent reads of one block share one decode. An `eth_getLogs` or fee history reads at
+  most 64 MiB (encoded) of stored sets per request body; a batch shares that budget among its items. Past it
+  the request fails with `-32005` `query needs more than 64 MiB of stored receipts: narrow the block range or
   the filter`. Sets already in the memory cache are not charged. A reorged-out block is never served: reads
   start from held blocks, by hash.
 * Receipts come from a peer (eth/68 `GetReceipts`) and are checked against the header's receipts

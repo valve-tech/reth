@@ -6867,7 +6867,12 @@ mod prefetch_tests {
         }
         let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
         // Every permit is held, so each read below queues, then the client leaves.
-        let held = api.disk_permits.clone().acquire_many_owned(DISK_READS as u32).await.unwrap();
+        let held = api
+            .disk_point_permits
+            .clone()
+            .acquire_many_owned(DISK_POINT_READS as u32)
+            .await
+            .unwrap();
         for h in &hashes[..=DISK_READS] {
             let read = call(&api, "eth_getTransactionReceipt", json!([h]));
             assert!(tokio::time::timeout(Duration::from_millis(50), read).await.is_err());
@@ -6937,5 +6942,45 @@ mod prefetch_tests {
         .await
         .expect("a later read waited on the cancelled scan");
         assert_ne!(receipt_of(&answer), Value::Null, "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_batch_of_scans_shares_one_disk_budget() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        // Three scans of twelve sets each, about 25 MB apiece: one passes the 64 MiB budget alone,
+        // and the three together do not.
+        let first = fill_with_big_sets(&r, &disk, 77 << 20);
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let topic = format!("{:#x}", B256::repeat_byte(2));
+        let scan = |from: u64| {
+            json!({"jsonrpc": "2.0", "id": from, "method": "eth_getLogs", "params": [
+                {"fromBlock": format!("{from:#x}"), "toBlock": format!("{:#x}", from + 11), "topics": [topic]}
+            ]})
+        };
+        let body = json!([scan(first), scan(first + 12), scan(first + 24)]).to_string();
+        let answer = handle(&api, body.as_bytes()).await;
+        let items = answer.as_array().expect("a batch answers an array");
+        let answered = items.iter().filter(|a| a["result"].is_array()).count();
+        let refused = items.iter().filter(|a| a["error"]["code"] == json!(-32005)).count();
+        assert_eq!((answered, refused), (2, 1), "{answer}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_single_receipt_read_answers_while_scans_hold_their_permits() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let (_, txs) = stored_block(&r, &disk, 1, 2);
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let held = api.disk_permits.clone().acquire_many_owned(DISK_READS as u32).await.unwrap();
+        let read =
+            call(&api, "eth_getTransactionReceipt", json!([format!("{:#x}", txs[0].tx_hash())]));
+        let answer = tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .expect("a single read queued behind the scan permits");
+        assert_ne!(receipt_of(&answer), Value::Null, "{answer}");
+        drop(held);
     }
 }

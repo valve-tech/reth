@@ -143,6 +143,8 @@ pub struct BatchShare {
     pub renders: Arc<Semaphore>,
     /// Reads of one block's receipts. What such a read holds is uncharged until it is rendered.
     pub receipt_reads: Arc<Semaphore>,
+    /// The stored receipt sets the batch's wide reads may take: one budget for the whole batch.
+    pub(crate) disk: Arc<crate::rpc::DiskBudget>,
 }
 
 impl BatchShare {
@@ -154,6 +156,7 @@ impl BatchShare {
             large_rounds: places(1),
             renders: places(1),
             receipt_reads: places(receipt_reads),
+            disk: Arc::new(crate::rpc::DiskBudget::new(crate::rpc::MAX_LOG_DISK_BYTES)),
         })
     }
 
