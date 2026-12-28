@@ -19,6 +19,7 @@ use crate::{
     hot_set::{Hot, HotSet},
     metrics::{LiteMetrics, Outcome, RoundMetrics},
     net::client::{WireReceipt, MAX_CONCURRENT_FETCHES},
+    receipt_disk::ReceiptDisk,
     state::{BlockHashes, MissingDb, PartialState},
     store::NodeStore,
 };
@@ -516,6 +517,8 @@ pub struct Api {
     hashes: BlockHashes,
     fetcher: Arc<dyn Fetcher>,
     receipt_source: Arc<dyn ReceiptSource>,
+    /// The on-disk receipt sets, read before a peer is asked; `None` without `--datadir`.
+    receipt_disk: Option<Arc<ReceiptDisk>>,
     metrics: LiteMetrics,
     hot: Arc<HotSet>,
     net: Arc<dyn PeerNetwork>,
@@ -576,6 +579,16 @@ impl std::fmt::Debug for ApiParts {
 impl Api {
     /// Builds the API.
     pub fn new(p: ApiParts) -> Option<Arc<Self>> {
+        Self::build(p, None)
+    }
+
+    /// [`Self::new`] with the on-disk receipt store: reads check it first, and the prefetch of
+    /// each new head fills it.
+    pub fn new_with_receipt_disk(p: ApiParts, disk: Arc<ReceiptDisk>) -> Option<Arc<Self>> {
+        Self::build(p, Some(disk))
+    }
+
+    fn build(p: ApiParts, receipt_disk: Option<Arc<ReceiptDisk>>) -> Option<Arc<Self>> {
         let chain = p.chain.clone();
         let tip_rules = if crate::config::is_ethereum(p.cfg.chain_id) {
             tip::Rules::Geth
@@ -602,6 +615,7 @@ impl Api {
             hashes,
             fetcher,
             receipt_source: p.receipts,
+            receipt_disk,
             metrics: p.metrics,
             hot: p.hot,
             net: p.net,
@@ -1263,11 +1277,35 @@ impl Api {
         if b.body.transactions.is_empty() {
             return Ok(Arc::new(Vec::new()));
         }
+        if let Some(r) = self.cached_receipts(&b.hash) {
+            return Ok(r);
+        }
+        if let Some(set) = self.stored_receipts(b, Keep::Always).await {
+            return Ok(set);
+        }
         let (fetch, _waiter) = match self.join_receipt_fetch(b, mode, Keep::Always, None)? {
             Joined::Held(r) => return Ok(r),
             Joined::Fetch(fetch, waiter) => (fetch, waiter),
         };
         fetch.await.map_err(|e| RpcError::other(format!("{RECEIPTS_UNAVAILABLE}: {e}")))
+    }
+
+    /// The set of `b` from the on-disk store, if it holds one that still checks. The read runs on
+    /// a blocking thread, so a scan over many stored sets never holds a runtime worker. A set read
+    /// here enters the memory cache `keep` names, so the next read of the block answers from
+    /// memory.
+    async fn stored_receipts(
+        self: &Arc<Self>,
+        b: &HeldBlock,
+        keep: Keep,
+    ) -> Option<Arc<Vec<WireReceipt>>> {
+        let disk = self.receipt_disk.clone()?;
+        let (header, hash) = (b.header.clone(), b.hash);
+        let set = tokio::task::spawn_blocking(move || disk.get(&header, &hash)).await.ok()??;
+        self.metrics.receipt_hits.increment(1);
+        let cache = if keep == Keep::Always { &self.receipts } else { &self.wide_receipts };
+        cache.lock().insert(hash, set.clone());
+        Some(set)
     }
 
     /// The set of `hash`, from either cache.
@@ -1280,7 +1318,8 @@ impl Api {
     fn receipts_held(&self, b: &HeldBlock) -> bool {
         b.body.transactions.is_empty() ||
             self.receipts.lock().contains(&b.hash) ||
-            self.wide_receipts.lock().contains(&b.hash)
+            self.wide_receipts.lock().contains(&b.hash) ||
+            self.receipt_disk.as_ref().is_some_and(|d| d.contains(&b.hash))
     }
 
     /// The receipts of `b` for a read over many blocks: the cached set, else the fetch of the
@@ -1302,6 +1341,9 @@ impl Api {
         }
         if let Some(r) = self.cached_receipts(&b.hash) {
             return Ok(r);
+        }
+        if let Some(set) = self.stored_receipts(b, Keep::Wide).await {
+            return Ok(set);
         }
         if mode != OnMiss::Fetch {
             return Err(RpcError::miss(1));
@@ -3693,6 +3735,7 @@ impl AsyncWrite for ConnDeadlines {
     }
 }
 
+mod prefetch;
 mod tip;
 
 #[cfg(test)]

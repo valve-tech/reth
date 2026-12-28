@@ -495,7 +495,8 @@ pub struct LiteArgs {
     /// within about 1.2 times this value.
     #[arg(long = "cache.size", value_parser = parse_byte_size)]
     pub cache_size: Option<usize>,
-    /// Disk limit for the state store (`<datadir>/store`). At least 16MB. Units are
+    /// Disk limit for the state store (`<datadir>/store`) and the receipt store
+    /// (`<datadir>/receipts`, a quarter of it). At least 22MB. Units are
     /// pulse-reth's `B KB MB GB TB`, binary: `1GB` is 2^30 bytes.
     #[arg(long = "disk.limit", value_parser = parse_byte_size, default_value = "3GB")]
     pub disk_limit: usize,
@@ -604,6 +605,23 @@ fn parse_max_peers(s: &str) -> Result<usize, String> {
         Ok(n) if n >= 1 => Ok(n),
         _ => Err("--max-peers must be a number of at least 1".into()),
     }
+}
+
+/// The share of `--disk.limit` the receipt store takes, in percent. The state store takes the rest.
+pub const RECEIPT_DISK_PERCENT: u64 = 25;
+/// The smallest `--disk.limit`: the state store keeps its [`MIN_DISK_LIMIT`] after the receipt
+/// share, rounded up to a whole MiB.
+pub const MIN_TOTAL_DISK_LIMIT: u64 =
+    (MIN_DISK_LIMIT * 100 / (100 - RECEIPT_DISK_PERCENT) + (1 << 20) - 1) >> 20 << 20;
+
+/// The receipt store's slice of a disk limit.
+pub const fn receipt_disk_slice(disk_limit: u64) -> u64 {
+    disk_limit * RECEIPT_DISK_PERCENT / 100
+}
+
+/// The state store's share of a disk limit: the limit less the receipt slice.
+pub const fn state_disk_share(disk_limit: u64) -> u64 {
+    disk_limit - receipt_disk_slice(disk_limit)
 }
 
 /// A `--state.hot-set` of at most [`MAX_HOT_SET`](crate::hot_set::MAX_HOT_SET) entries.
@@ -1150,8 +1168,11 @@ impl LiteArgs {
         }
         // A `usize` never exceeds a `u64`.
         let disk_limit = self.disk_limit as u64;
-        if disk_limit < MIN_DISK_LIMIT {
-            return Err(ConfigError::SizeTooSmall { flag: "--disk.limit", min: MIN_DISK_LIMIT });
+        if disk_limit < MIN_TOTAL_DISK_LIMIT {
+            return Err(ConfigError::SizeTooSmall {
+                flag: "--disk.limit",
+                min: MIN_TOTAL_DISK_LIMIT,
+            });
         }
         let (cache_max_bytes, body_budget) = memory_budgets(self.cache_size, memory)?;
         if head_confirm == HeadConfirm::Peer && self.peer.is_empty() {
@@ -2476,23 +2497,23 @@ mod tests {
     fn disk_limit_has_the_store_floor() {
         use crate::store::Store;
         let cfg = |flag: &str| parse(&["--beacon.url=https://a", flag]).unwrap().into_config();
-        let below = format!("--disk.limit={}", MIN_DISK_LIMIT - 1);
+        let below = format!("--disk.limit={}", MIN_TOTAL_DISK_LIMIT - 1);
         // A bare number is bytes: `3` meant as 3 GB is 3 bytes.
         for flag in ["--disk.limit=0", "--disk.limit=3", "--disk.limit=1MB", &below] {
             assert_eq!(
                 cfg(flag).unwrap_err().to_string(),
-                format!("--disk.limit must be at least {}MB", MIN_DISK_LIMIT >> 20),
+                format!("--disk.limit must be at least {}MB", MIN_TOTAL_DISK_LIMIT >> 20),
                 "{flag}"
             );
         }
-        let floor = cfg(&format!("--disk.limit={MIN_DISK_LIMIT}")).unwrap().disk_limit;
-        assert_eq!(floor, MIN_DISK_LIMIT);
+        let floor = cfg(&format!("--disk.limit={MIN_TOTAL_DISK_LIMIT}")).unwrap().disk_limit;
+        assert_eq!(floor, MIN_TOTAL_DISK_LIMIT);
         let dir = tempfile::tempdir().unwrap();
-        assert!(Store::open(dir.path(), 1 << 20, floor).is_ok());
-        assert!(Store::open(dir.path(), 1 << 20, floor - 1).is_err());
+        assert!(Store::open(dir.path(), 1 << 20, state_disk_share(floor)).is_ok());
+        assert!(Store::open(dir.path(), 1 << 20, MIN_DISK_LIMIT - 1).is_err());
 
         use clap::CommandFactory;
-        let shown = format!("{}MB", MIN_DISK_LIMIT >> 20);
+        let shown = format!("{}MB", MIN_TOTAL_DISK_LIMIT >> 20);
         let cmd = LiteArgs::command();
         let arg = cmd.get_arguments().find(|a| a.get_long() == Some("disk.limit")).unwrap();
         let help = arg.get_help().unwrap().to_string();

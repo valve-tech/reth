@@ -337,8 +337,15 @@ pub async fn run(
     if refresh.is_some() {
         metrics.checkpoint_refresh.increment(1);
     }
-    let store =
-        Arc::new(Store::open(&cfg.datadir.join("store"), cfg.cache_max_bytes, cfg.disk_limit)?);
+    let store = Arc::new(Store::open(
+        &cfg.datadir.join("store"),
+        cfg.cache_max_bytes,
+        crate::config::state_disk_share(cfg.disk_limit),
+    )?);
+    let receipt_disk = Arc::new(crate::receipt_disk::ReceiptDisk::open(
+        &cfg.datadir.join("receipts"),
+        crate::config::receipt_disk_slice(cfg.disk_limit),
+    )?);
     metrics.disk_limit_bytes.set(cfg.disk_limit as f64);
     let chain = Arc::new(HeaderChain::with_body_budget(cfg.body_budget));
 
@@ -414,19 +421,23 @@ pub async fn run(
     };
     let hot_task = tokio::spawn(refresh_loop(chain.clone(), hot.clone(), fetcher.clone()));
 
-    let api = Api::new(ApiParts {
-        cfg: cfg.clone(),
-        chain: chain.clone(),
-        store: store.clone(),
-        fetcher: fetcher.clone(),
-        receipts: p2p,
-        metrics: metrics.clone(),
-        hot,
-        net: net.clone(),
-        trust_label: label.clone(),
-    })
+    let api = Api::new_with_receipt_disk(
+        ApiParts {
+            cfg: cfg.clone(),
+            chain: chain.clone(),
+            store: store.clone(),
+            fetcher: fetcher.clone(),
+            receipts: p2p,
+            metrics: metrics.clone(),
+            hot,
+            net: net.clone(),
+            trust_label: label.clone(),
+        },
+        receipt_disk,
+    )
     .ok_or("unsupported chain")?;
     let probe_task = tokio::spawn(crate::rpc::state_probe_loop(api.clone()));
+    let prefetch_task = tokio::spawn(api.clone().prefetch_loop());
     let (addr, server) = serve_listener(api, listener)?;
     tracing::info!(%addr, "{label}");
 
@@ -461,6 +472,7 @@ pub async fn run(
         task.abort();
     }
     hot_task.abort();
+    prefetch_task.abort();
     gauges.abort();
     let second_signal = async move {
         if signals.recv().await.is_none() {
@@ -1015,7 +1027,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_gauges_task_runs_the_disk_check_and_reports_disk_use() {
         let dir = tempfile::tempdir().unwrap();
-        let limit = crate::store::MIN_DISK_LIMIT;
+        // The smallest limit the config takes: the state store keeps its share of it.
+        let limit = crate::config::MIN_TOTAL_DISK_LIMIT;
         // An earlier run with a larger limit left a generation past 80% of this one.
         let items: Vec<_> = (0..12_000u32)
             .map(|i| {

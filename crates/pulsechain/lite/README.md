@@ -56,7 +56,7 @@ trusted peer by its id and keeps it past the inbound limit.
 | `--state.on-miss` | `fetch` | `error`, `error-and-warm` or `fetch` |
 | `--state.hot-set` | `0` | re-fetch the N most read accounts and slots after each head, at most 65536, hottest first; a new head ends the pass, so a set larger than one block can fetch refreshes only its leaders |
 | `--cache.size` | 25% of memory, `64MB` to `1GB` | in-memory verified cache. The memory found is the process's cgroup memory limit (on cgroup v2 the lower of `memory.max` and `memory.high`, systemd's `MemoryMax=` and `MemoryHigh=`), or physical RAM when no limit is set or the limit is above it; when neither can be read, the default is `1GB`. The fixed budgets are twice the held-body budget (see Notes), 32 MiB of receipts and 256 MiB for the runtime, the network and the EVM. The node counts the cache at its heap bound, 1.2 times the size. A size given here wins, but the node refuses to start when that bound plus the fixed budgets is more than the memory found. The default is cut to fit, so it can be below `64MB`; when the fixed budgets alone do not fit, the default is `0` and the node logs a warning, and only `0` is taken here. The limit counts each value plus 384 bytes of bookkeeping per entry, and the cache's heap stays within about 1.2 times this value, so a `1GB` cache takes at most about 1.2 GiB. `0` turns the memory cache off: every read goes to disk |
-| `--disk.limit` | `3GB` | disk limit for the state store (`<datadir>/store`); at least `16MB`. A bare number is bytes |
+| `--disk.limit` | `3GB` | disk limit for the state store (`<datadir>/store`) and the receipt store (`<datadir>/receipts`, a quarter of the limit; the state store keeps the rest); at least `22MB`. A bare number is bytes |
 | `--peer` | none | static `snap/1` peer enode, repeatable; always kept and tried before discovered peers. The peer must serve `snap/1` (pulse-reth needs `--pulsechain.snap1`). The node keeps a static peer that does not, and logs a warning when it does not answer the probe (see Notes). The host must be an IP address: a host name is refused. `--head.confirm=peer`, the default with `--head.verify=quorum`, needs at least one |
 | `--discovery` | `on` without `--peer`, `off` with `--peer` | `on` or `off`: discv4 and DNS discovery from the chain's boot nodes (PulseChain's, or reth's Ethereum lists). With `on`, the node also dials the peers it remembered (see "Remembered peers"). With `off` it dials only the `--peer` nodes, and it neither reads nor writes the remembered peers file |
 | `--max-peers` | `8` | most discovered peers kept connected. Each static `--peer` has a slot of its own on top; while one is not connected, a discovered peer can take its slot |
@@ -283,6 +283,10 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   * An `eth_call` or `eth_estimateGas` that halts or that the EVM refuses answers the EVM's text.
 * Metrics: `lite_requests_total{method,outcome}`, `lite_answers_total{verified}`,
   `lite_cache_bytes`, `lite_disk_bytes`, `lite_disk_limit_bytes`, `lite_head_lag_seconds`,
+  `lite_receipt_sets`, `lite_receipt_bytes`, `lite_receipt_hits_total` (reads answered from disk),
+  `lite_receipt_prefetch_failures_total` (a new head whose receipts were not fetched, or fetched but not stored),
+  `lite_disk_bytes` counts the state store only, and `lite_disk_limit_bytes` is the whole `--disk.limit`:
+  the state store takes three quarters of it and the receipt store one quarter.
   `lite_head_number`, `lite_peers{kind=static|discovered}`,
   `lite_proof_failures_total{source=beacon|anchor|peer|upstream}`,
   `lite_anchor_mismatch`, `lite_anchor_ahead`, `lite_anchor_unreachable_total`, `lite_warm_queue`,
@@ -634,6 +638,17 @@ With discovery on, the node keeps the peers that answered a fetch with data that
   DNS names for one provider.
 * With `--discovery=off` and no `--peer` the node cannot fetch state, unless it has an
   `--upstream.url`: reads outside held state miss.
+* Receipts of new heads are kept on disk. Every 100 ms the node looks at the current verified head; when it
+  has transactions and its receipts are not stored, it asks a peer for them in the background, one fetch at a
+  time. Before each fetch it waits up to 2 s for client receipt fetches to end, then fetches anyway. A head
+  that comes and goes between looks, during that wait, or during a fetch is skipped, so a slow peer leaves
+  gaps in the store. A set is stored only when it hashes to the header's receipts root, under the
+  block hash, in a database under `<datadir>/receipts`. A read checks the memory cache, then this store, and
+  checks the root again, so a stored block needs no peer. The store keeps the newest 512 sets (the header
+  window) and at most a quarter of `--disk.limit` in encoded set bytes, and evicts the lowest block number
+  first. The database file can run past those bytes, up to twice the quarter, because the database keeps freed
+  pages until it reuses them. A database that the storage library finds damaged is deleted and started empty.
+  A reorged-out block is never served: reads start from held blocks, by hash.
 * Receipts come from a peer (eth/68 `GetReceipts`) and are checked against the header's receipts
   root; they are fetched in `fetch` mode and are a miss in the other modes. The node keeps the
   receipts of at most 64 blocks and 32 MiB, in RAM outside `--cache.size`, in two halves: 32

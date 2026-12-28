@@ -303,7 +303,7 @@ impl Generation {
 }
 
 /// Whether MDBX refused a generation for its contents: damaged, or written by another format.
-const fn is_damaged(e: reth_libmdbx::Error) -> bool {
+pub(crate) const fn is_damaged(e: reth_libmdbx::Error) -> bool {
     use reth_libmdbx::Error;
     matches!(
         e,

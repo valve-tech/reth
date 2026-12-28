@@ -23,6 +23,7 @@ pub mod metrics;
 pub mod net;
 pub mod node;
 pub mod payload;
+pub mod receipt_disk;
 pub mod rpc;
 pub mod state;
 pub mod store;

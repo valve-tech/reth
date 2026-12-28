@@ -150,6 +150,14 @@ pub struct LiteMetrics {
     pub cache_bytes: Gauge,
     /// `lite_disk_bytes`
     pub disk_bytes: Gauge,
+    /// `lite_receipt_sets`
+    pub receipt_sets: Gauge,
+    /// `lite_receipt_bytes`
+    pub receipt_bytes: Gauge,
+    /// `lite_receipt_hits_total`
+    pub receipt_hits: Counter,
+    /// `lite_receipt_prefetch_failures_total`
+    pub receipt_prefetch_failures: Counter,
     /// `lite_disk_limit_bytes`
     pub disk_limit_bytes: Gauge,
     /// `lite_head_lag_seconds`
@@ -212,8 +220,27 @@ impl LiteMetrics {
             "Requests that still missed state after the round limit, by method"
         );
         describe_gauge!("lite_cache_bytes", "Verified cache size in memory");
-        describe_gauge!("lite_disk_bytes", "Disk used by the store's generations");
-        describe_gauge!("lite_disk_limit_bytes", "The effective disk limit");
+        describe_gauge!(
+            "lite_disk_bytes",
+            "Disk used by the state store's generations: its share of --disk.limit"
+        );
+        describe_gauge!("lite_receipt_sets", "Block receipt sets held on disk");
+        describe_gauge!(
+            "lite_receipt_bytes",
+            "Encoded bytes of the held receipt sets, counted against the 25% receipt slice"
+        );
+        describe_counter!(
+            "lite_receipt_hits_total",
+            "Reads answered from the on-disk receipt sets"
+        );
+        describe_counter!(
+            "lite_receipt_prefetch_failures_total",
+            "Prefetches of a new head's receipts that got no set, or a set that was not stored"
+        );
+        describe_gauge!(
+            "lite_disk_limit_bytes",
+            "The whole --disk.limit: the state store takes 75% of it, the receipt store 25%"
+        );
         describe_gauge!(
             "lite_head_lag_seconds",
             "Seconds between now and the verified head, +Inf before the first head"
@@ -258,6 +285,10 @@ impl LiteMetrics {
         let m = Self {
             cache_bytes: gauge!("lite_cache_bytes"),
             disk_bytes: gauge!("lite_disk_bytes"),
+            receipt_sets: gauge!("lite_receipt_sets"),
+            receipt_bytes: gauge!("lite_receipt_bytes"),
+            receipt_hits: counter!("lite_receipt_hits_total"),
+            receipt_prefetch_failures: counter!("lite_receipt_prefetch_failures_total"),
             disk_limit_bytes: gauge!("lite_disk_limit_bytes"),
             head_lag_seconds: gauge!("lite_head_lag_seconds"),
             head_number: gauge!("lite_head_number"),
@@ -282,6 +313,8 @@ impl LiteMetrics {
         for g in [
             &m.cache_bytes,
             &m.disk_bytes,
+            &m.receipt_sets,
+            &m.receipt_bytes,
             &m.disk_limit_bytes,
             &m.head_number,
             &m.peers_static,
@@ -297,6 +330,8 @@ impl LiteMetrics {
         m.answers_verified.increment(0);
         m.answers_unverified.increment(0);
         m.anchor_disagreements.increment(0);
+        m.receipt_hits.increment(0);
+        m.receipt_prefetch_failures.increment(0);
         m.sync_too_few_signers.increment(0);
         m.checkpoint_refresh.increment(0);
         for r in &m.rounds {
@@ -394,6 +429,10 @@ mod tests {
         for name in [
             "lite_cache_bytes 0",
             "lite_disk_bytes 0",
+            "lite_receipt_sets 0",
+            "lite_receipt_bytes 0",
+            "lite_receipt_hits_total 0",
+            "lite_receipt_prefetch_failures_total 0",
             "lite_disk_limit_bytes 0",
             "lite_head_number 0",
             "lite_peers{kind=\"static\"} 0",
