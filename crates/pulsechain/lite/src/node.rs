@@ -7,8 +7,8 @@ use crate::{
     config::{HeadConfirm, HeadVerify, LiteConfig},
     hot_set::{refresh_loop, HotSet},
     light_client::{
-        check_quorum_start, check_sync_committee_start, Checkpoint, CheckpointRefresh, StartFrom,
-        StoreOrigin, SyncCommitteeStart,
+        check_quorum_start, check_sync_committee_start, Checkpoint, StartFrom, StoreOrigin,
+        SyncCommitteeStart,
     },
     metrics::LiteMetrics,
     net::{
@@ -237,16 +237,11 @@ async fn start_quorum(
 /// Sets `lite_unconfirmed_start`, and warns when nothing but the anchor confirms the block the
 /// node starts from (see [`LiteConfig::unconfirmed_start`]). `store` is where the light-client
 /// store came from, `None` without one: only then is the start source known.
-fn note_unconfirmed_start(
-    cfg: &LiteConfig,
-    store: Option<&StoreOrigin>,
-    refresh: Option<&CheckpointRefresh>,
-    metrics: &LiteMetrics,
-) {
+fn note_unconfirmed_start(cfg: &LiteConfig, store: Option<&StoreOrigin>, metrics: &LiteMetrics) {
     let unconfirmed = cfg.unconfirmed_start(store);
     metrics.unconfirmed_start.set(if unconfirmed { 1.0 } else { 0.0 });
     if unconfirmed {
-        let warning = unconfirmed_warning(cfg.head_verify, refresh);
+        let warning = unconfirmed_warning(cfg.head_verify, store);
         tracing::warn!(
             anchor = %crate::beacon::host_label(&cfg.anchor_url),
             "{warning}"
@@ -254,16 +249,19 @@ fn note_unconfirmed_start(
     }
 }
 
-/// The warning of an unconfirmed start. A start that refreshed a stale pin has its own text: the
-/// root was confirmed by sources off the anchor's host, which the other texts say is not the case.
+/// The warning of an unconfirmed start, by its mode and where its store came from. A refreshed
+/// root has its own text: sources off the anchor's host confirmed it, which the other texts say is
+/// not the case.
 const fn unconfirmed_warning(
     head_verify: HeadVerify,
-    refresh: Option<&CheckpointRefresh>,
+    origin: Option<&StoreOrigin>,
 ) -> &'static str {
-    match (head_verify, refresh) {
+    match (head_verify, origin) {
         (HeadVerify::Quorum, _) => crate::config::UNCONFIRMED_START,
-        (HeadVerify::SyncCommittee, Some(_)) => crate::config::UNCONFIRMED_START_REFRESHED,
-        (HeadVerify::SyncCommittee, None) => crate::config::UNCONFIRMED_START_SYNC_COMMITTEE,
+        (HeadVerify::SyncCommittee, Some(StoreOrigin::Refreshed { .. })) => {
+            crate::config::UNCONFIRMED_START_REFRESHED
+        }
+        (HeadVerify::SyncCommittee, _) => crate::config::UNCONFIRMED_START_SYNC_COMMITTEE,
     }
 }
 
@@ -327,14 +325,8 @@ pub async fn run(
         HeadVerify::SyncCommittee => None,
     };
     metrics.set_head_verify(cfg.head_verify);
-    let refresh = sync_committee.as_ref().and_then(|(start, _)| start.refresh.as_ref());
-    note_unconfirmed_start(
-        &cfg,
-        sync_committee.as_ref().map(|(start, _)| &start.origin),
-        refresh,
-        &metrics,
-    );
-    if refresh.is_some() {
+    note_unconfirmed_start(&cfg, sync_committee.as_ref().map(|(start, _)| &start.origin), &metrics);
+    if sync_committee.as_ref().and_then(|(start, _)| start.refresh.as_ref()).is_some() {
         metrics.checkpoint_refresh.increment(1);
     }
     let store =
@@ -988,7 +980,7 @@ mod tests {
             let prometheus = recorder.handle();
             let logs = crate::testing::logs::capture(tracing::Level::WARN);
             metrics::with_local_recorder(&recorder, || {
-                note_unconfirmed_start(&cfg, store.as_ref(), None, &LiteMetrics::new())
+                note_unconfirmed_start(&cfg, store.as_ref(), &LiteMetrics::new())
             });
             let text = logs.text();
             drop(logs);
@@ -1324,17 +1316,14 @@ mod unconfirmed_warning_tests {
     /// A refreshed start gets its own warning, which does not say that no pin was used.
     #[test]
     fn a_refreshed_start_has_its_own_unconfirmed_warning() {
-        let refresh = CheckpointRefresh {
-            root: B256::repeat_byte(1),
-            slot: 1,
-            confirmed_by: vec!["http://localhost".into()],
-        };
-        let text = unconfirmed_warning(HeadVerify::SyncCommittee, Some(&refresh));
+        let refreshed = StoreOrigin::Refreshed { root: B256::repeat_byte(1) };
+        let text = unconfirmed_warning(HeadVerify::SyncCommittee, Some(&refreshed));
         assert_eq!(text, crate::config::UNCONFIRMED_START_REFRESHED);
         assert!(!text.contains("with no pinned checkpoint"), "{text}");
         assert!(text.contains("at least one other beacon source off its host"), "{text}");
+        let anchor = StoreOrigin::Bootstrap { anchor_root: B256::repeat_byte(2) };
         assert_eq!(
-            unconfirmed_warning(HeadVerify::SyncCommittee, None),
+            unconfirmed_warning(HeadVerify::SyncCommittee, Some(&anchor)),
             crate::config::UNCONFIRMED_START_SYNC_COMMITTEE
         );
     }

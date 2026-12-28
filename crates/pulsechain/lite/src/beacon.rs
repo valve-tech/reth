@@ -46,6 +46,7 @@ use reth_pulsechain_forks::network::{beacon_network, PulsechainBeacon};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    net::IpAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -238,14 +239,7 @@ impl std::fmt::Debug for BeaconClient {
 /// path or query, and of a domain only the last two labels (`*.provider.example`): any of them
 /// may hold a key.
 pub fn host_label(url: &Url) -> String {
-    format!("{}://{}", url.scheme(), host_key(url))
-}
-
-/// The host of `url` alone, without the scheme, for telling two sources apart. It is lower case
-/// with one trailing dot removed, so `https://Host.example.` and `http://host.example` are the same
-/// host. A domain keeps only its last two labels, as [`host_label`] does.
-pub fn host_key(url: &Url) -> String {
-    match url.host() {
+    let host = match url.host() {
         Some(url::Host::Domain(d)) => {
             let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
             match d.rmatch_indices('.').nth(1) {
@@ -255,6 +249,40 @@ pub fn host_key(url: &Url) -> String {
         }
         Some(_) => url.host_str().unwrap_or_default().to_string(),
         None => "unknown".to_string(),
+    };
+    format!("{}://{host}", url.scheme())
+}
+
+/// The host of `url` spelled one way, for telling sources apart and for the config's duplicate
+/// check: lower case, with one trailing dot dropped. Every loopback name (`localhost` and names
+/// under it, RFC 6761) and every loopback address (IPv4 `127.0.0.0/8`, IPv6 `::1`, and an
+/// IPv4-mapped IPv6 address of those) is `localhost`. An IPv6 address is canonical, so an
+/// IPv4-mapped one is its IPv4 address. `None` when the URL has no host.
+pub fn folded_host(url: &Url) -> Option<String> {
+    let ip = match url.host()? {
+        url::Host::Domain(d) => {
+            let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
+            let loopback = d == "localhost" || d.ends_with(".localhost");
+            return Some(if loopback { "localhost".to_owned() } else { d });
+        }
+        url::Host::Ipv4(ip) => IpAddr::V4(ip),
+        url::Host::Ipv6(ip) => IpAddr::V6(ip).to_canonical(),
+    };
+    Some(if ip.is_loopback() { "localhost".to_owned() } else { ip.to_string() })
+}
+
+/// The host key of `url`, which decides whether two sources are one host: [`folded_host`], and for
+/// a name the last two labels with a `*` in front (`*.sigp.io`), as [`host_label`] shows. Two
+/// names under one provider's domain are one host; two addresses are one host only when equal.
+pub fn host_key(url: &Url) -> String {
+    let Some(host) = folded_host(url) else { return "unknown".to_owned() };
+    let is_name = matches!(url.host(), Some(url::Host::Domain(_))) && host != "localhost";
+    if !is_name {
+        return host;
+    }
+    match host.rmatch_indices('.').nth(1) {
+        Some((i, _)) => format!("*{}", &host[i..]),
+        None => host,
     }
 }
 
@@ -9036,20 +9064,49 @@ mod schedule_tests {
 
 #[cfg(test)]
 mod host_key_tests {
-    use super::{host_key, BeaconClient};
+    use super::{folded_host, host_key, BeaconClient};
     use url::Url;
 
-    /// The trailing dot, the scheme and the case of a host do not make another host.
+    fn client(u: &str) -> BeaconClient {
+        BeaconClient::new(Url::parse(u).unwrap())
+    }
+
+    /// The trailing dot, the scheme and the case of a name do not make another host, and a name
+    /// keeps only its last two labels.
     #[test]
     fn host_key_ignores_scheme_case_and_a_trailing_dot() {
         let key = |u: &str| host_key(&Url::parse(u).unwrap());
         assert_eq!(key("https://mainnet.checkpoint.sigp.io."), "*.sigp.io");
         assert_eq!(key("http://mainnet.checkpoint.sigp.io"), "*.sigp.io");
         assert_eq!(key("https://Mainnet.Checkpoint.SIGP.io./eth/v1"), "*.sigp.io");
-        assert_eq!(key("https://127.0.0.1:5052"), "127.0.0.1");
-        let client = |u: &str| BeaconClient::new(Url::parse(u).unwrap());
-        let anchor = client("https://mainnet.checkpoint.sigp.io");
-        assert!(anchor.same_host(&client("http://mainnet.checkpoint.sigp.io.")));
-        assert!(!anchor.same_host(&client("https://ethereum-beacon-api.publicnode.com")));
+        assert_eq!(key("https://ethereum.sigp.io"), key("https://mainnet.checkpoint.sigp.io"));
+        assert_eq!(key("https://sigp.io"), "sigp.io");
+    }
+
+    /// `localhost` and every loopback address are one host, as the config's duplicate check says.
+    #[test]
+    fn loopback_names_and_addresses_are_one_host() {
+        let anchor = client("http://127.0.0.1:8545");
+        assert!(anchor.same_host(&client("https://localhost/x")));
+        assert!(anchor.same_host(&client("https://LOCALHOST.")));
+        assert!(anchor.same_host(&client("http://app.localhost:9/")));
+        assert!(anchor.same_host(&client("http://127.0.0.2")));
+        assert!(anchor.same_host(&client("http://[::1]:8545")));
+        assert!(anchor.same_host(&client("http://[::ffff:127.0.0.1]:8545")));
+        assert_eq!(
+            folded_host(&Url::parse("http://[::ffff:127.0.0.1]").unwrap()).as_deref(),
+            Some("localhost")
+        );
+    }
+
+    /// An IPv4-mapped IPv6 address is its IPv4 address, and an address is not a name.
+    #[test]
+    fn addresses_compare_by_value_and_names_by_domain() {
+        let mapped = client("http://[::ffff:10.1.2.3]");
+        assert!(mapped.same_host(&client("http://10.1.2.3")));
+        assert!(!mapped.same_host(&client("http://10.1.2.4")));
+        assert!(!client("http://localhost").same_host(&client("http://localhost.example.com")));
+        assert!(client("https://a.sigp.io").same_host(&client("https://b.sigp.io")));
+        assert!(!client("https://sigp.io").same_host(&client("https://other.io")));
     }
 }

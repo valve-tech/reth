@@ -6,6 +6,7 @@
 //! refused.
 
 use crate::{
+    beacon::folded_host,
     chain::MAX_BODY_BYTES,
     light_client::{Checkpoint, StoreOrigin},
     memory::{Memory, MAX_CACHE_BYTES, RUNTIME_BYTES},
@@ -241,22 +242,6 @@ fn require_tls(url: &Url, flag: &'static str, line: Option<usize>) -> Result<(),
     } else {
         Err(ConfigError::InsecureUrl { flag, line })
     }
-}
-
-/// The host of `url`, spelled one way: every loopback name or address is `localhost`, a trailing
-/// dot is dropped. A loopback name is `localhost` or a name under it (RFC 6761). Two DNS names
-/// for one provider still look like two hosts.
-fn host_key(url: &Url) -> Option<String> {
-    let ip = match url.host()? {
-        url::Host::Domain(d) => {
-            let d = d.trim_end_matches('.').to_ascii_lowercase();
-            let loopback = d == "localhost" || d.ends_with(".localhost");
-            return Some(if loopback { "localhost".to_owned() } else { d })
-        }
-        url::Host::Ipv4(ip) => IpAddr::V4(ip),
-        url::Host::Ipv6(ip) => ip.to_canonical(),
-    };
-    Some(if ip.is_loopback() { "localhost".to_owned() } else { ip.to_string() })
 }
 
 /// Parses an http(s) URL; plain http only for loopback. `line` is the 1-based line of a URL file.
@@ -984,14 +969,17 @@ impl LiteConfig {
     /// where the light-client store came from (`None` without one). That holds with
     /// `--head.confirm=none` and either `--head.verify=quorum` with `--beacon.quorum 1`, or
     /// `--head.verify=sync-committee` with a store bootstrapped at the anchor's root
-    /// ([`StoreOrigin::Bootstrap`]: no pin, no `--checkpoint` and no saved store). The node
-    /// still starts, and warns.
+    /// ([`StoreOrigin::Bootstrap`]: no pin, no `--checkpoint` and no saved store), or a refreshed
+    /// root ([`StoreOrigin::Refreshed`]). The node still starts, and warns.
     pub fn unconfirmed_start(&self, store: Option<&StoreOrigin>) -> bool {
         self.head_confirm == HeadConfirm::None &&
             match self.head_verify {
                 HeadVerify::Quorum => self.beacon_quorum < 2,
                 HeadVerify::SyncCommittee => {
-                    matches!(store, Some(StoreOrigin::Bootstrap { .. }))
+                    matches!(
+                        store,
+                        Some(StoreOrigin::Bootstrap { .. } | StoreOrigin::Refreshed { .. })
+                    )
                 }
             }
     }
@@ -1125,7 +1113,7 @@ impl LiteArgs {
         let shared = beacon_urls
             .iter()
             .enumerate()
-            .any(|(i, u)| beacon_urls[..i].iter().any(|v| host_key(v) == host_key(u)));
+            .any(|(i, u)| beacon_urls[..i].iter().any(|v| folded_host(v) == folded_host(u)));
         if shared && beacon_quorum > 1 {
             return Err(ConfigError::SharedBeaconHost);
         }
@@ -1221,7 +1209,7 @@ impl LiteArgs {
                  latest and state reads answer \"head is stale\" between polls"
             );
         }
-        if beacon_urls.iter().any(|u| host_key(u) == host_key(&anchor_url)) {
+        if beacon_urls.iter().any(|u| folded_host(u) == folded_host(&anchor_url)) {
             tracing::warn!(
                 host = %crate::beacon::host_label(&anchor_url),
                 "the finalized anchor is on the same host as a beacon URL: it is not an \

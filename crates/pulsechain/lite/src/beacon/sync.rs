@@ -17,7 +17,8 @@ use super::{
 };
 use crate::{
     light_client::{
-        bootstrap_at_anchor, bootstrap_at_root, source_pins, PinError, StoreOrigin, UPDATES_PATH,
+        bootstrap_at_anchor, bootstrap_at_root, origin_at_root, rebootstrap_refreshed,
+        reconfirmed_root, source_pins, PinError, StoreOrigin, UPDATES_PATH,
     },
     metrics::FailureSource,
     payload::PayloadError,
@@ -131,6 +132,10 @@ pub(super) struct SyncFollow {
 #[derive(Debug)]
 struct Inner {
     store: LightClientStore,
+    /// Where `store` came from. A bootstrap origin re-bootstraps from the anchor's root alone; a
+    /// refreshed one repeats its off-host confirmation (see
+    /// [`crate::light_client::reconfirmed_root`]).
+    origin: StoreOrigin,
     /// The store's first finalized header: with a bootstrap, the anchor block the seed must be.
     anchor: Verified,
     /// Verified attested headers, oldest first.
@@ -192,11 +197,12 @@ impl Inner {
     }
 
     /// See [`SyncFollow::replace_bootstrap`].
-    fn replace_bootstrap(&mut self, store: LightClientStore) {
+    fn replace_bootstrap(&mut self, store: LightClientStore, origin: StoreOrigin) {
         self.anchor = Verified::of(store.finalized_header());
         self.vouched = Some((self.anchor.root, SystemTime::now()));
         self.latched = None;
         self.store = store;
+        self.origin = origin;
         self.heads.clear();
         self.finalized.clear();
         self.unverifiable_logged = None;
@@ -217,9 +223,11 @@ impl SyncFollow {
     fn new(store: LightClientStore, origin: StoreOrigin, file: Option<SyncCommitteeFile>) -> Self {
         let anchor = Verified::of(store.finalized_header());
         let ws = ws_estimate(store.beacon());
-        let from_store = !matches!(origin, StoreOrigin::Bootstrap { .. });
+        let from_store =
+            !matches!(origin, StoreOrigin::Bootstrap { .. } | StoreOrigin::Refreshed { .. });
         let mut inner = Inner {
             store,
+            origin,
             anchor,
             heads: VecDeque::new(),
             finalized: VecDeque::new(),
@@ -291,13 +299,18 @@ impl SyncFollow {
     /// come from the bootstrap, not from updates taken while the store was not confirmed: those
     /// may carry an old committee's own keys as the next committee. The root counts as proven
     /// finalized: the bootstrap proves it and the anchor confirmed it.
-    pub(super) fn adopt(&self, store: LightClientStore, now: SystemTime) -> bool {
+    pub(super) fn adopt(
+        &self,
+        store: LightClientStore,
+        origin: StoreOrigin,
+        now: SystemTime,
+    ) -> bool {
         let root = store.finalized_header().beacon.hash_tree_root();
         let mut g = self.inner.lock();
         if !g.confirmable(root) {
             return false;
         }
-        g.replace_bootstrap(store);
+        g.replace_bootstrap(store, origin);
         if g.is_capella(g.store.finalized_header()) {
             let v = g.anchor;
             g.finalized.push_back(v);
@@ -326,9 +339,15 @@ impl SyncFollow {
         self.inner.lock().anchor
     }
 
-    /// Replaces a bootstrapped store that has not seeded the chain with a new bootstrap.
-    fn replace_bootstrap(&self, store: LightClientStore) {
-        self.inner.lock().replace_bootstrap(store);
+    /// Replaces a bootstrapped store that has not seeded the chain with a new bootstrap, of
+    /// `origin`.
+    fn replace_bootstrap(&self, store: LightClientStore, origin: StoreOrigin) {
+        self.inner.lock().replace_bootstrap(store, origin);
+    }
+
+    /// Where the store came from. See [`Inner::origin`].
+    pub(super) fn origin(&self) -> StoreOrigin {
+        self.inner.lock().origin
     }
 
     /// Notes an update refused at `now` for too few signers. Returns whether to warn: at most
@@ -559,16 +578,17 @@ impl Follower {
             return;
         };
         let store = sync.finalized_root();
-        let reported = anchor.finalized_root().await;
-        if let Ok(root) = reported &&
-            sync.confirmable(root)
+        let usable: Vec<usize> = (0..clients.len()).filter(|&i| sync.usable(i)).collect();
+        let reported = reconfirmed_root(sync.origin(), clients, &usable, anchor).await;
+        if let Ok((root, sources)) = &reported &&
+            sync.confirmable(*root)
         {
+            let root = *root;
             let (preset, pins) = {
                 let g = sync.inner.lock();
                 (g.store.preset(), *g.store.beacon())
             };
-            let sources: Vec<usize> = (0..clients.len()).filter(|&i| sync.usable(i)).collect();
-            let store = match bootstrap_at_root(clients, &sources, root, pins, preset).await {
+            let store = match bootstrap_at_root(clients, sources, root, pins, preset).await {
                 Ok(store) => store,
                 Err(sources) => {
                     self.chain.set_ws_hold(true);
@@ -600,7 +620,7 @@ impl Follower {
                     return;
                 }
             };
-            if sync.adopt(store, SystemTime::now()) {
+            if sync.adopt(store, origin_at_root(sync.origin(), root), SystemTime::now()) {
                 self.chain.reseed(block);
                 self.walked.lock().clear();
                 self.publish_head();
@@ -622,8 +642,8 @@ impl Follower {
         }
         self.chain.set_ws_hold(true);
         let reported = match reported {
-            Ok(root) => format!("{root:#x}"),
-            Err(e) => format!("no answer ({e:?})"),
+            Ok((root, _)) => format!("{root:#x}"),
+            Err(e) => format!("no answer ({e})"),
         };
         tracing::warn!(
             reason,
@@ -753,37 +773,52 @@ impl Follower {
         }
     }
 
-    /// Bootstraps the store again at the anchor's finalized root, for a bootstrap block that is
-    /// too old to seed: it never becomes recent again, and the anchor has moved on. A failure is
-    /// logged, and the old store stays.
+    /// Bootstraps the store again, for a bootstrap block that is too old to seed: it never
+    /// becomes recent again, and the anchor has moved on. An anchor-only store bootstraps at the
+    /// anchor's current finalized root. A refreshed store repeats its off-host confirmation first,
+    /// and bootstraps from the confirming sources. A failure is logged, and the old store stays.
     pub(super) async fn bootstrap_again(&self, anchor: &BeaconClient, clients: &[BeaconClient]) {
         let Some(sync) = &self.sync else { return };
-        let (preset, pins) = {
+        let (preset, pins, origin, floor) = {
             let g = sync.inner.lock();
-            (g.store.preset(), *g.store.beacon())
+            (g.store.preset(), *g.store.beacon(), g.origin, g.store.finalized_header().beacon.slot)
         };
-        let sources: Vec<usize> = (0..clients.len()).collect();
-        match bootstrap_at_anchor(clients, &sources, anchor, pins, preset).await {
-            Ok((_, store))
+        let rebootstrap = match origin {
+            StoreOrigin::Refreshed { .. } => {
+                rebootstrap_refreshed(clients, anchor, pins, preset, floor, SystemTime::now()).await
+            }
+            _ => {
+                let sources: Vec<usize> = (0..clients.len()).collect();
+                bootstrap_at_anchor(clients, &sources, anchor, pins, preset)
+                    .await
+                    .map(|(origin, store)| (store, origin))
+                    .map_err(|error| error.to_string())
+            }
+        };
+        match rebootstrap {
+            Ok((store, origin))
                 if store.finalized_header() != sync.inner.lock().store.finalized_header() =>
             {
                 tracing::info!(
                     slot = store.finalized_header().beacon.slot,
                     anchor = anchor.host(),
-                    "the light-client bootstrap block is too old to seed; bootstrapped again at \
-                     the anchor's finalized root"
+                    ?origin,
+                    "the light-client bootstrap block is too old to seed; bootstrapped again"
                 );
+                if matches!(origin, StoreOrigin::Refreshed { .. }) {
+                    self.metrics.checkpoint_refresh.increment(1);
+                }
                 self.metrics.sync_committee_period.set(store.period() as f64);
-                sync.replace_bootstrap(store);
+                sync.replace_bootstrap(store, origin);
             }
             Ok(_) => tracing::debug!(
                 anchor = anchor.host(),
                 "the anchor's finalized root is still the light-client bootstrap root"
             ),
-            Err(e) => tracing::warn!(
+            Err(reason) => tracing::warn!(
                 anchor = anchor.host(),
-                error = %e,
-                "could not bootstrap again at the anchor's finalized root"
+                %reason,
+                "could not bootstrap again; the old store stays, and the node does not seed"
             ),
         }
     }
@@ -2012,7 +2047,11 @@ mod tests {
         let sync = old_checkpoint_store(&signed);
         let now = SystemTime::now();
         assert!(sync.ws_hold(now).is_some(), "an old checkpoint start is held");
-        assert!(sync.adopt(bootstrap_store(&signed, &signed.anchor().clone()), now));
+        assert!(sync.adopt(
+            bootstrap_store(&signed, &signed.anchor().clone()),
+            StoreOrigin::Bootstrap { anchor_root: B256::ZERO },
+            now
+        ));
         assert_eq!(sync.ws_hold(now), None);
 
         let b: Vec<_> = (0..6).map(|_| signed.push()).collect();
@@ -2025,9 +2064,17 @@ mod tests {
         // A second move; the anchor names the first move's root, one move behind.
         sync.accept(&signed.update(&b[5], UpdateKind::Finality), t).unwrap();
         assert!(!sync.confirmable(r0));
-        assert!(!sync.adopt(bootstrap_store(&signed, &signed.anchor().clone()), now));
+        assert!(!sync.adopt(
+            bootstrap_store(&signed, &signed.anchor().clone()),
+            StoreOrigin::Bootstrap { anchor_root: B256::ZERO },
+            now
+        ));
         assert!(sync.confirmable(b[0].root()));
-        assert!(sync.adopt(bootstrap_store(&signed, &b[0]), now));
+        assert!(sync.adopt(
+            bootstrap_store(&signed, &b[0]),
+            StoreOrigin::Bootstrap { anchor_root: B256::ZERO },
+            now
+        ));
         assert_eq!(sync.ws_hold(now), None);
     }
 
@@ -2038,7 +2085,11 @@ mod tests {
         let signed = Signed::new();
         let sync = old_checkpoint_store(&signed);
         let now = SystemTime::now();
-        assert!(sync.adopt(bootstrap_store(&signed, signed.anchor()), now));
+        assert!(sync.adopt(
+            bootstrap_store(&signed, signed.anchor()),
+            StoreOrigin::Bootstrap { anchor_root: B256::ZERO },
+            now
+        ));
         assert_eq!(sync.ws_hold(now + Duration::from_secs(3_600)), None);
         assert!(sync.ws_hold(now + Duration::from_secs(86_401)).is_some());
     }
@@ -2052,7 +2103,11 @@ mod tests {
         let a = signed.anchor().clone();
         let sync = old_checkpoint_store(&signed);
         let now = SystemTime::now();
-        assert!(sync.adopt(bootstrap_store(&signed, &a), now));
+        assert!(sync.adopt(
+            bootstrap_store(&signed, &a),
+            StoreOrigin::Bootstrap { anchor_root: B256::ZERO },
+            now
+        ));
         let accepted = sync.accept(&signed.update(&a, UpdateKind::Full), Instant::now()).unwrap();
         assert!(accepted.finalized.is_none(), "finality moved");
         assert!(sync.inner.lock().store.next_sync_committee().is_some(), "no committee installed");
@@ -2110,7 +2165,11 @@ mod tests {
         let now = SystemTime::now();
         assert!(sync.ws_hold(now).is_some());
         assert!(sync.confirmable(rh));
-        assert!(sync.adopt(bootstrap_store(&honest, &b[0]), now));
+        assert!(sync.adopt(
+            bootstrap_store(&honest, &b[0]),
+            StoreOrigin::Bootstrap { anchor_root: B256::ZERO },
+            now
+        ));
         assert_eq!(sync.ws_hold(now), None);
         assert!(sync.inner.lock().store.next_sync_committee().is_none(), "the committee stayed");
         assert!(sync.accept(&fake_update, t).is_err(), "a head the attacker signed was taken");
