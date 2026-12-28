@@ -51,17 +51,24 @@ pub enum ReceiptDiskError {
 /// block hash to the set's encoding; `index` maps a block number and hash, big-endian, to the
 /// set's length, so eviction walks it lowest number first.
 ///
-/// The slice counts the encoded sets. The database file can run past them, up to the map, which
-/// is twice the slice, because MDBX keeps freed pages until it reuses them.
+/// The database map is the slice, so the file cannot pass it. The sets held stay within half the
+/// slice: MDBX keeps freed pages until a steady sync lets it reuse them, and the other half is that
+/// room. A put that finds the map full is refused and changes nothing.
 #[derive(Debug)]
 pub struct ReceiptDisk {
     env: Environment,
+    dir: std::path::PathBuf,
     slice: u64,
     window: usize,
     /// Sets and bytes held. Held for each write, so a put reads and changes both together.
     held: Mutex<Held>,
     /// Calls to [`Self::get`], which read the database.
     reads: AtomicU64,
+    /// Calls to [`Self::get`] running now, and the most that ran at once.
+    in_flight: AtomicU64,
+    peak_in_flight: AtomicU64,
+    /// Pages written when the last steady sync ran.
+    synced_pages: AtomicU64,
 }
 
 /// What the store holds: sets, and the bytes of their encodings.
@@ -72,9 +79,11 @@ struct Held {
 }
 
 const INDEX: &str = "index";
-/// The map is the slice twice over (see [`ReceiptDisk`]).
-const MAP_SLACK: u64 = 2;
 const MIN_MAP: u64 = 4 << 20;
+/// The live sets may fill this share of the slice (see [`ReceiptDisk`]).
+const LIVE_SHARE: u64 = 2;
+/// A steady sync once this share of the slice is written since the last one.
+const SYNC_SHARE: u64 = 8;
 const GROWTH_STEP: usize = 1 << 20;
 
 const fn db_err(e: reth_libmdbx::Error) -> ReceiptDiskError {
@@ -109,7 +118,7 @@ fn load(dir: &Path, slice: u64) -> Result<(Environment, Held), reth_libmdbx::Err
     let mut builder = Environment::builder();
     builder.set_max_dbs(2);
     builder.set_geometry(Geometry {
-        size: Some(0..(slice.saturating_mul(MAP_SLACK).max(MIN_MAP)) as usize),
+        size: Some(0..slice.max(MIN_MAP) as usize),
         growth_step: Some(GROWTH_STEP as isize),
         shrink_threshold: Some(0),
         page_size: None,
@@ -135,6 +144,11 @@ fn load(dir: &Path, slice: u64) -> Result<(Environment, Held), reth_libmdbx::Err
         held
     };
     Ok((env, held))
+}
+
+/// Pages MDBX has written in `env` (0 when it cannot say).
+fn written_pages(env: &Environment) -> u64 {
+    env.info().map_or(0, |i| i.page_ops().newly + i.page_ops().cow)
 }
 
 /// Deletes `dir` and makes it again, empty.
@@ -167,7 +181,18 @@ impl ReceiptDisk {
             }
             Err(e) => return Err(db_err(e)),
         };
-        Ok(Self { env, slice, window, held: Mutex::new(held), reads: AtomicU64::new(0) })
+        let synced = written_pages(&env);
+        Ok(Self {
+            env,
+            dir: dir.to_path_buf(),
+            slice,
+            window,
+            held: Mutex::new(held),
+            reads: AtomicU64::new(0),
+            in_flight: AtomicU64::new(0),
+            peak_in_flight: AtomicU64::new(0),
+            synced_pages: AtomicU64::new(synced),
+        })
     }
 
     /// Stores `receipts` under `hash`, evicting the lowest block numbers until the sets fit the
@@ -183,8 +208,9 @@ impl ReceiptDisk {
         }
         let value = encode_set(receipts);
         let len = value.len() as u64;
-        if len > self.slice {
-            return Err(ReceiptDiskError::TooLarge { len, limit: self.slice });
+        let live = self.slice / LIVE_SHARE;
+        if len > live {
+            return Err(ReceiptDiskError::TooLarge { len, limit: live });
         }
         let mut held = self.held.lock();
         if self.contains(&hash) {
@@ -198,7 +224,7 @@ impl ReceiptDisk {
         {
             let mut cursor = txn.cursor(index.dbi()).map_err(db_err)?;
             let mut item = cursor.first::<Vec<u8>, Vec<u8>>().map_err(db_err)?;
-            while count > self.window || bytes > self.slice {
+            while count > self.window || bytes > live {
                 let Some((key, len)) = item else { break };
                 count -= 1;
                 bytes -= be_u64(&len);
@@ -215,6 +241,7 @@ impl ReceiptDisk {
         txn.put(index.dbi(), key, len.to_be_bytes(), WriteFlags::empty()).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
         *held = Held { sets: count, bytes };
+        self.sync_if_due();
         Ok(())
     }
 
@@ -222,6 +249,24 @@ impl ReceiptDisk {
     /// stored set that fails the check is deleted and read as absent.
     pub fn get(&self, header: &Header, hash: &B256) -> Option<Arc<Vec<WireReceipt>>> {
         self.reads.fetch_add(1, Relaxed);
+        let now = self.in_flight.fetch_add(1, Relaxed) + 1;
+        self.peak_in_flight.fetch_max(now, Relaxed);
+        let set = self.read_checked(header, hash);
+        self.in_flight.fetch_sub(1, Relaxed);
+        set
+    }
+
+    /// The most calls to [`Self::get`] that ran at the same time.
+    pub fn peak_reads(&self) -> u64 {
+        self.peak_in_flight.load(Relaxed)
+    }
+
+    /// The size of the database file on disk: the map's pages in use plus the free ones.
+    pub fn file_bytes(&self) -> u64 {
+        std::fs::metadata(self.dir.join("mdbx.dat")).map_or(0, |m| m.len())
+    }
+
+    fn read_checked(&self, header: &Header, hash: &B256) -> Option<Arc<Vec<WireReceipt>>> {
         let value = self.value(hash)?;
         if let Some(set) =
             decode_set(&value).filter(|set| calculate_receipt_root(set) == header.receipts_root)
@@ -239,6 +284,21 @@ impl ReceiptDisk {
         txn.get::<Vec<u8>>(sets.dbi(), hash.as_slice()).ok()?
     }
 
+    /// A steady sync once enough pages were written since the last one: MDBX reuses a retired
+    /// page only after a sync, so without one the file grows with every commit. Called under the
+    /// write lock, so no write runs during the sync.
+    fn sync_if_due(&self) {
+        let written = written_pages(&self.env);
+        let page_size = self.env.stat().map_or(0, |s| u64::from(s.page_size()));
+        let since = written.saturating_sub(self.synced_pages.load(Relaxed));
+        if since.saturating_mul(page_size) < self.slice / SYNC_SHARE {
+            return;
+        }
+        if self.env.sync(true).is_ok() {
+            self.synced_pages.store(written, Relaxed);
+        }
+    }
+
     /// Deletes one set and its index entry, of `len` bytes.
     fn remove(&self, number: u64, hash: &B256, len: u64) {
         let mut held = self.held.lock();
@@ -252,11 +312,19 @@ impl ReceiptDisk {
         }
     }
 
-    /// Whether a set is stored under `hash`. It reads the length only, never the set.
+    /// Whether a set is stored under `hash`.
     pub fn contains(&self, hash: &B256) -> bool {
-        let Ok(txn) = self.env.begin_ro_txn() else { return false };
-        let Ok(sets) = txn.open_db(None) else { return false };
-        matches!(txn.get::<ObjectLength>(sets.dbi(), hash.as_slice()), Ok(Some(_)))
+        self.stored_len(hash).is_some()
+    }
+
+    /// The encoded length of the set under `hash`, read without reading the set.
+    pub fn stored_len(&self, hash: &B256) -> Option<u64> {
+        let txn = self.env.begin_ro_txn().ok()?;
+        let sets = txn.open_db(None).ok()?;
+        match txn.get::<ObjectLength>(sets.dbi(), hash.as_slice()) {
+            Ok(Some(ObjectLength(len))) => Some(len as u64),
+            _ => None,
+        }
     }
 
     /// How many calls to [`Self::get`] there have been: each one reads the database.
@@ -351,12 +419,13 @@ mod tests {
             put_set(&probe, 1);
             probe.bytes()
         };
-        let slice = 3 * one + 1;
+        // Half the slice is the live share, so this keeps three sets.
+        let slice = 6 * one + 2;
         let s = ReceiptDisk::open_bounded(&dir.path().join("store"), slice, WINDOW_SETS).unwrap();
         for n in 1..=5 {
             put_set(&s, n);
         }
-        assert!(s.bytes() <= slice, "{} bytes in a {slice}-byte slice", s.bytes());
+        assert!(s.bytes() <= slice / 2, "{} bytes past half a {slice}-byte slice", s.bytes());
         assert_eq!(s.sets(), 3);
         assert!(!s.contains(&key(1)) && !s.contains(&key(2)), "the lowest numbers go first");
         assert!(s.contains(&key(3)) && s.contains(&key(4)) && s.contains(&key(5)));
@@ -378,7 +447,42 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = ReceiptDisk::open(dir.path(), 16).unwrap();
         let err = s.put(&header(4, &set()), key(4), &set()).unwrap_err();
-        assert!(matches!(err, ReceiptDiskError::TooLarge { limit: 16, .. }), "{err:?}");
+        assert!(matches!(err, ReceiptDiskError::TooLarge { limit: 8, .. }), "{err:?}");
         assert_eq!(s.sets(), 0);
+    }
+
+    /// A receipt with one log of 200 bytes, so a set of n of them is about 260 n bytes encoded.
+    fn heavy_receipt(cumulative: u64) -> WireReceipt {
+        ReceiptWithBloom {
+            receipt: EthereumReceipt {
+                tx_type: TxType::Legacy,
+                success: true,
+                cumulative_gas_used: cumulative,
+                logs: vec![alloy_primitives::Log::new_unchecked(
+                    alloy_primitives::Address::repeat_byte(3),
+                    vec![B256::repeat_byte(1)],
+                    Bytes::from(vec![7u8; 200]),
+                )],
+            },
+            logs_bloom: Bloom::ZERO,
+        }
+    }
+
+    #[test]
+    fn the_file_stays_within_its_slice_under_churn() {
+        let dir = tempfile::tempdir().unwrap();
+        let slice = 8u64 << 20;
+        let s = ReceiptDisk::open(dir.path(), slice).unwrap();
+        for n in 1..=200u64 {
+            let set: Vec<WireReceipt> =
+                (0..1_000u64).map(|i| heavy_receipt(21_000 * (i + 1))).collect();
+            s.put(&header(n, &set), key(n), &set).unwrap();
+        }
+        assert!(s.bytes() <= slice / 2, "live bytes {} past half the slice", s.bytes());
+        assert!(
+            s.file_bytes() <= slice,
+            "the file is {} bytes, past the {slice}-byte slice",
+            s.file_bytes()
+        );
     }
 }

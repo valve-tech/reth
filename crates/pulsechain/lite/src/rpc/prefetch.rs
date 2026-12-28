@@ -65,6 +65,7 @@ impl Api {
     fn set_receipt_gauges(&self, disk: &ReceiptDisk) {
         self.metrics.receipt_sets.set(disk.sets() as f64);
         self.metrics.receipt_bytes.set(disk.bytes() as f64);
+        self.metrics.receipt_file_bytes.set(disk.file_bytes() as f64);
     }
 
     fn refuse_receipt_prefetch(&self, reason: &str) {

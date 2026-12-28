@@ -181,7 +181,9 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   returned more than 10000 results`, as Infura answers it. One whose filter's bloom matches
   more than 32 blocks with transactions whose receipts the node does not hold gets `-32005`
   `query needs the receipts of more than 32 blocks the node does not hold: narrow the block
-  range or the filter`. Ask for a smaller range.
+  range or the filter`. Ask for a smaller range. An `eth_getLogs` or fee history that would read more than
+  64 MiB (encoded) of stored receipts gets `-32005` `query needs more than 64 MiB of stored receipts: narrow the
+  block range or the filter`.
 * Timeout: a request still unanswered after 60 s gets `-32002` `request timed out`, as geth. So
   does a large request body that sends nothing for 10 s or arrives slower than 256 KiB/s. A
   batch keeps the answers it finished before then.
@@ -284,6 +286,7 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
 * Metrics: `lite_requests_total{method,outcome}`, `lite_answers_total{verified}`,
   `lite_cache_bytes`, `lite_disk_bytes`, `lite_disk_limit_bytes`, `lite_head_lag_seconds`,
   `lite_receipt_sets`, `lite_receipt_bytes`, `lite_receipt_hits_total` (reads answered from disk),
+  `lite_receipt_file_bytes` (the receipt database file, free pages included),
   `lite_receipt_prefetch_failures_total` (a new head whose receipts were not fetched, or fetched but not stored),
   `lite_disk_bytes` counts the state store only, and `lite_disk_limit_bytes` is the whole `--disk.limit`:
   the state store takes three quarters of it and the receipt store one quarter.
@@ -638,17 +641,24 @@ With discovery on, the node keeps the peers that answered a fetch with data that
   DNS names for one provider.
 * With `--discovery=off` and no `--peer` the node cannot fetch state, unless it has an
   `--upstream.url`: reads outside held state miss.
-* Receipts of new heads are kept on disk. Every 100 ms the node looks at the current verified head; when it
-  has transactions and its receipts are not stored, it asks a peer for them in the background, one fetch at a
-  time. Before each fetch it waits up to 2 s for client receipt fetches to end, then fetches anyway. A head
-  that comes and goes between looks, during that wait, or during a fetch is skipped, so a slow peer leaves
-  gaps in the store. A set is stored only when it hashes to the header's receipts root, under the
+* Receipts of new heads are kept on disk. After each verified head with transactions, the node asks a peer
+  for that block's receipts in the background, one fetch at a time. Before each fetch it waits up to 2 s for
+  client receipt fetches to end, then fetches anyway. A head that arrives during a fetch is skipped, so a slow
+  peer leaves gaps in the store. A set is stored only when it hashes to the header's receipts root, under the
   block hash, in a database under `<datadir>/receipts`. A read checks the memory cache, then this store, and
   checks the root again, so a stored block needs no peer. The store keeps the newest 512 sets (the header
-  window) and at most a quarter of `--disk.limit` in encoded set bytes, and evicts the lowest block number
-  first. The database file can run past those bytes, up to twice the quarter, because the database keeps freed
-  pages until it reuses them. A database that the storage library finds damaged is deleted and started empty.
-  A reorged-out block is never served: reads start from held blocks, by hash.
+  window).
+* Disk limits for the receipt store: its database file is at most a quarter of `--disk.limit`, because the
+  file's map is that size and a put that finds it full is refused. Its sets stay within half of that quarter
+  in encoded bytes, and the lowest block number goes first. The other half is room for pages the database
+  frees: a steady sync lets it reuse them. `lite_receipt_file_bytes` reports the file, and
+  `lite_receipt_bytes` the encoded sets. A database that the storage library finds damaged is deleted and
+  started empty.
+* Stored receipts in a read: at most 4 stored sets decode at once across all requests, and concurrent reads of
+  one block share one decode. An `eth_getLogs` or fee history reads at most 64 MiB (encoded) of stored sets;
+  past that it fails with `-32005` `query needs more than 64 MiB of stored receipts: narrow the block range or
+  the filter`. Sets already in the memory cache are not charged. A reorged-out block is never served: reads
+  start from held blocks, by hash.
 * Receipts come from a peer (eth/68 `GetReceipts`) and are checked against the header's receipts
   root; they are fetched in `fetch` mode and are a miss in the other modes. The node keeps the
   receipts of at most 64 blocks and 32 MiB, in RAM outside `--cache.size`, in two halves: 32

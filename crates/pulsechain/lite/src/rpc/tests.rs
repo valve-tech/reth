@@ -5245,7 +5245,7 @@ async fn a_fetch_every_waiter_left_stops_and_is_unlisted() {
     let short = Duration::from_millis(100);
     let reads = futures::future::join(api.receipts_for(&b, OnMiss::Fetch), async {
         let n = std::sync::atomic::AtomicUsize::new(0);
-        api.receipts_wide(&b, OnMiss::Fetch, &n, 1).await
+        api.receipts_wide(&b, OnMiss::Fetch, &n, 1, &DiskBudget::new(u64::MAX)).await
     });
     assert!(tokio::time::timeout(short, reads).await.is_err());
     assert_eq!(hangs.started.load(SeqCst), 1, "two waiters, one fetch");
@@ -6737,5 +6737,115 @@ mod prefetch_tests {
         assert_eq!(receipts.as_array().map(Vec::len), Some(1), "{block}");
         assert_eq!(receipts[0]["cumulativeGasUsed"], json!("0x309"), "{block}");
         assert_eq!(peer.asked_count(number), asked_before + 1, "the replacement was fetched");
+    }
+
+    /// A block of `count` transactions whose stored set has one receipt per transaction.
+    fn stored_block(
+        r: &Rig,
+        disk: &ReceiptDisk,
+        number_hint: u64,
+        count: u64,
+    ) -> (HeldBlock, Vec<TxEnvelope>) {
+        let txs: Vec<TxEnvelope> =
+            (0..count).map(|n| legacy_tx(number_hint * count + n, 2_000_000_000)).collect();
+        let set: Vec<WireReceipt> = (0..count).map(|n| wire_receipt(21_000 * (n + 1))).collect();
+        let root = calculate_receipt_root(&set);
+        let b = push_head_with(r, txs.clone(), |h| h.receipts_root = root);
+        disk.put(&b.header, b.hash, &set).unwrap();
+        (b, txs)
+    }
+
+    #[tokio::test]
+    async fn concurrent_reads_of_one_stored_block_read_the_database_once() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let (_, txs) = stored_block(&r, &disk, 1, 2);
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let reads = txs.iter().cycle().take(8).map(|tx| {
+            call(&api, "eth_getTransactionReceipt", json!([format!("{:#x}", tx.tx_hash())]))
+        });
+        let answers = futures::future::join_all(reads).await;
+        assert!(answers.iter().all(|a| receipt_of(a) != Value::Null), "{answers:?}");
+        assert_eq!(
+            disk.reads(),
+            1,
+            "eight reads of one block read the database {} times",
+            disk.reads()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn stored_reads_run_at_most_disk_reads_at_a_time() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let mut hashes = Vec::new();
+        for n in 1..=16u64 {
+            let (_, txs) = stored_block(&r, &disk, n, 1_500);
+            hashes.push(format!("{:#x}", txs[0].tx_hash()));
+        }
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let reads = hashes.iter().map(|h| call(&api, "eth_getTransactionReceipt", json!([h])));
+        let answers = futures::future::join_all(reads).await;
+        assert!(answers.iter().all(|a| receipt_of(a) != Value::Null));
+        assert!(
+            disk.peak_reads() as usize <= crate::rpc::DISK_READS,
+            "{} stored sets were decoded at once; the limit is {}",
+            disk.peak_reads(),
+            crate::rpc::DISK_READS
+        );
+    }
+
+    #[tokio::test]
+    async fn a_log_scan_past_its_disk_budget_is_refused() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let mut first = 0;
+        let mut n = 0u64;
+        // Stored sets of about 1 MB each until they hold more than the 64 MiB budget of one scan.
+        while disk.bytes() < 70 << 20 {
+            let txs: Vec<TxEnvelope> =
+                (0..4_000u64).map(|i| legacy_tx(n * 4_000 + i, 2_000_000_000)).collect();
+            let set: Vec<WireReceipt> = (0..4_000u64)
+                .map(|i| ReceiptWithBloom {
+                    receipt: alloy_consensus::EthereumReceipt {
+                        tx_type: alloy_consensus::TxType::Legacy,
+                        success: true,
+                        cumulative_gas_used: 21_000 * (i + 1),
+                        logs: vec![alloy_primitives::Log::new_unchecked(
+                            ALICE,
+                            vec![B256::repeat_byte(1)],
+                            Bytes::from(vec![7u8; 200]),
+                        )],
+                    },
+                    logs_bloom: Default::default(),
+                })
+                .collect();
+            let root = calculate_receipt_root(&set);
+            let b = push_head_with(&r, txs, |h| {
+                h.receipts_root = root;
+                h.logs_bloom = alloy_primitives::Bloom::repeat_byte(0xff);
+            });
+            disk.put(&b.header, b.hash, &set).unwrap();
+            if n == 0 {
+                first = b.header.number;
+            }
+            n += 1;
+        }
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let topic = format!("{:#x}", B256::repeat_byte(2));
+        // The whole stored range needs more disk than one scan may read, so it is refused. The
+        // sets it reads are not in memory yet, so each one is charged.
+        let filter =
+            json!([{"fromBlock": format!("{first:#x}"), "toBlock": "latest", "topics": [topic]}]);
+        let answer = call(&api, "eth_getLogs", filter).await;
+        assert_eq!(answer["error"]["code"], json!(-32005), "{answer}");
+        assert_eq!(answer["error"]["message"], json!(crate::rpc::LOG_STORED_TOO_LARGE), "{answer}");
+        // A short range within the budget still answers.
+        let short = json!([{"fromBlock": format!("{first:#x}"), "toBlock": format!("{:#x}", first + 9), "topics": [topic]}]);
+        let answer = call(&api, "eth_getLogs", short).await;
+        assert_eq!(answer["result"], json!([]), "{answer}");
     }
 }

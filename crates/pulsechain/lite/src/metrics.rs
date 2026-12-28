@@ -154,6 +154,8 @@ pub struct LiteMetrics {
     pub receipt_sets: Gauge,
     /// `lite_receipt_bytes`
     pub receipt_bytes: Gauge,
+    /// `lite_receipt_file_bytes`
+    pub receipt_file_bytes: Gauge,
     /// `lite_receipt_hits_total`
     pub receipt_hits: Counter,
     /// `lite_receipt_prefetch_failures_total`
@@ -226,8 +228,12 @@ impl LiteMetrics {
         );
         describe_gauge!("lite_receipt_sets", "Block receipt sets held on disk");
         describe_gauge!(
+            "lite_receipt_file_bytes",
+            "Size of the receipt database file, free pages included"
+        );
+        describe_gauge!(
             "lite_receipt_bytes",
-            "Encoded bytes of the held receipt sets, counted against the 25% receipt slice"
+            "Encoded bytes of the held receipt sets, at most half of the 25% receipt slice"
         );
         describe_counter!(
             "lite_receipt_hits_total",
@@ -287,6 +293,7 @@ impl LiteMetrics {
             disk_bytes: gauge!("lite_disk_bytes"),
             receipt_sets: gauge!("lite_receipt_sets"),
             receipt_bytes: gauge!("lite_receipt_bytes"),
+            receipt_file_bytes: gauge!("lite_receipt_file_bytes"),
             receipt_hits: counter!("lite_receipt_hits_total"),
             receipt_prefetch_failures: counter!("lite_receipt_prefetch_failures_total"),
             disk_limit_bytes: gauge!("lite_disk_limit_bytes"),
@@ -315,6 +322,7 @@ impl LiteMetrics {
             &m.disk_bytes,
             &m.receipt_sets,
             &m.receipt_bytes,
+            &m.receipt_file_bytes,
             &m.disk_limit_bytes,
             &m.head_number,
             &m.peers_static,
@@ -431,6 +439,7 @@ mod tests {
             "lite_disk_bytes 0",
             "lite_receipt_sets 0",
             "lite_receipt_bytes 0",
+            "lite_receipt_file_bytes 0",
             "lite_receipt_hits_total 0",
             "lite_receipt_prefetch_failures_total 0",
             "lite_disk_limit_bytes 0",

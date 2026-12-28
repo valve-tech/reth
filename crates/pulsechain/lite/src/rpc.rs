@@ -295,6 +295,36 @@ const MAX_LOG_FILTER_VALUES: usize = 1000;
 /// Wide reads (`eth_getLogs`, `eth_feeHistory` rewards) of one block's receipts that wait on a
 /// fetch at once, across all requests.
 const WIDE_FETCHES: usize = 16;
+/// Disk reads of stored receipt sets that run at once, across all requests.
+pub(crate) const DISK_READS: usize = 4;
+/// The encoded bytes of stored receipt sets that one `eth_getLogs` or fee history may read.
+/// Past it the request is refused: a scan that needs more would decode the whole window at once.
+const MAX_LOG_DISK_BYTES: u64 = 64 << 20;
+/// A stored set read by a shared [`Api::disk_read`]; every read that waits on it takes the set.
+type DiskRead =
+    futures::future::Shared<futures::future::BoxFuture<'static, Option<Arc<Vec<WireReceipt>>>>>;
+
+/// The encoded bytes of stored receipt sets one wide read may take.
+pub(crate) struct DiskBudget {
+    used: std::sync::atomic::AtomicU64,
+    limit: u64,
+}
+
+impl DiskBudget {
+    /// A budget of `limit` encoded bytes.
+    pub(crate) const fn new(limit: u64) -> Self {
+        Self { used: std::sync::atomic::AtomicU64::new(0), limit }
+    }
+
+    /// Charges `len` bytes. False when the total would pass the limit.
+    fn charge(&self, len: u64) -> bool {
+        let used = std::sync::atomic::Ordering::Relaxed;
+        self.used.fetch_add(len, used).saturating_add(len) <= self.limit
+    }
+}
+/// The text for an `eth_getLogs` that would read more stored receipts than its disk budget.
+pub const LOG_STORED_TOO_LARGE: &str =
+    "query needs more than 64 MiB of stored receipts: narrow the block range or the filter";
 /// How long a wide read waits for one of the [`WIDE_FETCHES`] permits.
 const WIDE_PERMIT_WAIT: Duration = Duration::from_secs(1);
 /// Receipt fetches running at once, of every kind.
@@ -519,6 +549,10 @@ pub struct Api {
     receipt_source: Arc<dyn ReceiptSource>,
     /// The on-disk receipt sets, read before a peer is asked; `None` without `--datadir`.
     receipt_disk: Option<Arc<ReceiptDisk>>,
+    /// The stored-set reads running, by block: reads of one block share one.
+    disk_reads: Mutex<B256Map<DiskRead>>,
+    /// Bounds the decodes of stored sets at once, across all requests.
+    disk_permits: Arc<tokio::sync::Semaphore>,
     metrics: LiteMetrics,
     hot: Arc<HotSet>,
     net: Arc<dyn PeerNetwork>,
@@ -616,6 +650,8 @@ impl Api {
             fetcher,
             receipt_source: p.receipts,
             receipt_disk,
+            disk_reads: Mutex::default(),
+            disk_permits: Arc::new(tokio::sync::Semaphore::new(DISK_READS)),
             metrics: p.metrics,
             hot: p.hot,
             net: p.net,
@@ -1280,7 +1316,7 @@ impl Api {
         if let Some(r) = self.cached_receipts(&b.hash) {
             return Ok(r);
         }
-        if let Some(set) = self.stored_receipts(b, Keep::Always).await {
+        if let Some(set) = self.stored_receipts(b, Keep::Always, None).await? {
             return Ok(set);
         }
         let (fetch, _waiter) = match self.join_receipt_fetch(b, mode, Keep::Always, None)? {
@@ -1290,22 +1326,66 @@ impl Api {
         fetch.await.map_err(|e| RpcError::other(format!("{RECEIPTS_UNAVAILABLE}: {e}")))
     }
 
-    /// The set of `b` from the on-disk store, if it holds one that still checks. The read runs on
-    /// a blocking thread, so a scan over many stored sets never holds a runtime worker. A set read
-    /// here enters the memory cache `keep` names, so the next read of the block answers from
-    /// memory.
+    /// The set of `b` from the on-disk store, if it holds one that still checks. `budget`, when
+    /// given, is charged the set's encoded bytes first, and a read past it is refused.
     async fn stored_receipts(
         self: &Arc<Self>,
         b: &HeldBlock,
         keep: Keep,
-    ) -> Option<Arc<Vec<WireReceipt>>> {
-        let disk = self.receipt_disk.clone()?;
+        budget: Option<&DiskBudget>,
+    ) -> Result<Option<Arc<Vec<WireReceipt>>>, RpcError> {
+        let Some(disk) = self.receipt_disk.clone() else { return Ok(None) };
+        if let (Some(budget), Some(len)) = (budget, disk.stored_len(&b.hash)) &&
+            !budget.charge(len)
+        {
+            return Err(RpcError::new(-32005, LOG_STORED_TOO_LARGE));
+        }
+        let set = self.disk_read(b, disk, keep).await;
+        if set.is_some() {
+            self.metrics.receipt_hits.increment(1);
+        }
+        Ok(set)
+    }
+
+    /// The stored set of `b`, read once for every read that wants it at the same time. The read
+    /// waits for one of the [`DISK_READS`] permits, checks the memory cache again, then decodes on
+    /// a blocking thread. The set enters the memory cache `keep` names before the read ends, so a
+    /// read that starts after it answers from memory.
+    fn disk_read(self: &Arc<Self>, b: &HeldBlock, disk: Arc<ReceiptDisk>, keep: Keep) -> DiskRead {
+        let mut running = self.disk_reads.lock();
+        if let Some(read) = running.get(&b.hash) {
+            return read.clone();
+        }
+        let (api, permits) = (Arc::downgrade(self), self.disk_permits.clone());
         let (header, hash) = (b.header.clone(), b.hash);
-        let set = tokio::task::spawn_blocking(move || disk.get(&header, &hash)).await.ok()??;
-        self.metrics.receipt_hits.increment(1);
-        let cache = if keep == Keep::Always { &self.receipts } else { &self.wide_receipts };
-        cache.lock().insert(hash, set.clone());
-        Some(set)
+        let read: DiskRead = async move {
+            let set = match permits.acquire_owned().await {
+                Ok(permit) => match api.upgrade().and_then(|api| api.cached_receipts(&hash)) {
+                    Some(set) => Some(set),
+                    None => tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        disk.get(&header, &hash)
+                    })
+                    .await
+                    .ok()
+                    .flatten(),
+                },
+                // The semaphore is never closed.
+                Err(_) => None,
+            };
+            if let (Some(api), Some(set)) = (api.upgrade(), &set) {
+                let cache = if keep == Keep::Always { &api.receipts } else { &api.wide_receipts };
+                cache.lock().insert(hash, set.clone());
+            }
+            if let Some(api) = api.upgrade() {
+                api.disk_reads.lock().remove(&hash);
+            }
+            set
+        }
+        .boxed()
+        .shared();
+        running.insert(b.hash, read.clone());
+        read
     }
 
     /// The set of `hash`, from either cache.
@@ -1335,6 +1415,7 @@ impl Api {
         mode: OnMiss,
         fetches: &std::sync::atomic::AtomicUsize,
         max: usize,
+        disk: &DiskBudget,
     ) -> Result<Arc<Vec<WireReceipt>>, RpcError> {
         if b.body.transactions.is_empty() {
             return Ok(Arc::new(Vec::new()));
@@ -1342,7 +1423,7 @@ impl Api {
         if let Some(r) = self.cached_receipts(&b.hash) {
             return Ok(r);
         }
-        if let Some(set) = self.stored_receipts(b, Keep::Wide).await {
+        if let Some(set) = self.stored_receipts(b, Keep::Wide, Some(disk)).await? {
             return Ok(set);
         }
         if mode != OnMiss::Fetch {
@@ -1669,9 +1750,11 @@ impl Api {
         }
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
+        let budget = DiskBudget::new(MAX_LOG_DISK_BYTES);
+        let disk = &budget;
         let mut reads = futures::stream::iter(blocks)
             .map(|b| async move {
-                let r = self.receipts_wide(&b, mode, fetches, MAX_LOG_FETCHES).await;
+                let r = self.receipts_wide(&b, mode, fetches, MAX_LOG_FETCHES, disk).await;
                 (b, r)
             })
             .buffered(LOG_RECEIPT_FETCHES);
@@ -1824,10 +1907,12 @@ impl Api {
         // At most `MAX_REWARD_BLOCKS` blocks, so the fetch cap is never reached.
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
+        let budget = DiskBudget::new(MAX_LOG_DISK_BYTES);
+        let disk = &budget;
         futures::stream::iter(blocks.iter().cloned())
             .map(|b| async move {
                 let receipts =
-                    self.receipts_wide(&b, mode, fetches, MAX_REWARD_BLOCKS as usize).await?;
+                    self.receipts_wide(&b, mode, fetches, MAX_REWARD_BLOCKS as usize, disk).await?;
                 // 369 reads rpc.pulsechain.com's (erigon-pulse's) rewards, 943 geth's
                 if self.cfg.chain_id != 369 || b.body.transactions.is_empty() {
                     return block_rewards(&b, &receipts, percentiles, None)
