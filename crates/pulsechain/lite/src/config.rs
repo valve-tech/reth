@@ -969,17 +969,14 @@ impl LiteConfig {
     /// where the light-client store came from (`None` without one). That holds with
     /// `--head.confirm=none` and either `--head.verify=quorum` with `--beacon.quorum 1`, or
     /// `--head.verify=sync-committee` with a store bootstrapped at the anchor's root
-    /// ([`StoreOrigin::Bootstrap`]: no pin, no `--checkpoint` and no saved store), or a refreshed
-    /// root ([`StoreOrigin::Refreshed`]). The node still starts, and warns.
+    /// ([`StoreOrigin::Bootstrap`]: no pin, no `--checkpoint` and no saved store). The node
+    /// still starts, and warns.
     pub fn unconfirmed_start(&self, store: Option<&StoreOrigin>) -> bool {
         self.head_confirm == HeadConfirm::None &&
             match self.head_verify {
                 HeadVerify::Quorum => self.beacon_quorum < 2,
                 HeadVerify::SyncCommittee => {
-                    matches!(
-                        store,
-                        Some(StoreOrigin::Bootstrap { .. } | StoreOrigin::Refreshed { .. })
-                    )
+                    matches!(store, Some(StoreOrigin::Bootstrap { .. }))
                 }
             }
     }

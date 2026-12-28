@@ -216,16 +216,27 @@ source was reachable.
   anchors answer 404 on `headers/{root}`, so the node never asks the anchor for a header. Each
   source that matches the pinned genesis and fork schedule and is off the anchor's host is asked
   for the root's header. Host labels compare the host name alone: lower case, no scheme, no
-  trailing dot, and a domain keeps its last two labels. A confirming source answers finalized,
-  canonical, with a header that hashes to the root. A source that gives another header, or calls
-  the block not canonical, refuses the start. One that does not answer, or has not finalized the
-  root yet, is skipped. At least one must confirm. The anchor's genesis
-  is checked, but not its fork schedule: sigp's schedule ends at Fulu, before the pins'. The
-  header's slot must be newer than the pin and inside the limit. The bootstrap at the root comes
-  from the confirming sources, and must prove it. With no confirming source the start is refused,
-  and the error keeps the refresh hint and gives the reason. The stored origin is `Bootstrap` at
-  that root, so `lite_unconfirmed_start` still reads 1 with `--head.confirm=none`, under its own
-  warning text. A root that sources confirm is not a root a release reviewed.
+  trailing dot, loopback names and addresses as one host, and a domain keeps its last two labels.
+  A confirming source answers finalized, canonical, with a header that hashes to the root. A source
+  that has the canonical header but not yet finalized lags, and is skipped; so is one that does not
+  answer. Any other answer refuses the start. At least one must confirm. The anchor's genesis is
+  checked, but not its fork schedule: sigp's schedule ends at Fulu, before the pins'. The header's
+  slot must be newer than the pin, inside the limit, and under `MAX_ANCHOR_AGE` (60 minutes) old,
+  since a store seeds only from a recent bootstrap block. The bootstrap at the root comes from the
+  confirming sources, and must prove it. With no confirming source the start is refused, and the
+  error keeps the refresh hint and gives the reason. A start that refreshed the pin counts
+  `lite_checkpoint_refresh_total`. Its stored origin is `Bootstrap` at that root, so
+  `lite_unconfirmed_start` reads 1 with `--head.confirm=none`, under its own warning text. A root
+  that sources confirm is not a root a release reviewed.
+* **Re-bootstrap.** On a pinned chain, a store that must bootstrap again (its bootstrap block is too
+  old to seed, or the weak-subjectivity check finds it unconfirmed) takes the same confirmation,
+  whatever its origin: `Bootstrap`, `Saved`, `Checkpoint` or a refresh. The anchor alone never
+  chooses that root. A root that no source confirms is refused with its reason. The old store stays,
+  and the node does not seed: the seed loop retries with a backoff from 0.5 s up to 30 s, and head
+  reads answer `no head yet: waiting for the consensus client`. The weak-subjectivity check answers
+  `not serving`, with the reason. A refused root is not asked again while the anchor still gives
+  it. On a chain with no pin (943, Sepolia) the anchor's root is taken alone, as before.
+
 
 ## Endpoints
 

@@ -20,7 +20,9 @@ use crate::{
     },
 };
 use alloy_primitives::B256;
-use reth_pulsechain_forks::network::{BeaconCheckpoint, PulsechainBeacon};
+use reth_pulsechain_forks::network::{
+    BeaconCheckpoint, PulsechainBeacon, ETHEREUM_NETWORKS, PULSECHAIN_NETWORKS,
+};
 pub(crate) use reth_pulsechain_light_client::json::UpdateKind;
 pub use reth_pulsechain_light_client::{
     checkpoint::{max_checkpoint_age, Checkpoint, MAX_CHECKPOINT_AGE},
@@ -234,13 +236,6 @@ pub enum StoreOrigin {
     /// verified finality, not from the anchor.
     Checkpoint {
         /// The checkpoint's block root.
-        root: B256,
-    },
-    /// A bootstrap at a fresh anchor root that the anchor and sources off its host confirmed,
-    /// after the chain's pin was too old. A re-bootstrap from the anchor alone is not allowed:
-    /// it repeats that confirmation.
-    Refreshed {
-        /// The confirmed finalized block root.
         root: B256,
     },
     /// The store file of an earlier run. Its finalized header was verified then, so the anchor
@@ -610,9 +605,8 @@ pub async fn check_sync_committee_start(
         .as_secs()
         .saturating_sub(pins.genesis_time) /
         pins.seconds_per_slot;
-    let needs_period =
-        !matches!(origin, StoreOrigin::Bootstrap { .. } | StoreOrigin::Refreshed { .. }) &&
-            period < preset.period_at_slot(now_slot);
+    let needs_period = !matches!(origin, StoreOrigin::Bootstrap { .. }) &&
+        period < preset.period_at_slot(now_slot);
     let mut failures = Vec::new();
     let mut served = false;
     for &idx in &matched {
@@ -678,17 +672,30 @@ fn pin_refused(
 enum HeaderVerdict {
     /// The source gives the root's header, marked finalized and canonical.
     Confirms(BeaconBlockHeader),
-    /// The source does not answer. It is skipped: it neither confirms nor refuses.
+    /// The source does not confirm yet, and neither confirms nor refuses: it does not answer, or
+    /// it has the root's canonical header but not yet finalized (it lags behind the anchor).
     Silent(String),
     /// The source answers, but not as the root. The start is refused.
     Disagrees(String),
 }
+
+/// A source's answer for the root's canonical header that it has not finalized yet.
+const NOT_FINALIZED: &str = "it does not mark the block finalized";
 
 /// Asks `client` for the header of `root` and says what the answer means for the start.
 async fn header_verdict(client: &BeaconClient, root: B256) -> HeaderVerdict {
     match client.block_header(root).await {
         Err(error) => {
             HeaderVerdict::Silent(format!("did not answer {HEADERS_PATH}/{root:#x}: {error}"))
+        }
+        // The right header, canonical, not finalized yet: the source lags, so it is skipped.
+        Ok(answer)
+            if !answer.finalized &&
+                answer.canonical &&
+                answer.root == root &&
+                answer.header.hash_tree_root() == root =>
+        {
+            HeaderVerdict::Silent(NOT_FINALIZED.to_owned())
         }
         Ok(answer) => match header_fault(&answer, root) {
             Some(reason) => HeaderVerdict::Disagrees(reason.to_owned()),
@@ -701,7 +708,7 @@ async fn header_verdict(client: &BeaconClient, root: B256) -> HeaderVerdict {
 /// hash to `root`. `None` when it does.
 fn header_fault(answer: &json::HeaderAnswer, root: B256) -> Option<&'static str> {
     if !answer.finalized {
-        return Some("it does not mark the block finalized");
+        return Some(NOT_FINALIZED);
     }
     if !answer.canonical {
         return Some("it does not mark the block canonical");
@@ -724,9 +731,9 @@ pub(crate) struct ConfirmedRoot {
 }
 
 /// Decides what the sources off the anchor's host say about `root`. A source that answers with
-/// anything but a finalized, canonical header of `root` refuses it. A silent source is skipped.
-/// At least one source must confirm. `same_host` names the sources on the anchor's host, which
-/// are not independent, for the reason.
+/// anything but the root's header refuses it. A silent source, or one that lags, is skipped. At
+/// least one source must confirm. `same_host` names the sources on the anchor's host, which are not
+/// independent, for the reason.
 fn decide_confirmation(
     root: B256,
     verdicts: Vec<(usize, String, HeaderVerdict)>,
@@ -760,17 +767,14 @@ fn decide_confirmation(
     Ok(ConfirmedRoot { root, header, confirming: confirmed.iter().map(|&(idx, _)| idx).collect() })
 }
 
-/// Takes the anchor's finalized root, and asks each of `matched` that is off the anchor's host
-/// for its header. See [`decide_confirmation`].
-pub(crate) async fn confirm_anchor_root(
+/// Asks each of `matched` that is off the anchor's host for the header of `root`, and decides
+/// with [`decide_confirmation`].
+async fn confirm_root(
     clients: &[BeaconClient],
     matched: &[usize],
     anchor: &BeaconClient,
+    root: B256,
 ) -> Result<ConfirmedRoot, String> {
-    let root = anchor
-        .block_root("finalized")
-        .await
-        .map_err(|error| format!("the anchor {} gave no finalized root: {error}", anchor.host()))?;
     let (independent, same_host): (Vec<usize>, Vec<usize>) =
         matched.iter().copied().partition(|&idx| !clients[idx].same_host(anchor));
     let verdicts = futures::future::join_all(independent.iter().map(|&idx| {
@@ -780,6 +784,30 @@ pub(crate) async fn confirm_anchor_root(
     .await;
     let same_host = same_host.iter().map(|&idx| clients[idx].host().to_owned()).collect();
     decide_confirmation(root, verdicts, same_host)
+}
+
+/// Takes the anchor's finalized root, and confirms it with [`confirm_root`].
+pub(crate) async fn confirm_anchor_root(
+    clients: &[BeaconClient],
+    matched: &[usize],
+    anchor: &BeaconClient,
+) -> Result<ConfirmedRoot, String> {
+    let root = anchor
+        .block_root("finalized")
+        .await
+        .map_err(|error| format!("the anchor {} gave no finalized root: {error}", anchor.host()))?;
+    confirm_root(clients, matched, anchor, root).await
+}
+
+/// Whether the chain of `pins` has a built-in checkpoint pin (369 and Ethereum mainnet today).
+/// On such a chain the anchor alone never chooses a root, at start or later. A chain without one
+/// (943, Sepolia) keeps the anchor's root alone.
+pub fn chain_has_pin(pins: &PulsechainBeacon) -> bool {
+    let networks = PULSECHAIN_NETWORKS
+        .iter()
+        .map(|n| (n.beacon, n.checkpoint))
+        .chain(ETHEREUM_NETWORKS.iter().map(|n| (n.beacon, n.checkpoint)));
+    networks.into_iter().any(|(beacon, checkpoint)| checkpoint.is_some() && beacon == *pins)
 }
 
 /// Whether a fresh root at `slot` may start or replace a store. It must be newer than
@@ -853,67 +881,96 @@ async fn refresh_stale_pin(
         "the checkpoint pin is older than the limit: a fresh finalized root from the anchor is \
          confirmed by independent beacon sources, and the store starts from it"
     );
-    let origin = StoreOrigin::Refreshed { root: confirmed.root };
+    let origin = StoreOrigin::Bootstrap { anchor_root: confirmed.root };
     Ok((origin, store, CheckpointRefresh { root: confirmed.root, slot, confirmed_by }))
 }
 
-/// The origin of a store bootstrapped at `root`, of the same kind as `origin`: a refreshed store
-/// stays refreshed, and any other is a bootstrap at the anchor's root.
-pub(crate) const fn origin_at_root(origin: StoreOrigin, root: B256) -> StoreOrigin {
-    match origin {
-        StoreOrigin::Refreshed { .. } => StoreOrigin::Refreshed { root },
-        _ => StoreOrigin::Bootstrap { anchor_root: root },
-    }
-}
-
-/// The root a re-bootstrap of a store with `origin` starts from, and the sources its bootstrap
-/// comes from. An anchor-only store takes the anchor's finalized root as it is. A refreshed store
-/// takes it only after the start's confirmation ([`confirm_anchor_root`]), and bootstraps from the
-/// confirming sources alone. `sources` are the usable sources, by index.
+/// The root a re-bootstrap of a store starts from, and the sources its bootstrap comes from.
+/// On a pinned chain the anchor's root takes the confirmation of [`confirm_anchor_root`], and the
+/// bootstrap comes from the confirming sources alone. Otherwise the anchor's root is taken as it
+/// is, as before, and the sources are `sources`.
 pub(crate) async fn reconfirmed_root(
-    origin: StoreOrigin,
+    pins: PulsechainBeacon,
     clients: &[BeaconClient],
     sources: &[usize],
     anchor: &BeaconClient,
 ) -> Result<(B256, Vec<usize>), String> {
-    match origin {
-        StoreOrigin::Refreshed { .. } => {
-            let confirmed = confirm_anchor_root(clients, sources, anchor).await?;
-            Ok((confirmed.root, confirmed.confirming))
-        }
-        _ => {
-            let root = anchor.finalized_root().await.map_err(|error| error.to_string())?;
-            Ok((root, sources.to_vec()))
-        }
+    if chain_has_pin(&pins) {
+        let confirmed = confirm_anchor_root(clients, sources, anchor).await?;
+        return Ok((confirmed.root, confirmed.confirming));
     }
+    let root = anchor.finalized_root().await.map_err(|error| error.to_string())?;
+    Ok((root, sources.to_vec()))
 }
 
-/// Bootstraps a store again at a fresh anchor root, for a follower whose store came from a
-/// refresh. The start's confirmation runs again, so such a store never falls back to the anchor
-/// alone. `floor_slot` is the store's finalized slot now: the new root must be newer.
-pub(crate) async fn rebootstrap_refreshed(
+/// The outcome of a re-bootstrap on a pinned chain. See [`rebootstrap_confirmed`].
+#[derive(Debug)]
+pub(crate) enum Rebootstrap {
+    /// A new store, at a root the anchor and the sources off its host confirmed.
+    Store(Box<LightClientStore>),
+    /// The anchor's root is the root refused last time: nothing was asked of the sources.
+    Unchanged(B256),
+    /// No store. `root` is the anchor's root when it was known: the next pass skips it while the
+    /// anchor still gives it.
+    Refused {
+        /// The anchor's finalized root, when it answered.
+        root: Option<B256>,
+        /// Why no store was made.
+        reason: String,
+    },
+}
+
+/// Bootstraps a store again at a fresh anchor root, on a pinned chain. The start's confirmation
+/// runs again, whatever the store's origin, so the anchor alone never chooses the root.
+/// `floor_slot` is the store's finalized slot now: the new root must be newer. `refused` is the
+/// root the last attempt refused: while the anchor still gives it, no source is asked again.
+pub(crate) async fn rebootstrap_confirmed(
     clients: &[BeaconClient],
     anchor: &BeaconClient,
     pins: PulsechainBeacon,
     preset: Preset,
     floor_slot: u64,
     now: SystemTime,
-) -> Result<(LightClientStore, StoreOrigin), String> {
-    source_genesis(anchor, &pins).await.map_err(|error| {
-        format!("the anchor {} does not match the pinned chain values: {error}", anchor.host())
-    })?;
+    refused: Option<B256>,
+) -> Rebootstrap {
+    let refuse = |root: Option<B256>, reason: String| Rebootstrap::Refused { root, reason };
+    let root = match anchor.block_root("finalized").await {
+        Ok(root) => root,
+        Err(error) => {
+            return refuse(
+                None,
+                format!("the anchor {} gave no finalized root: {error}", anchor.host()),
+            )
+        }
+    };
+    if refused == Some(root) {
+        return Rebootstrap::Unchanged(root);
+    }
+    if let Err(error) = source_genesis(anchor, &pins).await {
+        return refuse(
+            Some(root),
+            format!("the anchor {} does not match the pinned chain values: {error}", anchor.host()),
+        );
+    }
     let checks = futures::future::join_all(clients.iter().map(|c| source_pins(c, &pins))).await;
     let matched: Vec<usize> =
         checks.iter().enumerate().filter(|(_, c)| c.is_ok()).map(|(idx, _)| idx).collect();
     if matched.is_empty() {
-        return Err("no beacon source matches the pinned chain values".to_owned());
+        return refuse(Some(root), "no beacon source matches the pinned chain values".to_owned());
     }
-    let confirmed = confirm_anchor_root(clients, &matched, anchor).await?;
-    check_fresh_root(confirmed.header.slot, floor_slot, &pins, now)?;
-    let store = bootstrap_at_root(clients, &confirmed.confirming, confirmed.root, pins, preset)
-        .await
-        .map_err(|sources| format!("the confirmed root has no usable bootstrap: {sources}"))?;
-    Ok((store, StoreOrigin::Refreshed { root: confirmed.root }))
+    let confirmed = match confirm_root(clients, &matched, anchor, root).await {
+        Ok(confirmed) => confirmed,
+        Err(reason) => return refuse(Some(root), reason),
+    };
+    if let Err(reason) = check_fresh_root(confirmed.header.slot, floor_slot, &pins, now) {
+        return refuse(Some(root), reason);
+    }
+    match bootstrap_at_root(clients, &confirmed.confirming, root, pins, preset).await {
+        Ok(store) => Rebootstrap::Store(Box::new(store)),
+        Err(sources) => {
+            refuse(Some(root), format!("the confirmed root has no usable bootstrap: {sources}"))
+        }
+    }
 }
 
 /// Bootstraps a store at the anchor's finalized root from the first of `sources` that serves a
@@ -1338,7 +1395,7 @@ pub(crate) mod tests {
         let started = start_from_pin(&[on_other_host(&source)], &anchor, stale_pin(), FRESH_SECS)
             .await
             .unwrap();
-        assert_eq!(started.origin, StoreOrigin::Refreshed { root });
+        assert_eq!(started.origin, StoreOrigin::Bootstrap { anchor_root: root });
         assert_eq!(started.store.finalized_header().beacon.hash_tree_root(), root);
         assert_eq!(
             started.refresh,
@@ -1489,6 +1546,77 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("minutes old: it must be under 60 minutes old"), "{err}");
     }
 
+    /// The anchor of a re-bootstrap, with the finalized root answered both ways the follower reads
+    /// it.
+    async fn anchor_with_finality(root: B256) -> Fake {
+        let anchor = refresh_anchor().await;
+        let finality = json!({"data": {"finalized": {"root": root}}});
+        anchor.answer(
+            "/eth/v1/beacon/states/head/finality_checkpoints",
+            "200 OK",
+            finality.to_string(),
+        );
+        anchor
+    }
+
+    /// The number of requests a fake has answered, to any path.
+    fn total_calls(fake: &Fake) -> usize {
+        fake.state.lock().calls.values().sum()
+    }
+
+    /// On a pinned chain the anchor alone never chooses a root, whatever the store's origin. A
+    /// store loaded from its file (origin `Saved`) re-bootstraps only with the off-host
+    /// confirmation, and is refused without it.
+    #[tokio::test]
+    async fn a_saved_store_on_a_pinned_chain_rebootstraps_only_with_confirmation() {
+        let (root, _) = real_369_bootstrap_json();
+        let anchor = anchor_with_finality(root).await;
+        let source = pinned_source(true).await;
+        serve_header(&source, root, &real_369_header(), true, true);
+        let anchor_client = BeaconClient::new(anchor.anchor_url());
+        let same_host = [BeaconClient::new(source.beacon_url())];
+        let err = reconfirmed_root(pins_369(), &same_host, &[0], &anchor_client).await.unwrap_err();
+        assert!(err.contains("no source off the anchor's host confirmed"), "{err}");
+        let independent = [on_other_host(&source)];
+        let (confirmed_root, confirming) =
+            reconfirmed_root(pins_369(), &independent, &[0], &anchor_client).await.unwrap();
+        assert_eq!((confirmed_root, confirming), (root, vec![0]));
+    }
+
+    /// On a chain with no pin (943, Sepolia) a re-bootstrap takes the anchor's root alone, as it
+    /// did before. The pinned chains are the ones that need the confirmation.
+    #[tokio::test]
+    async fn a_chain_without_a_pin_rebootstraps_from_the_anchor_alone() {
+        let (root, _) = real_369_bootstrap_json();
+        let anchor = anchor_with_finality(root).await;
+        let source = pinned_source(true).await;
+        let pins_943 = reth_pulsechain_forks::network::pulsechain_network(943).unwrap().beacon;
+        assert!(!chain_has_pin(&pins_943));
+        assert!(chain_has_pin(&pins_369()));
+        let anchor_client = BeaconClient::new(anchor.anchor_url());
+        let sources = [BeaconClient::new(source.beacon_url())];
+        let (confirmed_root, _) =
+            reconfirmed_root(pins_943, &sources, &[0], &anchor_client).await.unwrap();
+        assert_eq!(confirmed_root, root);
+        assert_eq!(source.calls(&format!("{HEADERS_PATH}/{root:#x}")), 0);
+    }
+
+    /// A source that gives the root's canonical header but has not finalized it yet lags behind
+    /// the anchor. It is skipped, not counted as a disagreement, so another source's confirmation
+    /// still starts the node.
+    #[tokio::test]
+    async fn a_source_that_has_not_finalized_the_root_yet_is_skipped() {
+        let (root, _) = real_369_bootstrap_json();
+        let lagging = pinned_source(true).await;
+        serve_header(&lagging, root, &real_369_header(), false, true);
+        let verdict = header_verdict(&on_other_host(&lagging), root).await;
+        assert!(matches!(verdict, HeaderVerdict::Silent(_)), "{verdict:?}");
+        let confirms = pinned_source(true).await;
+        serve_header(&confirms, root, &real_369_header(), true, true);
+        let verdict = header_verdict(&on_other_host(&confirms), root).await;
+        assert!(matches!(verdict, HeaderVerdict::Confirms(_)), "{verdict:?}");
+    }
+
     /// The decision on the verdicts of the sources off the anchor's host, with no network.
     #[test]
     fn the_verdicts_of_off_host_sources_decide_the_root() {
@@ -1516,63 +1644,66 @@ pub(crate) mod tests {
         assert!(err.ends_with("(no source)"), "{err}");
     }
 
-    /// A store from a refresh re-bootstraps only with the confirmation: with its only source on
-    /// the anchor's host it is refused, and with an independent source it keeps its origin.
+    /// A re-bootstrap on a pinned chain repeats the confirmation. With its only source on the
+    /// anchor's host it is refused, and an independent source gives a store at the anchor's root.
+    /// A refused root is skipped while the anchor still gives it: the second pass asks no source.
     #[tokio::test]
-    async fn a_refreshed_store_rebootstraps_only_with_the_confirmation() {
+    async fn a_pinned_rebootstrap_repeats_the_confirmation_and_skips_a_refused_root() {
         let (root, _) = real_369_bootstrap_json();
         let pins = pins_369();
-        let anchor = refresh_anchor().await;
+        let anchor = anchor_with_finality(root).await;
+        let anchor_client = BeaconClient::new(anchor.anchor_url());
         let source = pinned_source(true).await;
         serve_header(&source, root, &real_369_header(), true, true);
         let block_time = pins.genesis_time + real_369_slot() * 10;
         let now = UNIX_EPOCH + Duration::from_secs(block_time + FRESH_SECS);
         let floor = real_369_slot() - 300_000;
         let same_host = [BeaconClient::new(source.beacon_url())];
-        let err = rebootstrap_refreshed(
+        let refused = rebootstrap_confirmed(
             &same_host,
-            &BeaconClient::new(anchor.anchor_url()),
+            &anchor_client,
             pins,
             Preset::PULSECHAIN,
             floor,
             now,
+            None,
         )
-        .await
-        .unwrap_err();
-        assert!(err.contains("no source off the anchor's host confirmed"), "{err}");
+        .await;
+        let Rebootstrap::Refused { root: Some(refused_root), reason } = refused else {
+            panic!("expected a refusal: {refused:?}")
+        };
+        assert_eq!(refused_root, root);
+        assert!(reason.contains("no source off the anchor's host confirmed"), "{reason}");
 
-        let (store, origin) = rebootstrap_refreshed(
-            &[on_other_host(&source)],
-            &BeaconClient::new(anchor.anchor_url()),
+        // The second pass, with the same root refused, asks no source.
+        let asked = total_calls(&source);
+        let again = rebootstrap_confirmed(
+            &same_host,
+            &anchor_client,
             pins,
             Preset::PULSECHAIN,
             floor,
             now,
+            Some(root),
         )
-        .await
-        .unwrap();
-        assert_eq!(origin, StoreOrigin::Refreshed { root });
+        .await;
+        assert!(matches!(again, Rebootstrap::Unchanged(r) if r == root), "{again:?}");
+        assert_eq!(total_calls(&source), asked, "a source was asked again");
+
+        // An independent source confirms the same root: the store is made, at that root.
+        let independent = [on_other_host(&source)];
+        let made = rebootstrap_confirmed(
+            &independent,
+            &anchor_client,
+            pins,
+            Preset::PULSECHAIN,
+            floor,
+            now,
+            None,
+        )
+        .await;
+        let Rebootstrap::Store(store) = made else { panic!("expected a store: {made:?}") };
         assert_eq!(store.finalized_header().beacon.hash_tree_root(), root);
-        // The seed's re-seed path takes the same confirmation for a refreshed origin. The anchor's
-        // own answer for its finalized root is `finality_checkpoints`.
-        let finality = json!({"data": {"finalized": {"root": root}}});
-        anchor.answer(
-            "/eth/v1/beacon/states/head/finality_checkpoints",
-            "200 OK",
-            finality.to_string(),
-        );
-        let anchor_client = BeaconClient::new(anchor.anchor_url());
-        let same_host = [BeaconClient::new(source.beacon_url())];
-        assert!(reconfirmed_root(origin, &same_host, &[0], &anchor_client).await.is_err());
-        let (confirmed_root, confirming) =
-            reconfirmed_root(origin, &[on_other_host(&source)], &[0], &anchor_client)
-                .await
-                .unwrap();
-        assert_eq!((confirmed_root, confirming), (root, vec![0]));
-        // The anchor-only origin keeps its own path, which trusts the anchor's root alone.
-        let bootstrap = StoreOrigin::Bootstrap { anchor_root: root };
-        assert_eq!(origin_at_root(bootstrap, root), bootstrap);
-        assert_eq!(origin_at_root(origin, root), origin);
     }
 
     /// A source off the anchor's host that does not answer, or does not match the pins, is

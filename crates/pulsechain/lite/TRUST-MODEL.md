@@ -228,14 +228,27 @@ A pin older than the limit is not used as it is. With no `--checkpoint` and no s
 sync-committee start replaces it with the anchor's finalized root, and only when sources off the
 anchor's host confirm that root. The anchor gives the root alone; real Checkpointz anchors answer
 404 on `headers`. Each source off the anchor's host that matches the pinned genesis and fork
-schedule is asked for the root's header. A source that does not answer, or gives the root's
-canonical header without having finalized it yet, is skipped. A source that answers with a header
-that does not hash to the root, or does not mark the block canonical, refuses the start, even when
-another source confirms. At least one source must confirm.
-The root must be newer than the pin and inside the limit, and the bootstrap at it must prove it.
-Otherwise the start is refused, and the error says why. The trust is weaker than a release pin's:
-a fake root gets through only when the anchor and every source off its host that answers give it,
-with no person reviewing the root.
+schedule is asked for the root's header. A source that does not answer is skipped. A source that
+has the root's canonical header but has not finalized it yet lags behind the anchor, and is skipped
+too. A source that answers with a header that does not hash to the root, or that marks the root
+not canonical, refuses the start, even when another source confirms. At least one source must
+confirm. The root must be newer than the pin, inside the limit, and under 60 minutes old (a store
+seeds only from a recent bootstrap block), and the bootstrap at it must prove it. Otherwise the
+start is refused, and the error says why. The trust is weaker than a release pin's: a fake root gets
+through only when the anchor and every source off its host that answers give it, with no person
+reviewing the root.
+
+On a pinned chain (369 and Ethereum mainnet) the anchor alone never chooses the root, at start or
+later. A store that the node loads from its file, or that a checkpoint or a refresh made, takes the
+same confirmation when it bootstraps again. A re-bootstrap runs when the bootstrap block is too old
+to seed, and when the weak-subjectivity check finds the store unconfirmed. With no confirming
+source, the node does not switch to the anchor's root, and it does not seed. A failed re-bootstrap
+keeps the old store and logs the reason at warn. The seed loop retries with a backoff from 0.5 s up
+to 30 s, and reads that need a head answer `no head yet: waiting for the consensus client`. The
+weak-subjectivity check answers `not serving`, with the reason. Until a root is confirmed, the
+node serves no head. The anchor's root that a refused attempt named is not asked of the sources
+again while the anchor still gives it; the attempt is retried when the anchor's root moves. A
+chain with no pin (943, Sepolia) keeps the anchor's root alone, as before.
 
 ### What a hostile source can and cannot do
 
