@@ -62,7 +62,7 @@ trusted peer by its id and keeps it past the inbound limit.
 | `--max-peers` | `8` | most discovered peers kept connected. Each static `--peer` has a slot of its own on top; while one is not connected, a discovered peer can take its slot |
 | `--head.confirm` | `peer` with `--head.verify=quorum`, `none` with `--head.verify=sync-committee` | `peer`: a static `--peer` must report a new head's hash before the node follows it, so `peer` needs a `--peer`, in either mode; `none`: the beacon quorum alone decides the head, or with `--head.verify=sync-committee` the committee's signature. With `none`, two starts have nothing but the anchor to confirm the first block, and the node seeds from the anchor alone: `--beacon.quorum 1` in quorum mode, and in sync-committee mode a bootstrap at the anchor's root (no pin, no `--checkpoint` and no saved store). It still starts, but it logs `UNCONFIRMED START` at warn level, logs `UNCONFIRMED SEED` with the block hash when it seeds, and sets `lite_unconfirmed_start` to 1. See the trust model |
 | `--head.verify` | `quorum` | `quorum`: `--beacon.quorum` sources choose the head; `sync-committee`: opt-in light-client verification (see `SYNC-COMMITTEE-DESIGN.md`). It needs a source with lighthouse-pulse `--light-client-server` and refuses to start without one. A head is then a block whose header the sync committee signed, and a verified finality update moves finality. The node keeps its light-client store in `<datadir>/sync-committee.ssz`. It writes the file atomically on a committee change or a finality move, at most once every 10 minutes. A restart uses the file when it is for this chain and its finalized header is within the checkpoint's limit (30 days on PulseChain, 14 days on 1, 1 day on 11155111): the node then catches up with `light_client/updates` and does not bootstrap again. A damaged, stale or wrong-chain file is ignored with a warning, and the node bootstraps. After the seed an anchor that disagrees with the verified chain is logged and counted, and does not halt serving |
-| `--checkpoint` | the root pinned for 369 (slot 11461280) and 1 (slot 15964512); none on 943 and 11155111 | trusted finalized beacon block root (`0x` hex) that the first `--head.verify=sync-committee` bootstrap proves the first committee from. It wins over the pin, and a usable `sync-committee.ssz` wins over both. The node refuses a root or a pin whose block is older than the chain's limit: 30 days on PulseChain, 14 days on 1 and 1 day on 11155111 (inside Ethereum's weak-subjectivity period). The error says how to get a fresh one. Without a pin or this flag (943 today) the anchor's finalized root decides the first committee, and the node warns. With `--head.confirm=none` too, that is an unconfirmed start: see the trust model. Refused without `--head.verify=sync-committee` |
+| `--checkpoint` | the root pinned for 369 (slot 11461280) and 1 (slot 15964512); none on 943 and 11155111 | trusted finalized beacon block root (`0x` hex) that the first `--head.verify=sync-committee` bootstrap proves the first committee from. It wins over the pin, and a usable `sync-committee.ssz` wins over both. The node refuses a root or a pin whose block is older than the chain's limit: 30 days on PulseChain, 14 days on 1 and 1 day on 11155111 (inside Ethereum's weak-subjectivity period). The error says how to get a fresh one. An expired pin is replaced at start when a second source confirms the anchor's finalized root (see "Checkpoint" under Ethereum mainnet and Sepolia). Without a pin or this flag (943 today) the anchor's finalized root decides the first committee, and the node warns. With `--head.confirm=none` too, that is an unconfirmed start: see the trust model. Refused without `--head.verify=sync-committee` |
 | `--head.max-age` | `60s` | latest and state reads answer `-32000` `head is stale` when the head is older than this, or has not moved for this long; at least `20s`, and the node warns when it is not above one slot (`10s` on PulseChain, `12s` on Ethereum) plus `--beacon.poll`, or two slots with `--head.verify=sync-committee` |
 | `--snap.probe-timeout` | `3s` | how long a newly connected `snap/1` peer has to answer its first request, a probe that an honest server answers at once (see Notes). A discovered peer that answers neither the probe nor any other request in this time loses its session; a static `--peer` is kept, with a warning. Above `0` |
 | `--upstream.url` | none | JSON-RPC URL of an upstream state source, repeatable. Opt-in. The node fetches state from it with batched `eth_getProof` and `eth_getCode` at the block named by hash, and verifies every answer against that block's state root, as it does a peer's: see "Upstream state sources" below. The whole URL is a secret, as `--beacon.url`'s: logs and errors show only the scheme and the host. A URL with a fragment is refused |
@@ -333,8 +333,15 @@ The node follows Ethereum with the same code as PulseChain. These things differ:
 * **Checkpoint.** Mainnet ships a pin with its bootstrap, as 369 does. A checkpoint or saved
   store must be inside the chain's weak-subjectivity period (Electra spec): 14 days on mainnet
   (the period is about 15.7 days) and 1 day on Sepolia (about 1.2 days, with about 61k ETH
-  staked). So each release refreshes the mainnet pin. Sepolia ships no pin. On Sepolia, or with
-  an expired pin, give `--checkpoint`: a finalized root that two independent sources agree on.
+  staked). So each release refreshes the mainnet pin. Sepolia ships no pin. On Sepolia give
+  `--checkpoint`: a finalized root that two independent sources agree on. With an expired pin, and
+  with no `--checkpoint` and no saved store, sync-committee mode takes the anchor's finalized root
+  only when sources off the anchor's host confirm it. The anchor gives the root alone. Each source
+  off its host that answers must give a header that hashes to that root, marked finalized and
+  canonical. One that gives another header, or calls the block not canonical, refuses the start.
+  One that does not answer, or gives the right header but has not finalized it yet, is skipped. The root must be newer than the pin and inside the limit. The node logs which sources agreed, and counts the start in
+  `lite_checkpoint_refresh_total`. With no such confirmation the node refuses to start, and the
+  error says why.
 
   On Sepolia the 1-day limit decides what a restart does:
   * Down for less than a day: the node resumes from its saved store, as on any chain.
@@ -566,9 +573,11 @@ never needs the check there, but a long gap in finality does.
 
 ## Refreshing the checkpoint pin
 
-Each release refreshes the checkpoint pins in `crates/pulsechain/hardforks/src/network.rs`. The
-node refuses a pin more than 30 days old, so a release with an old pin cannot start a new
-`--head.verify=sync-committee` node without `--checkpoint`. A node whose store file is for this
+Each release refreshes the checkpoint pins in `crates/pulsechain/hardforks/src/network.rs`. A
+pin more than 30 days old does not stop a new `--head.verify=sync-committee` node by itself: the
+start takes the anchor's finalized root when a second beacon source confirms it, as described under
+"Checkpoint" above. Without that confirmation the node refuses to start. So refresh the pin with
+each release. A node whose store file is for this
 chain and at most 30 days old resumes from the file and is not affected. A node with an older or
 damaged file bootstraps at the pin, as a new node does.
 

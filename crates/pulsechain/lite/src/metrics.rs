@@ -172,6 +172,8 @@ pub struct LiteMetrics {
     pub sync_checked_participation: Gauge,
     /// `lite_sync_too_few_signers_total`
     pub sync_too_few_signers: Counter,
+    /// `lite_checkpoint_refresh_total`
+    pub checkpoint_refresh: Counter,
     /// `lite_unconfirmed_start`
     pub unconfirmed_start: Gauge,
     head_verify_quorum: Gauge,
@@ -243,6 +245,11 @@ impl LiteMetrics {
              signed"
         );
         describe_gauge!("lite_head_verify", "1 for the head verification mode in use, by mode");
+        describe_counter!(
+            "lite_checkpoint_refresh_total",
+            "Starts that replaced a checkpoint pin older than its age limit with the anchor's \
+             finalized root, after a second beacon source confirmed that root"
+        );
         describe_gauge!(
             "lite_unconfirmed_start",
             "1 when nothing but the finalized anchor confirms the block the node starts from"
@@ -263,6 +270,7 @@ impl LiteMetrics {
             sync_participation: gauge!("lite_sync_participation"),
             sync_checked_participation: gauge!("lite_sync_checked_participation"),
             sync_too_few_signers: counter!("lite_sync_too_few_signers_total"),
+            checkpoint_refresh: counter!("lite_checkpoint_refresh_total"),
             unconfirmed_start: gauge!("lite_unconfirmed_start"),
             head_verify_quorum: gauge!("lite_head_verify", "mode" => "quorum"),
             head_verify_sync_committee: gauge!("lite_head_verify", "mode" => "sync-committee"),
@@ -290,6 +298,7 @@ impl LiteMetrics {
         m.answers_unverified.increment(0);
         m.anchor_disagreements.increment(0);
         m.sync_too_few_signers.increment(0);
+        m.checkpoint_refresh.increment(0);
         for r in &m.rounds {
             r.fetched_keys.increment(0);
             r.exhausted.increment(0);
@@ -427,6 +436,7 @@ mod tests {
             "lite_sync_participation 0",
             "lite_sync_checked_participation 0",
             "lite_sync_too_few_signers_total 0",
+            "lite_checkpoint_refresh_total 0",
             "lite_head_verify{mode=\"quorum\"} 0",
             "lite_head_verify{mode=\"sync-committee\"} 0",
         ] {

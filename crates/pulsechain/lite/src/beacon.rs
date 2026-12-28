@@ -238,15 +238,24 @@ impl std::fmt::Debug for BeaconClient {
 /// path or query, and of a domain only the last two labels (`*.provider.example`): any of them
 /// may hold a key.
 pub fn host_label(url: &Url) -> String {
-    let host = match url.host() {
-        Some(url::Host::Domain(d)) => match d.rmatch_indices('.').nth(1) {
-            Some((i, _)) => format!("*{}", &d[i..]),
-            None => d.to_string(),
-        },
+    format!("{}://{}", url.scheme(), host_key(url))
+}
+
+/// The host of `url` alone, without the scheme, for telling two sources apart. It is lower case
+/// with one trailing dot removed, so `https://Host.example.` and `http://host.example` are the same
+/// host. A domain keeps only its last two labels, as [`host_label`] does.
+pub fn host_key(url: &Url) -> String {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
+            match d.rmatch_indices('.').nth(1) {
+                Some((i, _)) => format!("*{}", &d[i..]),
+                None => d,
+            }
+        }
         Some(_) => url.host_str().unwrap_or_default().to_string(),
         None => "unknown".to_string(),
-    };
-    format!("{}://{host}", url.scheme())
+    }
 }
 
 impl BeaconClient {
@@ -270,6 +279,12 @@ impl BeaconClient {
     /// The [`host_label`] of the base URL.
     pub fn host(&self) -> &str {
         &self.host
+    }
+
+    /// Whether `other` is the same host as this source, by [`host_key`]. The host name is the
+    /// trust label: two sources on one host are not independent of each other.
+    pub fn same_host(&self, other: &Self) -> bool {
+        host_key(&self.base) == host_key(&other.base)
     }
 
     /// `path` under the base URL. The base query is kept, since it may hold the key, and
@@ -9016,5 +9031,25 @@ mod schedule_tests {
             LiteConfig { chain_id: 5, beacon_poll_scheduled: true, ..LiteConfig::default() };
         assert!(poll_schedule(&fixed).is_none());
         assert!(poll_schedule(&unknown).is_none());
+    }
+}
+
+#[cfg(test)]
+mod host_key_tests {
+    use super::{host_key, BeaconClient};
+    use url::Url;
+
+    /// The trailing dot, the scheme and the case of a host do not make another host.
+    #[test]
+    fn host_key_ignores_scheme_case_and_a_trailing_dot() {
+        let key = |u: &str| host_key(&Url::parse(u).unwrap());
+        assert_eq!(key("https://mainnet.checkpoint.sigp.io."), "*.sigp.io");
+        assert_eq!(key("http://mainnet.checkpoint.sigp.io"), "*.sigp.io");
+        assert_eq!(key("https://Mainnet.Checkpoint.SIGP.io./eth/v1"), "*.sigp.io");
+        assert_eq!(key("https://127.0.0.1:5052"), "127.0.0.1");
+        let client = |u: &str| BeaconClient::new(Url::parse(u).unwrap());
+        let anchor = client("https://mainnet.checkpoint.sigp.io");
+        assert!(anchor.same_host(&client("http://mainnet.checkpoint.sigp.io.")));
+        assert!(!anchor.same_host(&client("https://ethereum-beacon-api.publicnode.com")));
     }
 }

@@ -207,6 +207,50 @@ pub fn parse_bootstrap(bytes: &[u8], preset: Preset) -> Result<LightClientBootst
     })
 }
 
+/// A `headers/{block_id}` answer: the block's root, whether the source marks it finalized and
+/// canonical, and its header. The root is what the source says, not checked against the header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeaderAnswer {
+    /// The `root` the source gives.
+    pub root: B256,
+    /// Whether the source marks the block finalized.
+    pub finalized: bool,
+    /// Whether the source marks the block canonical.
+    pub canonical: bool,
+    /// The block's header.
+    pub header: BeaconBlockHeader,
+}
+
+/// Parses a `headers/{block_id}` answer.
+pub fn parse_header_answer(bytes: &[u8]) -> Result<HeaderAnswer, JsonError> {
+    let answer = parse::<HeaderAnswerJson>(bytes)?;
+    let data = answer.data;
+    Ok(HeaderAnswer {
+        root: data.root,
+        finalized: answer.finalized,
+        canonical: data.canonical,
+        header: data.header.message.into_header(),
+    })
+}
+
+#[derive(Deserialize)]
+struct HeaderAnswerJson {
+    finalized: bool,
+    data: HeaderDataJson,
+}
+
+#[derive(Deserialize)]
+struct HeaderDataJson {
+    root: B256,
+    canonical: bool,
+    header: SignedHeaderJson,
+}
+
+#[derive(Deserialize)]
+struct SignedHeaderJson {
+    message: BeaconHeaderJson,
+}
+
 /// Parses an `updates` answer of at most `count` updates.
 pub fn parse_updates(
     bytes: &[u8],
@@ -425,6 +469,18 @@ struct BeaconHeaderJson {
     parent_root: B256,
     state_root: B256,
     body_root: B256,
+}
+
+impl BeaconHeaderJson {
+    const fn into_header(self) -> BeaconBlockHeader {
+        BeaconBlockHeader {
+            slot: self.slot,
+            proposer_index: self.proposer_index,
+            parent_root: self.parent_root,
+            state_root: self.state_root,
+            body_root: self.body_root,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

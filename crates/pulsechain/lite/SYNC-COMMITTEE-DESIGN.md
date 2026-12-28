@@ -187,9 +187,10 @@ source was reachable.
   than an hour old. The checkpoint header counts as a verified finalized header, since it hashes
   to a trusted root.
 * **Age.** The node refuses a checkpoint whose block is more than `MAX_CHECKPOINT_AGE` (30 days)
-  old by its slot and the pinned `genesis_time`. A pin is checked before any request; a
-  `--checkpoint` root after the bootstrap, whose header gives its slot. The error says how to get
-  a fresh root. A saved store has the same limit. Why 30 days: the older the root, the more past
+  old by its slot and the pinned `genesis_time`. A `--checkpoint` root is checked after its
+  bootstrap, whose header gives its slot. A pin older than the limit does not stop the start: it
+  starts the stale-pin refresh below. A refused refresh gives the error, which says how to get a
+  fresh root. A saved store has the same limit. Why 30 days: the older the root, the more past
   committees a hostile source can choose from to sign a made-up chain of rotations, and members
   are not slashed for it. A month gives each release's pin a month of use and keeps the catch-up
   to about 32 periods, two or three `updates` requests of 16. The limit does not come from what
@@ -210,6 +211,21 @@ source was reachable.
   the trust root of every new node. Then `checkpoint-bootstrap.py` hashes
   the Capella `BeaconState` and `BeaconBlockBody` to build the bootstrap. So a release needs no
   light-client server.
+* **Stale pin.** A pin older than `MAX_CHECKPOINT_AGE` starts a refresh, when there is no
+  `--checkpoint` and no saved store. The anchor gives only its finalized root. Real Checkpointz
+  anchors answer 404 on `headers/{root}`, so the node never asks the anchor for a header. Each
+  source that matches the pinned genesis and fork schedule and is off the anchor's host is asked
+  for the root's header. Host labels compare the host name alone: lower case, no scheme, no
+  trailing dot, and a domain keeps its last two labels. A confirming source answers finalized,
+  canonical, with a header that hashes to the root. A source that gives another header, or calls
+  the block not canonical, refuses the start. One that does not answer, or has not finalized the
+  root yet, is skipped. At least one must confirm. The anchor's genesis
+  is checked, but not its fork schedule: sigp's schedule ends at Fulu, before the pins'. The
+  header's slot must be newer than the pin and inside the limit. The bootstrap at the root comes
+  from the confirming sources, and must prove it. With no confirming source the start is refused,
+  and the error keeps the refresh hint and gives the reason. The stored origin is `Bootstrap` at
+  that root, so `lite_unconfirmed_start` still reads 1 with `--head.confirm=none`, under its own
+  warning text. A root that sources confirm is not a root a release reviewed.
 
 ## Endpoints
 

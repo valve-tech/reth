@@ -224,6 +224,19 @@ private key: get it from a source you trust, and check it against a second one. 
 script for the pin checks two independent sources (see the README, "Refreshing the checkpoint
 pin").
 
+A pin older than the limit is not used as it is. With no `--checkpoint` and no saved store, a
+sync-committee start replaces it with the anchor's finalized root, and only when sources off the
+anchor's host confirm that root. The anchor gives the root alone; real Checkpointz anchors answer
+404 on `headers`. Each source off the anchor's host that matches the pinned genesis and fork
+schedule is asked for the root's header. A source that does not answer, or gives the root's
+canonical header without having finalized it yet, is skipped. A source that answers with a header
+that does not hash to the root, or does not mark the block canonical, refuses the start, even when
+another source confirms. At least one source must confirm.
+The root must be newer than the pin and inside the limit, and the bootstrap at it must prove it.
+Otherwise the start is refused, and the error says why. The trust is weaker than a release pin's:
+a fake root gets through only when the anchor and every source off its host that answers give it,
+with no person reviewing the root.
+
 ### What a hostile source can and cannot do
 
 | Attacker | Can | Cannot |
@@ -368,10 +381,11 @@ and it never falls back from sync-committee mode to quorum mode.
 * **No execution validity proof.** No mode proves that the head block executed correctly. The
   node trusts the chain's validators (sync-committee mode) or your beacon providers (quorum mode)
   for that.
-* **The checkpoint ages out.** A pin or a saved store older than 30 days is refused. The 369 pin
-  is at slot 11461280, read on 2026-12-27. A release with that pin cannot start a new
-  sync-committee node without `--checkpoint` after about 2027-01-26, so each release needs a
-  fresh pin.
+* **The checkpoint ages out.** A `--checkpoint` or a saved store older than 30 days is refused. A
+  pin older than 30 days is replaced at start by the anchor's root, only when a second source
+  confirms it (see above); otherwise the start is refused. The 369 pin is at slot 11461280, read on
+  2026-12-27. Without a fresh pin, a new sync-committee node depends on that confirmation after
+  about 2027-01-26, so each release still needs a fresh pin.
 * **Chain 943 has no pin.** Sync-committee mode there bootstraps from the anchor's root unless
   you give `--checkpoint`.
 * **Light-client data is scarce.** Sync-committee mode needs lighthouse-pulse with

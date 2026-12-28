@@ -957,6 +957,17 @@ pub const UNCONFIRMED_START: &str = "UNCONFIRMED START: nothing but the finalize
      more, or --head.confirm=peer with a --peer, or --head.verify=sync-committee on a chain with \
      a pinned checkpoint or with --checkpoint. lite_unconfirmed_start reads 1 while this holds";
 
+/// The warning of a start whose root a fresh confirmation gave: the chain's pin was older than its
+/// limit, and the anchor's finalized root was confirmed by beacon sources off its host. Not the
+/// text of [`UNCONFIRMED_START_SYNC_COMMITTEE`], which says no pin was used.
+pub const UNCONFIRMED_START_REFRESHED: &str = "UNCONFIRMED START: --head.verify=sync-committee \
+     bootstrapped at the anchor's finalized root, because the chain's pinned checkpoint was older \
+     than its limit and no --checkpoint or saved store was given. The anchor and at least one \
+     other beacon source off its host gave that root, but no release reviewed it, and \
+     --beacon.quorum confirms nothing in this mode. Every verified answer rests on that root and \
+     on the sync committee it proves. To remove the risk, give --checkpoint with a root you trust. \
+     --head.confirm=peer with a --peer confirms the block and each head, but not the committee. \
+     lite_unconfirmed_start reads 1 while this holds";
 /// The start-up warning of an unconfirmed start with `--head.verify=sync-committee`: see
 /// [`LiteConfig::unconfirmed_start`].
 pub const UNCONFIRMED_START_SYNC_COMMITTEE: &str = "UNCONFIRMED START: nothing but the \

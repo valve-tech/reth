@@ -7,8 +7,8 @@ use crate::{
     config::{HeadConfirm, HeadVerify, LiteConfig},
     hot_set::{refresh_loop, HotSet},
     light_client::{
-        check_quorum_start, check_sync_committee_start, Checkpoint, StartFrom, StoreOrigin,
-        SyncCommitteeStart,
+        check_quorum_start, check_sync_committee_start, Checkpoint, CheckpointRefresh, StartFrom,
+        StoreOrigin, SyncCommitteeStart,
     },
     metrics::LiteMetrics,
     net::{
@@ -237,18 +237,33 @@ async fn start_quorum(
 /// Sets `lite_unconfirmed_start`, and warns when nothing but the anchor confirms the block the
 /// node starts from (see [`LiteConfig::unconfirmed_start`]). `store` is where the light-client
 /// store came from, `None` without one: only then is the start source known.
-fn note_unconfirmed_start(cfg: &LiteConfig, store: Option<&StoreOrigin>, metrics: &LiteMetrics) {
+fn note_unconfirmed_start(
+    cfg: &LiteConfig,
+    store: Option<&StoreOrigin>,
+    refresh: Option<&CheckpointRefresh>,
+    metrics: &LiteMetrics,
+) {
     let unconfirmed = cfg.unconfirmed_start(store);
     metrics.unconfirmed_start.set(if unconfirmed { 1.0 } else { 0.0 });
     if unconfirmed {
-        let warning = match cfg.head_verify {
-            HeadVerify::Quorum => crate::config::UNCONFIRMED_START,
-            HeadVerify::SyncCommittee => crate::config::UNCONFIRMED_START_SYNC_COMMITTEE,
-        };
+        let warning = unconfirmed_warning(cfg.head_verify, refresh);
         tracing::warn!(
             anchor = %crate::beacon::host_label(&cfg.anchor_url),
             "{warning}"
         );
+    }
+}
+
+/// The warning of an unconfirmed start. A start that refreshed a stale pin has its own text: the
+/// root was confirmed by sources off the anchor's host, which the other texts say is not the case.
+const fn unconfirmed_warning(
+    head_verify: HeadVerify,
+    refresh: Option<&CheckpointRefresh>,
+) -> &'static str {
+    match (head_verify, refresh) {
+        (HeadVerify::Quorum, _) => crate::config::UNCONFIRMED_START,
+        (HeadVerify::SyncCommittee, Some(_)) => crate::config::UNCONFIRMED_START_REFRESHED,
+        (HeadVerify::SyncCommittee, None) => crate::config::UNCONFIRMED_START_SYNC_COMMITTEE,
     }
 }
 
@@ -312,7 +327,16 @@ pub async fn run(
         HeadVerify::SyncCommittee => None,
     };
     metrics.set_head_verify(cfg.head_verify);
-    note_unconfirmed_start(&cfg, sync_committee.as_ref().map(|(start, _)| &start.origin), &metrics);
+    let refresh = sync_committee.as_ref().and_then(|(start, _)| start.refresh.as_ref());
+    note_unconfirmed_start(
+        &cfg,
+        sync_committee.as_ref().map(|(start, _)| &start.origin),
+        refresh,
+        &metrics,
+    );
+    if refresh.is_some() {
+        metrics.checkpoint_refresh.increment(1);
+    }
     let store =
         Arc::new(Store::open(&cfg.datadir.join("store"), cfg.cache_max_bytes, cfg.disk_limit)?);
     metrics.disk_limit_bytes.set(cfg.disk_limit as f64);
@@ -753,7 +777,8 @@ mod tests {
         assert!(err.starts_with(want), "{err}");
         assert!(err.contains("days old, more than the 30-day limit"), "{err}");
         assert!(!dir.path().join("store").exists(), "the store opened before the checks");
-        assert!(anchor.state.lock().calls.is_empty(), "the anchor was asked");
+        // The anchor is asked for a refresh of the stale pin, and no source confirms its root.
+        assert!(err.contains("No fresh finalized root was confirmed: "), "{err}");
     }
 
     /// A passing check starts the node in sync-committee mode, and the metrics say so.
@@ -963,7 +988,7 @@ mod tests {
             let prometheus = recorder.handle();
             let logs = crate::testing::logs::capture(tracing::Level::WARN);
             metrics::with_local_recorder(&recorder, || {
-                note_unconfirmed_start(&cfg, store.as_ref(), &LiteMetrics::new())
+                note_unconfirmed_start(&cfg, store.as_ref(), None, &LiteMetrics::new())
             });
             let text = logs.text();
             drop(logs);
@@ -1289,5 +1314,28 @@ mod tests {
         let net = AnyNet::Real(a.clone());
         Transport::drop_peer(&net, b_rec.id);
         wait_for("A to drop B", || a.peers().is_empty()).await;
+    }
+}
+
+#[cfg(test)]
+mod unconfirmed_warning_tests {
+    use super::*;
+
+    /// A refreshed start gets its own warning, which does not say that no pin was used.
+    #[test]
+    fn a_refreshed_start_has_its_own_unconfirmed_warning() {
+        let refresh = CheckpointRefresh {
+            root: B256::repeat_byte(1),
+            slot: 1,
+            confirmed_by: vec!["http://localhost".into()],
+        };
+        let text = unconfirmed_warning(HeadVerify::SyncCommittee, Some(&refresh));
+        assert_eq!(text, crate::config::UNCONFIRMED_START_REFRESHED);
+        assert!(!text.contains("with no pinned checkpoint"), "{text}");
+        assert!(text.contains("at least one other beacon source off its host"), "{text}");
+        assert_eq!(
+            unconfirmed_warning(HeadVerify::SyncCommittee, None),
+            crate::config::UNCONFIRMED_START_SYNC_COMMITTEE
+        );
     }
 }
