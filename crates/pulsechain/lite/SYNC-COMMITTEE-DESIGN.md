@@ -229,15 +229,17 @@ source was reachable.
   `lite_unconfirmed_start` reads 1 with `--head.confirm=none`, under its own warning text. A root
   that sources confirm is not a root a release reviewed.
 * **Re-bootstrap.** On a pinned chain, a store that must bootstrap again (its bootstrap block is too
-  old to seed, or the weak-subjectivity check finds it unconfirmed) takes the same confirmation,
-  whatever its origin: `Bootstrap`, `Saved`, `Checkpoint` or a refresh. The anchor alone never
-  chooses that root. A root that no source confirms is refused with its reason. The old store stays,
-  and the node does not seed: the seed loop retries with a backoff from 0.5 s up to 30 s, and head
-  reads answer `no head yet: waiting for the consensus client`. The weak-subjectivity check answers
-  `not serving`, with the reason. A refused root is not asked again while the anchor still gives
-  it. On a chain with no pin (943, Sepolia) the anchor's root is taken alone, as before.
-
-
+  old to seed) takes the same off-host confirmation, whatever its origin: `Bootstrap`, `Saved`,
+  `Checkpoint` or a refresh. The anchor alone never chooses that root. The weak-subjectivity
+  re-seed is different: it adopts the anchor's finalized root only when the verified committee
+  already proved it (`confirmable`). With no confirming source, the old store stays and the node
+  does not seed: the seed loop retries with a backoff from 0.5 s up to 30 s, head reads answer
+  `no head yet: waiting for the consensus client`, and the weak-subjectivity check answers
+  `not serving`, with the reason. A definitive refusal (a disagreeing source, a pin mismatch, or a
+  root that is not fresh enough) is remembered while the anchor still gives that root, so the
+  sources are not asked again. A transient outcome (a silent or lagging source, an unreadable pin,
+  or a bootstrap fetch error) is not remembered, and the next pass asks again. On a chain with no
+  pin (943, Sepolia) the anchor's root is taken alone, as before.
 ## Endpoints
 
 | Endpoint | When | From |

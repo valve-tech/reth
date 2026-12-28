@@ -238,17 +238,24 @@ start is refused, and the error says why. The trust is weaker than a release pin
 through only when the anchor and every source off its host that answers give it, with no person
 reviewing the root.
 
-On a pinned chain (369 and Ethereum mainnet) the anchor alone never chooses the root, at start or
-later. A store that the node loads from its file, or that a checkpoint or a refresh made, takes the
-same confirmation when it bootstraps again. A re-bootstrap runs when the bootstrap block is too old
-to seed, and when the weak-subjectivity check finds the store unconfirmed. With no confirming
-source, the node does not switch to the anchor's root, and it does not seed. A failed re-bootstrap
-keeps the old store and logs the reason at warn. The seed loop retries with a backoff from 0.5 s up
-to 30 s, and reads that need a head answer `no head yet: waiting for the consensus client`. The
-weak-subjectivity check answers `not serving`, with the reason. Until a root is confirmed, the
-node serves no head. The anchor's root that a refused attempt named is not asked of the sources
-again while the anchor still gives it; the attempt is retried when the anchor's root moves. A
-chain with no pin (943, Sepolia) keeps the anchor's root alone, as before.
+On a pinned chain (369 and Ethereum mainnet) the anchor alone never chooses a new bootstrap root,
+at start or later. The start takes the anchor's root only with the off-host confirmation above. A
+re-bootstrap, which runs when the bootstrap block is too old to seed, repeats that confirmation
+whatever the store's origin: `Bootstrap`, `Saved`, `Checkpoint` or a refresh. The weak-subjectivity
+check is different: it adopts the anchor's finalized root only when the verified committee already
+proved that root (`confirmable`), so it never picks a new root. With no confirming source, a
+re-bootstrap keeps the old store and does not seed. Its outcome decides the retry:
+
+* A disagreeing source, a pin that does not match, or a root that is not fresh enough refuses that
+  root. The node remembers the refusal while the anchor still gives that root, so the sources are
+  not asked again until the anchor's root moves.
+* A silent or lagging source, an unreadable pin, or a bootstrap fetch error is transient. Nothing is
+  remembered, and the next backoff pass asks again.
+
+The seed loop retries with a backoff from 0.5 s to 30 s. Until a root is confirmed, reads that need
+a head answer `no head yet: waiting for the consensus client`, and the weak-subjectivity check
+answers `not serving`, with the reason. A chain with no pin (943, Sepolia) keeps the anchor's root
+alone, as before.
 
 ### What a hostile source can and cannot do
 

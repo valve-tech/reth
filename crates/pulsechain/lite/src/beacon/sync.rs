@@ -17,8 +17,8 @@ use super::{
 };
 use crate::{
     light_client::{
-        bootstrap_at_anchor, bootstrap_at_root, chain_has_pin, rebootstrap_confirmed,
-        reconfirmed_root, source_pins, PinError, Rebootstrap, StoreOrigin, UPDATES_PATH,
+        bootstrap_at_anchor, bootstrap_at_root, chain_has_pin, rebootstrap_confirmed, source_pins,
+        PinError, Rebootstrap, StoreOrigin, UPDATES_PATH,
     },
     metrics::FailureSource,
     payload::PayloadError,
@@ -570,18 +570,16 @@ impl Follower {
             return;
         };
         let store = sync.finalized_root();
-        let usable: Vec<usize> = (0..clients.len()).filter(|&i| sync.usable(i)).collect();
-        let pins = *sync.inner.lock().store.beacon();
-        let reported = reconfirmed_root(pins, clients, &usable, anchor).await;
-        if let Ok((root, sources)) = &reported &&
-            sync.confirmable(*root)
+        let reported = anchor.finalized_root().await;
+        if let Ok(root) = reported &&
+            sync.confirmable(root)
         {
-            let root = *root;
             let (preset, pins) = {
                 let g = sync.inner.lock();
                 (g.store.preset(), *g.store.beacon())
             };
-            let store = match bootstrap_at_root(clients, sources, root, pins, preset).await {
+            let sources: Vec<usize> = (0..clients.len()).filter(|&i| sync.usable(i)).collect();
+            let store = match bootstrap_at_root(clients, &sources, root, pins, preset).await {
                 Ok(store) => store,
                 Err(sources) => {
                     self.chain.set_ws_hold(true);
@@ -635,8 +633,8 @@ impl Follower {
         }
         self.chain.set_ws_hold(true);
         let reported = match reported {
-            Ok((root, _)) => format!("{root:#x}"),
-            Err(e) => format!("no answer ({e})"),
+            Ok(root) => format!("{root:#x}"),
+            Err(e) => format!("no answer ({e:?})"),
         };
         tracing::warn!(
             reason,
@@ -785,7 +783,10 @@ impl Follower {
         };
         let now = SystemTime::now();
         let made = if chain_has_pin(&pins) {
-            match rebootstrap_confirmed(clients, anchor, pins, preset, floor, now, refused).await {
+            let max_age = self.cfg.max_anchor_age;
+            match rebootstrap_confirmed(clients, anchor, pins, preset, floor, now, max_age, refused)
+                .await
+            {
                 Rebootstrap::Store(store) => Ok(*store),
                 Rebootstrap::Unchanged(root) => {
                     tracing::debug!(
@@ -797,7 +798,13 @@ impl Follower {
                     return;
                 }
                 Rebootstrap::Refused { root, reason } => {
-                    sync.set_refused_root(root);
+                    // A definitive refusal is remembered while the anchor gives this root.
+                    sync.set_refused_root(Some(root));
+                    Err(reason)
+                }
+                Rebootstrap::Pending { reason, .. } => {
+                    // A transient outcome is not remembered: the next pass asks again.
+                    sync.set_refused_root(None);
                     Err(reason)
                 }
             }
@@ -1187,7 +1194,7 @@ mod tests {
                 bootstrap_json, fork_schedule_json, genesis_json, pins_369, serve_pins, update_json,
             },
             StoreOrigin, UpdateKind, BOOTSTRAP_PATH, FINALITY_UPDATE_PATH, FORK_SCHEDULE_PATH,
-            GENESIS_PATH, OPTIMISTIC_UPDATE_PATH, UPDATES_PATH,
+            GENESIS_PATH, HEADERS_PATH, OPTIMISTIC_UPDATE_PATH, UPDATES_PATH,
         },
         metrics::LiteMetrics,
         payload::fake::{forks, make, FakeBlock, Fork},
@@ -1487,6 +1494,9 @@ mod tests {
         metrics: Option<LiteMetrics>,
         /// The weak-subjectivity estimate, in place of the chain's.
         ws_estimate: Option<Duration>,
+        /// Whether the sources are reached as `0.0.0.0`: off the anchor's host (`127.0.0.1`), so
+        /// their answers can confirm a root on a pinned chain.
+        off_host_sources: bool,
     }
 
     impl Default for Setup {
@@ -1506,6 +1516,7 @@ mod tests {
                 unchecked: Vec::new(),
                 metrics: None,
                 ws_estimate: None,
+                off_host_sources: false,
             }
         }
     }
@@ -1525,6 +1536,7 @@ mod tests {
             for &slot in &setup.extra_slots {
                 signed.push_at(slot);
             }
+            let off_host = setup.off_host_sources;
             let mut sources = Vec::new();
             for _ in 0..setup.sources {
                 let fake = Fake::start(setup.sse, false).await;
@@ -1570,7 +1582,16 @@ mod tests {
             let chain = Arc::new(HeaderChain::new());
             let cfg = FollowConfig {
                 schedule: None,
-                urls: sources.iter().map(Fake::beacon_url).collect(),
+                urls: sources
+                    .iter()
+                    .map(|fake| {
+                        let mut url = fake.beacon_url();
+                        if off_host {
+                            url.set_host(Some("0.0.0.0")).unwrap();
+                        }
+                        url
+                    })
+                    .collect(),
                 quorum: setup.quorum,
                 poll: Duration::from_millis(50),
                 anchor_url: anchor.anchor_url(),
@@ -1915,12 +1936,21 @@ mod tests {
     /// the anchor's new finalized root and seeds there.
     #[tokio::test]
     async fn a_bootstrap_block_too_old_to_seed_is_replaced_by_a_new_bootstrap() {
-        // The fake timestamps grow 10 s a block: blocks from `START + 50` on are recent.
+        // The fake timestamps grow 10 s a block: blocks from `START + 50` on are recent. On the
+        // pinned rig the new root needs an off-host source to confirm it, so the sources are off
+        // the anchor's host and answer the new root's header.
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
         let max_anchor_age = Duration::from_secs(now - (1_700_000_000 + (START + 50) * 10));
-        let setup = Setup { extra_blocks: 60, max_anchor_age, ..Default::default() };
+        let setup = Setup {
+            extra_blocks: 60,
+            max_anchor_age,
+            off_host_sources: true,
+            ..Default::default()
+        };
         let r = Rig::start_with(setup, |signed, anchor, sources| {
             let fresh = signed.by_number(START + 60);
+            // A pinned chain checks the anchor's genesis before it takes a root from it.
+            anchor.answer(GENESIS_PATH, "200 OK", genesis_json(&signed.pins).to_string());
             anchor.answer(
                 "/eth/v1/beacon/blocks/finalized/root",
                 "200 OK",
@@ -1932,11 +1962,34 @@ mod tests {
                 fresh.block.json.to_string(),
             );
             let bootstrap = bootstrap_json(&signed.bootstrap_at(fresh), BeaconFork::Capella);
+            let header = signed.bootstrap_at(fresh).header.beacon;
+            let answer = json!({
+                "execution_optimistic": false,
+                "finalized": true,
+                "data": {
+                    "root": fresh.root(),
+                    "canonical": true,
+                    "header": { "message": {
+                        "slot": header.slot.to_string(),
+                        "proposer_index": header.proposer_index.to_string(),
+                        "parent_root": header.parent_root,
+                        "state_root": header.state_root,
+                        "body_root": header.body_root,
+                    } },
+                },
+            });
             for source in sources {
+                // The pinned genesis and fork schedule, which the new root's source must match.
+                serve_pins(source, &genesis_json(&signed.pins), &fork_schedule_json(&signed.pins));
                 source.answer(
                     &format!("{BOOTSTRAP_PATH}/{:#x}", fresh.root()),
                     "200 OK",
                     bootstrap.to_string(),
+                );
+                source.answer(
+                    &format!("{HEADERS_PATH}/{:#x}", fresh.root()),
+                    "200 OK",
+                    answer.to_string(),
                 );
             }
         })
@@ -2597,6 +2650,31 @@ mod tests {
         for a in [&a4, &a5, &a6] {
             assert!(!r.chain.contains(&a.block.hash), "the walk inserted {}", a.number());
         }
+    }
+
+    /// On a pinned chain, a store whose start is over the weak-subjectivity estimate is held
+    /// until the anchor's root is confirmable. Its sources are on the anchor's host, so no
+    /// off-host confirmation is asked: the hold lifts on the anchor's root alone, as on any chain.
+    /// The re-seed adopts only a root the verified committee already proved.
+    #[tokio::test]
+    async fn a_pinned_chain_start_over_the_ws_estimate_lifts_the_hold_on_a_confirmable_root() {
+        let setup = Setup {
+            checkpoint: true,
+            next_committee: false,
+            ws_estimate: Some(Duration::from_secs(3_600)),
+            ..Default::default()
+        };
+        let r = Rig::start_with(setup, |_, anchor, _| {
+            let body = json!({"data": {"finalized": {"epoch": "1", "root": B256::repeat_byte(9)}}});
+            anchor.answer(FINALITY_CHECKPOINTS, "200 OK", body.to_string());
+        })
+        .await;
+        assert!(crate::light_client::chain_has_pin(&r.signed.pins), "the rig is a pinned chain");
+        assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
+        r.wait_head(&r.signed.anchor().clone()).await;
+        anchor_finalized(&r, r.signed.anchor().root());
+        serve_bootstrap(&r, &r.signed.anchor().clone());
+        r.wait("serving", || r.chain.refusal().is_none()).await;
     }
 
     /// An anchor one epoch behind the store reports an earlier verified finalized root: that
