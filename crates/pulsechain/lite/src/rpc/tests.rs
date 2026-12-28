@@ -6797,15 +6797,12 @@ mod prefetch_tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_log_scan_past_its_disk_budget_is_refused() {
-        let r = rig(OnMiss::Fetch, true);
-        let dir = tempfile::tempdir().unwrap();
-        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+    /// Stores sets of about 2 MB each, one block per set, until they hold `bytes`. Returns the
+    /// first block's number.
+    fn fill_with_big_sets(r: &Rig, disk: &ReceiptDisk, bytes: u64) -> u64 {
         let mut first = 0;
         let mut n = 0u64;
-        // Stored sets of about 1 MB each until they hold more than the 64 MiB budget of one scan.
-        while disk.bytes() < 70 << 20 {
+        while disk.bytes() < bytes {
             let txs: Vec<TxEnvelope> =
                 (0..4_000u64).map(|i| legacy_tx(n * 4_000 + i, 2_000_000_000)).collect();
             let set: Vec<WireReceipt> = (0..4_000u64)
@@ -6824,7 +6821,7 @@ mod prefetch_tests {
                 })
                 .collect();
             let root = calculate_receipt_root(&set);
-            let b = push_head_with(&r, txs, |h| {
+            let b = push_head_with(r, txs, |h| {
                 h.receipts_root = root;
                 h.logs_bloom = alloy_primitives::Bloom::repeat_byte(0xff);
             });
@@ -6834,6 +6831,15 @@ mod prefetch_tests {
             }
             n += 1;
         }
+        first
+    }
+
+    #[tokio::test]
+    async fn a_log_scan_past_its_disk_budget_is_refused() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let first = fill_with_big_sets(&r, &disk, 70 << 20);
         let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
         let topic = format!("{:#x}", B256::repeat_byte(2));
         // The whole stored range needs more disk than one scan may read, so it is refused. The
@@ -6847,5 +6853,89 @@ mod prefetch_tests {
         let short = json!([{"fromBlock": format!("{first:#x}"), "toBlock": format!("{:#x}", first + 9), "topics": [topic]}]);
         let answer = call(&api, "eth_getLogs", short).await;
         assert_eq!(answer["result"], json!([]), "{answer}");
+    }
+
+    #[tokio::test]
+    async fn reads_cancelled_while_queued_leave_no_entries_and_another_block_still_reads() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let mut hashes = Vec::new();
+        for n in 1..=(DISK_READS as u64 + 2) {
+            let (_, txs) = stored_block(&r, &disk, n, 2);
+            hashes.push(format!("{:#x}", txs[0].tx_hash()));
+        }
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        // Every permit is held, so each read below queues, then the client leaves.
+        let held = api.disk_permits.clone().acquire_many_owned(DISK_READS as u32).await.unwrap();
+        for h in &hashes[..=DISK_READS] {
+            let read = call(&api, "eth_getTransactionReceipt", json!([h]));
+            assert!(tokio::time::timeout(Duration::from_millis(50), read).await.is_err());
+        }
+        drop(held);
+        let last = &hashes[DISK_READS + 1];
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&api, "eth_getTransactionReceipt", json!([last])),
+        )
+        .await
+        .expect("another block's read waited on the cancelled reads");
+        assert_ne!(receipt_of(&answer), Value::Null, "{answer}");
+        assert_eq!(api.disk_reads.lock().len(), 0, "cancelled reads left entries behind");
+    }
+
+    #[tokio::test]
+    async fn a_refused_scan_leaves_no_entries_and_another_block_still_reads() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let first = fill_with_big_sets(&r, &disk, 70 << 20);
+        let (_, small) = stored_block(&r, &disk, 1_000_000, 2);
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        // One permit stays free, so the scan's reads queue behind it: when the budget refuses the
+        // scan, the reads it started are still waiting.
+        let held =
+            api.disk_permits.clone().acquire_many_owned(DISK_READS as u32 - 1).await.unwrap();
+        let topic = format!("{:#x}", B256::repeat_byte(2));
+        let filter =
+            json!([{"fromBlock": format!("{first:#x}"), "toBlock": "latest", "topics": [topic]}]);
+        let answer = call(&api, "eth_getLogs", filter).await;
+        assert_eq!(answer["error"]["code"], json!(-32005), "{answer}");
+        drop(held);
+        assert_eq!(api.disk_reads.lock().len(), 0, "the refused scan left entries behind");
+        let other = format!("{:#x}", small[0].tx_hash());
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&api, "eth_getTransactionReceipt", json!([other])),
+        )
+        .await
+        .expect("a later read waited on the refused scan");
+        assert_ne!(receipt_of(&answer), Value::Null, "{answer}");
+    }
+
+    #[tokio::test]
+    async fn a_scan_cancelled_while_its_reads_queue_leaves_no_entries() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let first = fill_with_big_sets(&r, &disk, 4 << 20);
+        let (_, small) = stored_block(&r, &disk, 1_000_000, 2);
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let held = api.disk_permits.clone().acquire_many_owned(DISK_READS as u32).await.unwrap();
+        let topic = format!("{:#x}", B256::repeat_byte(2));
+        let filter =
+            json!([{"fromBlock": format!("{first:#x}"), "toBlock": "latest", "topics": [topic]}]);
+        let scan = call(&api, "eth_getLogs", filter);
+        assert!(tokio::time::timeout(Duration::from_millis(200), scan).await.is_err());
+        drop(held);
+        assert_eq!(api.disk_reads.lock().len(), 0, "the cancelled scan left entries behind");
+        let other = format!("{:#x}", small[0].tx_hash());
+        let answer = tokio::time::timeout(
+            Duration::from_secs(5),
+            call(&api, "eth_getTransactionReceipt", json!([other])),
+        )
+        .await
+        .expect("a later read waited on the cancelled scan");
+        assert_ne!(receipt_of(&answer), Value::Null, "{answer}");
     }
 }

@@ -301,8 +301,8 @@ pub(crate) const DISK_READS: usize = 4;
 /// Past it the request is refused: a scan that needs more would decode the whole window at once.
 const MAX_LOG_DISK_BYTES: u64 = 64 << 20;
 /// A stored set read by a shared [`Api::disk_read`]; every read that waits on it takes the set.
-type DiskRead =
-    futures::future::Shared<futures::future::BoxFuture<'static, Option<Arc<Vec<WireReceipt>>>>>;
+type DiskReadFuture = futures::future::BoxFuture<'static, Option<Arc<Vec<WireReceipt>>>>;
+type DiskRead = futures::future::Shared<DiskReadFuture>;
 
 /// The encoded bytes of stored receipt sets one wide read may take.
 pub(crate) struct DiskBudget {
@@ -550,7 +550,7 @@ pub struct Api {
     /// The on-disk receipt sets, read before a peer is asked; `None` without `--datadir`.
     receipt_disk: Option<Arc<ReceiptDisk>>,
     /// The stored-set reads running, by block: reads of one block share one.
-    disk_reads: Mutex<B256Map<DiskRead>>,
+    disk_reads: Mutex<B256Map<futures::future::WeakShared<DiskReadFuture>>>,
     /// Bounds the decodes of stored sets at once, across all requests.
     disk_permits: Arc<tokio::sync::Semaphore>,
     metrics: LiteMetrics,
@@ -1340,7 +1340,11 @@ impl Api {
         {
             return Err(RpcError::new(-32005, LOG_STORED_TOO_LARGE));
         }
-        let set = self.disk_read(b, disk, keep).await;
+        // Declared before the read, so the read's handle drops first when this request ends.
+        let leave = DiskLeave { api: self.clone(), hash: b.hash };
+        let read = self.disk_read(b, disk, keep);
+        let set = read.await;
+        drop(leave);
         if set.is_some() {
             self.metrics.receipt_hits.increment(1);
         }
@@ -1351,14 +1355,18 @@ impl Api {
     /// waits for one of the [`DISK_READS`] permits, checks the memory cache again, then decodes on
     /// a blocking thread. The set enters the memory cache `keep` names before the read ends, so a
     /// read that starts after it answers from memory.
+    ///
+    /// The map holds only a weak handle. The read runs while some request holds a strong one, so a
+    /// read that every request has left stops with it: its queued permit wait is dropped and no
+    /// permit is handed to it.
     fn disk_read(self: &Arc<Self>, b: &HeldBlock, disk: Arc<ReceiptDisk>, keep: Keep) -> DiskRead {
         let mut running = self.disk_reads.lock();
-        if let Some(read) = running.get(&b.hash) {
-            return read.clone();
+        if let Some(read) = running.get(&b.hash).and_then(futures::future::WeakShared::upgrade) {
+            return read;
         }
         let (api, permits) = (Arc::downgrade(self), self.disk_permits.clone());
         let (header, hash) = (b.header.clone(), b.hash);
-        let read: DiskRead = async move {
+        let fut: DiskReadFuture = async move {
             let set = match permits.acquire_owned().await {
                 Ok(permit) => match api.upgrade().and_then(|api| api.cached_receipts(&hash)) {
                     Some(set) => Some(set),
@@ -1377,14 +1385,13 @@ impl Api {
                 let cache = if keep == Keep::Always { &api.receipts } else { &api.wide_receipts };
                 cache.lock().insert(hash, set.clone());
             }
-            if let Some(api) = api.upgrade() {
-                api.disk_reads.lock().remove(&hash);
-            }
             set
         }
-        .boxed()
-        .shared();
-        running.insert(b.hash, read.clone());
+        .boxed();
+        let read = fut.shared();
+        if let Some(weak) = read.downgrade() {
+            running.insert(b.hash, weak);
+        }
         read
     }
 
@@ -3828,3 +3835,27 @@ mod tests;
 
 #[cfg(test)]
 mod xapi;
+
+/// A request's hold on a stored-set read: when the last request holding the read leaves, the
+/// read's map entry is removed, as `exec.rs`'s `Leave` does for joined fetches. Dropping the
+/// request (a timeout, a disconnect, a refusal) or a panic runs this too.
+struct DiskLeave {
+    api: Arc<Api>,
+    hash: B256,
+}
+
+impl Drop for DiskLeave {
+    fn drop(&mut self) {
+        let stale = {
+            let mut running = self.api.disk_reads.lock();
+            let gone = running.get(&self.hash).is_some_and(|read| read.upgrade().is_none());
+            if gone {
+                running.remove(&self.hash)
+            } else {
+                None
+            }
+        };
+        // Dropped outside the lock: a weak handle's drop takes no lock, but keep it that way.
+        drop(stale);
+    }
+}
