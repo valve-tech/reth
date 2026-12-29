@@ -865,6 +865,9 @@ pub struct LiteConfig {
     pub body_budget: u64,
     /// Disk limit in bytes.
     pub disk_limit: u64,
+    /// The encoded bytes of stored receipt sets one `eth_getLogs` or fee history request body may
+    /// read (not a flag: tests lower it). See [`crate::rpc::MAX_LOG_DISK_BYTES`].
+    pub log_disk_budget: u64,
     /// Beacon base URLs. Secret: never log these.
     pub beacon_urls: Vec<Url>,
     /// Beacons that must agree.
@@ -1018,6 +1021,7 @@ impl Default for LiteConfig {
             cache_max_bytes: MAX_CACHE_BYTES,
             body_budget: MAX_BODY_BYTES,
             disk_limit: 3 * GIB,
+            log_disk_budget: crate::rpc::MAX_LOG_DISK_BYTES,
             beacon_urls: Vec::new(),
             beacon_quorum: 1,
             beacon_poll: DEFAULT_BEACON_POLL,

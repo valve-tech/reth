@@ -1342,6 +1342,14 @@ impl Api {
         fetch.await.map_err(|e| RpcError::other(format!("{RECEIPTS_UNAVAILABLE}: {e}")))
     }
 
+    /// The disk budget of the wide reads this task answers: the batch's, which every item of a
+    /// batch shares, or a budget of the request's own when the task answers no batch item.
+    fn wide_disk_budget(&self) -> Arc<DiskBudget> {
+        BatchShare::current()
+            .map(|share| share.disk.clone())
+            .unwrap_or_else(|| Arc::new(DiskBudget::new(self.cfg.log_disk_budget)))
+    }
+
     /// The set of `b` from the on-disk store, if it holds one that still checks. `budget`, when
     /// given, is charged the set's encoded bytes first, and a read past it is refused.
     async fn stored_receipts(
@@ -1786,7 +1794,7 @@ impl Api {
         }
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
-        let budget = wide_disk_budget();
+        let budget = self.wide_disk_budget();
         let disk: &DiskBudget = &budget;
         let mut reads = futures::stream::iter(blocks)
             .map(|b| async move {
@@ -1943,7 +1951,7 @@ impl Api {
         // At most `MAX_REWARD_BLOCKS` blocks, so the fetch cap is never reached.
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
-        let budget = wide_disk_budget();
+        let budget = self.wide_disk_budget();
         let disk: &DiskBudget = &budget;
         futures::stream::iter(blocks.iter().cloned())
             .map(|b| async move {
@@ -3031,7 +3039,7 @@ async fn answer_all(
     charge: &mut ResponseCharge<'_>,
 ) -> Vec<Answer> {
     let mut replies = Replies::new(batch.len(), charge);
-    let share = BatchShare::new(BATCH_RECEIPT_READS);
+    let share = BatchShare::new(BATCH_RECEIPT_READS, api.cfg.log_disk_budget);
     let mut running = FuturesUnordered::new();
     let mut next = 0;
     loop {
@@ -3864,14 +3872,6 @@ mod tests;
 
 #[cfg(test)]
 mod xapi;
-
-/// The disk budget of the wide reads this task answers: the batch's, which every item of a batch
-/// shares, or the request's own when the task answers no batch item.
-fn wide_disk_budget() -> Arc<DiskBudget> {
-    BatchShare::current()
-        .map(|share| share.disk.clone())
-        .unwrap_or_else(|| Arc::new(DiskBudget::new(MAX_LOG_DISK_BYTES)))
-}
 
 /// A request's hold on a stored-set read: when the last request holding the read leaves, the
 /// read's map entry is removed, as `exec.rs`'s `Leave` does for joined fetches. Dropping the

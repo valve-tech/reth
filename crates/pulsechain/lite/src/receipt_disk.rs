@@ -473,10 +473,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let slice = 8u64 << 20;
         let s = ReceiptDisk::open(dir.path(), slice).unwrap();
-        for n in 1..=200u64 {
-            let set: Vec<WireReceipt> =
-                (0..1_000u64).map(|i| heavy_receipt(21_000 * (i + 1))).collect();
-            s.put(&header(n, &set), key(n), &set).unwrap();
+        // About three times the slice goes through the store. One set serves every put, so its
+        // root is computed once; each put still verifies it.
+        let set: Vec<WireReceipt> =
+            (0..1_000u64).map(|i| heavy_receipt(21_000 * (i + 1))).collect();
+        let root = calculate_receipt_root(&set);
+        for n in 1..=100u64 {
+            let header = Header { number: n, receipts_root: root, ..Default::default() };
+            s.put(&header, key(n), &set).unwrap();
         }
         assert!(s.bytes() <= slice / 2, "live bytes {} past half the slice", s.bytes());
         assert!(

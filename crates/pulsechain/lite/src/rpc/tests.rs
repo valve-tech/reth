@@ -6199,7 +6199,7 @@ mod batch_concurrency {
 
     #[tokio::test]
     async fn a_batch_reads_receipts_of_one_wide_item_at_a_time() {
-        let share = BatchShare::new(BATCH_RECEIPT_READS);
+        let share = BatchShare::new(BATCH_RECEIPT_READS, MAX_LOG_DISK_BYTES);
         let item = |method: &str| json!({"method": method});
         let wide = receipt_places(&share, &item("eth_getLogs")).await;
         for waits in ["eth_getBlockReceipts", "eth_feeHistory", "eth_getTransactionReceipt"] {
@@ -6266,7 +6266,7 @@ mod batch_concurrency {
     #[tokio::test]
     async fn the_tip_is_computed_while_a_batch_renders_another_item() {
         let (_r, api, _) = tipped_chain(3);
-        let share = BatchShare::new(BATCH_RECEIPT_READS);
+        let share = BatchShare::new(BATCH_RECEIPT_READS, MAX_LOG_DISK_BYTES);
         let _rendering = share.renders.clone().try_acquire_owned().unwrap();
         let head = api.chain.head().unwrap();
         let tip = BATCH_SHARE.scope(share, api.suggested_tip(&head));
@@ -6400,10 +6400,23 @@ mod prefetch_tests {
         (push_head_with(r, txs.clone(), |h| h.receipts_root = root), txs)
     }
 
+    /// The budget of a test's scans: a tenth of a request's, so the tests read tenths of a
+    /// megabyte.
+    const TEST_LOG_DISK_BYTES: u64 = 6 << 20;
+
     fn api_on_disk(r: &Rig, receipts: Arc<dyn ReceiptSource>, disk: Arc<ReceiptDisk>) -> Arc<Api> {
+        api_on_disk_with_budget(r, receipts, disk, TEST_LOG_DISK_BYTES)
+    }
+
+    fn api_on_disk_with_budget(
+        r: &Rig,
+        receipts: Arc<dyn ReceiptSource>,
+        disk: Arc<ReceiptDisk>,
+        log_disk_budget: u64,
+    ) -> Arc<Api> {
         Api::new_with_receipt_disk(
             ApiParts {
-                cfg: cfg_943(),
+                cfg: LiteConfig { log_disk_budget, ..cfg_943() },
                 chain: r.chain.clone(),
                 store: r.honest.store.clone(),
                 fetcher: r.honest.clone(),
@@ -6601,7 +6614,7 @@ mod prefetch_tests {
         let dir = tempfile::tempdir().unwrap();
         let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
         let mut first = 0;
-        for i in 0..512u64 {
+        for i in 0..128u64 {
             let txs: Vec<TxEnvelope> =
                 (0..200u64).map(|n| legacy_tx(i * 200 + n, 2_000_000_000)).collect();
             let set: Vec<WireReceipt> =
@@ -6616,7 +6629,12 @@ mod prefetch_tests {
                 first = b.header.number;
             }
         }
-        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let api = api_on_disk_with_budget(
+            &r,
+            Arc::new(Refuses(AtomicUsize::new(0))),
+            disk.clone(),
+            crate::rpc::MAX_LOG_DISK_BYTES,
+        );
         // No log matches, so the scan reads and verifies every set and answers an empty list.
         let topic = format!("{:#x}", B256::repeat_byte(2));
         let filter =
@@ -6804,8 +6822,8 @@ mod prefetch_tests {
         let mut n = 0u64;
         while disk.bytes() < bytes {
             let txs: Vec<TxEnvelope> =
-                (0..4_000u64).map(|i| legacy_tx(n * 4_000 + i, 2_000_000_000)).collect();
-            let set: Vec<WireReceipt> = (0..4_000u64)
+                (0..500u64).map(|i| legacy_tx(n * 500 + i, 2_000_000_000)).collect();
+            let set: Vec<WireReceipt> = (0..500u64)
                 .map(|i| ReceiptWithBloom {
                     receipt: alloy_consensus::EthereumReceipt {
                         tx_type: alloy_consensus::TxType::Legacy,
@@ -6839,7 +6857,7 @@ mod prefetch_tests {
         let r = rig(OnMiss::Fetch, true);
         let dir = tempfile::tempdir().unwrap();
         let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
-        let first = fill_with_big_sets(&r, &disk, 70 << 20);
+        let first = fill_with_big_sets(&r, &disk, 8 << 20);
         let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
         let topic = format!("{:#x}", B256::repeat_byte(2));
         // The whole stored range needs more disk than one scan may read, so it is refused. The
@@ -6894,7 +6912,7 @@ mod prefetch_tests {
         let r = rig(OnMiss::Fetch, true);
         let dir = tempfile::tempdir().unwrap();
         let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
-        let first = fill_with_big_sets(&r, &disk, 70 << 20);
+        let first = fill_with_big_sets(&r, &disk, 8 << 20);
         let (_, small) = stored_block(&r, &disk, 1_000_000, 2);
         let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
         // One permit stays free, so the scan's reads queue behind it: when the budget refuses the
@@ -6949,17 +6967,17 @@ mod prefetch_tests {
         let r = rig(OnMiss::Fetch, true);
         let dir = tempfile::tempdir().unwrap();
         let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
-        // Three scans of twelve sets each, about 25 MB apiece: one passes the 64 MiB budget alone,
-        // and the three together do not.
-        let first = fill_with_big_sets(&r, &disk, 77 << 20);
+        // Three scans of ten sets each, about 2.6 MB apiece: one passes the budget alone, and the
+        // three together do not.
+        let first = fill_with_big_sets(&r, &disk, 8 << 20);
         let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
         let topic = format!("{:#x}", B256::repeat_byte(2));
         let scan = |from: u64| {
             json!({"jsonrpc": "2.0", "id": from, "method": "eth_getLogs", "params": [
-                {"fromBlock": format!("{from:#x}"), "toBlock": format!("{:#x}", from + 11), "topics": [topic]}
+                {"fromBlock": format!("{from:#x}"), "toBlock": format!("{:#x}", from + 9), "topics": [topic]}
             ]})
         };
-        let body = json!([scan(first), scan(first + 12), scan(first + 24)]).to_string();
+        let body = json!([scan(first), scan(first + 10), scan(first + 20)]).to_string();
         let answer = handle(&api, body.as_bytes()).await;
         let items = answer.as_array().expect("a batch answers an array");
         let answered = items.iter().filter(|a| a["result"].is_array()).count();

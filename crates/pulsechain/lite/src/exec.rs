@@ -149,14 +149,14 @@ pub struct BatchShare {
 
 impl BatchShare {
     /// A share with `receipt_reads` places for reads of receipts.
-    pub fn new(receipt_reads: usize) -> Arc<Self> {
+    pub fn new(receipt_reads: usize, disk_budget: u64) -> Arc<Self> {
         let places = |n| Arc::new(Semaphore::new(n));
         Arc::new(Self {
             executions: places(2),
             large_rounds: places(1),
             renders: places(1),
             receipt_reads: places(receipt_reads),
-            disk: Arc::new(crate::rpc::DiskBudget::new(crate::rpc::MAX_LOG_DISK_BYTES)),
+            disk: Arc::new(crate::rpc::DiskBudget::new(disk_budget)),
         })
     }
 
