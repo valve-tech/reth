@@ -7144,4 +7144,37 @@ mod prefetch_tests {
         assert_eq!(answer["error"]["code"], json!(-32005), "{answer}");
         assert_eq!(answer["error"]["message"], json!(crate::rpc::LOG_BLOCKS_TOO_MANY), "{answer}");
     }
+
+    #[tokio::test]
+    async fn a_fill_set_that_does_not_fit_is_not_retried_in_a_loop() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        // An older held block whose set is too big for the room left: the fill's only candidate.
+        let big: Vec<WireReceipt> = (0..1_500u64).map(|i| wire_receipt(21_000 * (i + 1))).collect();
+        let (big_block, _) = head_with(&r, &big);
+        // Newer blocks with smaller sets, stored, so the store holds about two megabytes.
+        let stored = {
+            let disk = ReceiptDisk::open(dir.path(), 1 << 30).unwrap();
+            for n in 0..12u64 {
+                stored_block(&r, &disk, 100 + n, 500);
+            }
+            disk.bytes()
+        };
+        // A live share of just over the stored bytes: a set the size of `big` does not fit.
+        let live = stored + 200_000;
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 2 * live).unwrap());
+        assert!(disk.bytes() == stored && big.len() > 0);
+        let peer = Scripted::new(vec![big.clone()], None);
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stop(prefetch).await;
+        assert_eq!(
+            peer.asked_count(big_block.header.number),
+            1,
+            "the refused fill set was fetched again and again"
+        );
+        assert!(!disk.contains(&big_block.hash), "a set that did not fit was stored");
+        assert_eq!(disk.sets(), 12, "the fill changed the stored sets");
+    }
 }

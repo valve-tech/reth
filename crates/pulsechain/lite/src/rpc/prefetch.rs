@@ -22,6 +22,9 @@ pub(crate) const CLIENT_WAIT: Duration = Duration::from_secs(2);
 /// not asked in a tight loop.
 const FILL_RETRY: Duration = Duration::from_secs(5);
 
+/// The store's bytes, sets and head when the fill last had a set refused.
+type FillState = (u64, usize, Option<B256>);
+
 /// What one fetch into the store came to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Stored {
@@ -41,6 +44,7 @@ impl Api {
         self.set_receipt_gauges(&disk);
         let mut last = None;
         let mut fill_paused_until: Option<std::time::Instant> = None;
+        let mut fill_refused: Option<FillState> = None;
         loop {
             tokio::time::sleep(POLL).await;
             if let Some(head) = self.chain.head() {
@@ -55,10 +59,16 @@ impl Api {
             if fill_paused_until.is_some_and(|until| std::time::Instant::now() < until) {
                 continue;
             }
+            // A set the store refused stays refused until the store or the head changes.
+            let state: FillState = (disk.bytes(), disk.sets(), self.chain.head().map(|h| h.hash));
+            if fill_refused == Some(state) {
+                continue;
+            }
             let Some(block) = self.next_fill_block(&disk) else { continue };
             match self.store_block(&disk, &block, Room::Refuse).await {
                 Stored::Failed => fill_paused_until = Some(std::time::Instant::now() + FILL_RETRY),
-                Stored::Yes | Stored::Full => {}
+                Stored::Full => fill_refused = Some(state),
+                Stored::Yes => {}
             }
         }
     }

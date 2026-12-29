@@ -108,7 +108,9 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   used. On 369 it is rpc.pulsechain.com's (see fee estimates below). A block without
   transactions rewards `0x0` and needs no receipts. As for `eth_getLogs`, a set
   the request fetches is kept in the wide receipt cache. With percentiles the history covers at
-  most the newest 32 blocks, the sets the wide cache keeps, so a repeat reads them; as geth
+  most the newest 32 blocks, the sets the wide cache keeps, so a repeat reads them. That 32 is a count clamp,
+  not the peer limit: stored blocks never count toward the peer limit, and the clamp stays because lifting it
+  would change the answer for a longer history; as geth
   truncates a long history, `oldestBlock` then says where it starts. In `error` and
   `error-and-warm`, each block with transactions whose receipts are not held counts in the
   miss.
@@ -181,7 +183,8 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   returned more than 10000 results`, as Infura answers it. One whose filter's bloom matches
   more than 32 blocks with transactions whose receipts the node does not hold gets `-32005`
   `query needs the receipts of more than 32 blocks the node does not hold: narrow the block
-  range or the filter`. Ask for a smaller range. An `eth_getLogs` or fee history that would read more than
+  range or the filter`. Ask for a smaller range. Blocks whose receipts the store holds do not count toward the
+  32, so a range of stored blocks can span the window with no peer request. An `eth_getLogs` or fee history that would read more than
   64 MiB (encoded) of stored receipts in one request body gets `-32005` `query needs more than 64 MiB of stored receipts: narrow the
   block range or the filter`.
 * Timeout: a request still unanswered after 60 s gets `-32002` `request timed out`, as geth. So
@@ -286,7 +289,8 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
 * Metrics: `lite_requests_total{method,outcome}`, `lite_answers_total{verified}`,
   `lite_cache_bytes`, `lite_disk_bytes`, `lite_disk_limit_bytes`, `lite_head_lag_seconds`,
   `lite_receipt_sets`, `lite_receipt_bytes`, `lite_receipt_hits_total` (reads answered from disk),
-  `lite_receipt_file_bytes` (the receipt database file, free pages included),
+  `lite_receipt_file_bytes` (the receipt database file, free pages included), `lite_receipt_fill_stored_total`
+  (sets the fill stored), `lite_receipt_fill_full` (1 when the store is full and the fill has stopped),
   `lite_receipt_prefetch_failures_total` (a new head whose receipts were not fetched, or fetched but not stored),
   `lite_disk_bytes` counts the state store only, and `lite_disk_limit_bytes` is the whole `--disk.limit`:
   the state store takes three quarters of it and the receipt store one quarter.
@@ -648,6 +652,12 @@ With discovery on, the node keeps the peers that answered a fetch with data that
   block hash, in a database under `<datadir>/receipts`. A read checks the memory cache, then this store, and
   checks the root again, so a stored block needs no peer. The store keeps the newest 512 sets (the header
   window).
+* The store fills itself. After the new heads, the node fetches the newest held block that it has no set for,
+  and so on down the held window, one fetch at a time, with the same client-read wait as the head. A fill set
+  never evicts a newer one: when the store is full, or a set does not fit the room left, the fill stops until
+  the store or the head changes (`lite_receipt_fill_full` reads 1), so the
+  newest held blocks stay. A restart skips the blocks already stored. A failed fill fetch pauses the fill for
+  5 s. `lite_receipt_fill_stored_total` counts the sets the fill stored.
 * Disk limits for the receipt store: its database file is at most a quarter of `--disk.limit`, because the
   file's map is that size and a put that finds it full is refused. Its sets stay within half of that quarter
   in encoded bytes, and the lowest block number goes first. The other half is room for pages the database

@@ -86,6 +86,9 @@ pub struct ReceiptDisk {
 struct Held {
     sets: usize,
     bytes: u64,
+    /// The longest encoded set held, or the longest stored since the store opened: the room a
+    /// fill needs for its next set is at least this, since the next set's size is not known yet.
+    largest: u64,
 }
 
 const INDEX: &str = "index";
@@ -150,6 +153,7 @@ fn load(dir: &Path, slice: u64) -> Result<(Environment, Held), reth_libmdbx::Err
             let (_, len) = item?;
             held.sets += 1;
             held.bytes += be_u64(&len);
+            held.largest = held.largest.max(be_u64(&len));
         }
         held
     };
@@ -232,7 +236,7 @@ impl ReceiptDisk {
     /// held. A fill asks this before it fetches, so it does not fetch a set it cannot keep.
     pub fn has_room(&self) -> bool {
         let held = self.held.lock();
-        held.sets < self.window && held.bytes < self.slice / LIVE_SHARE
+        held.sets < self.window && held.bytes + held.largest <= self.slice / LIVE_SHARE
     }
 
     /// [`Self::put`] or [`Self::put_if_room`], by `room`.
@@ -283,7 +287,8 @@ impl ReceiptDisk {
         txn.put(sets.dbi(), hash.as_slice(), &value, WriteFlags::empty()).map_err(db_err)?;
         txn.put(index.dbi(), key, len.to_be_bytes(), WriteFlags::empty()).map_err(db_err)?;
         txn.commit().map_err(db_err)?;
-        *held = Held { sets: count, bytes };
+        let largest = held.largest.max(len);
+        *held = Held { sets: count, bytes, largest };
         self.sync_if_due();
         Ok(())
     }
@@ -548,5 +553,23 @@ mod tests {
         );
         assert_eq!(s.sets(), 2);
         assert!(!s.has_room());
+    }
+
+    #[test]
+    fn has_room_counts_the_largest_set_it_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ReceiptDisk::open(dir.path(), 1 << 30).unwrap();
+        put_set(&s, 1);
+        let one = s.bytes();
+        drop(s);
+        // A live share just under two sets: one set is held, and a second would not fit.
+        let live = 2 * one - 1;
+        let s = ReceiptDisk::open(dir.path(), 2 * live).unwrap();
+        assert!(s.bytes() < live && s.bytes() + one > live);
+        assert!(
+            !s.has_room(),
+            "has_room said yes with {} of {live} bytes held and {one}-byte sets",
+            s.bytes()
+        );
     }
 }
