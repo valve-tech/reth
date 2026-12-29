@@ -654,10 +654,21 @@ With discovery on, the node keeps the peers that answered a fetch with data that
   window).
 * The store fills itself. After the new heads, the node fetches the newest held block that it has no set for,
   and so on down the held window, one fetch at a time, with the same client-read wait as the head. A fill set
-  never evicts a newer one: when the store is full, or a set does not fit the room left, the fill stops until
-  the store or the head changes (`lite_receipt_fill_full` reads 1), so the
-  newest held blocks stay. A restart skips the blocks already stored. A failed fill fetch pauses the fill for
-  5 s. `lite_receipt_fill_stored_total` counts the sets the fill stored.
+  never evicts a newer one. A block whose set does not fit the room left is remembered with its size and is
+  not fetched again until the store has room for that size; a set over the live share is never fetched again
+  while the slice is the same. A block whose fetch gives no set waits 5 s, then doubles that wait up to 5 min
+  before it is fetched again. The fill moves on to older blocks meanwhile, so no refused block holds back the
+  others. The memory keeps the 64 newest refusals. While nothing can be filled, the node scans again only when
+  the store, the head, or a retry changes. A restart skips the blocks already stored.
+  `lite_receipt_fill_stored_total` counts the sets the fill stored, `lite_receipt_fill_full` reads 1 while the
+  store is full, and `lite_receipt_fill_refused` counts the blocks the fill is holding back.
+* Memory of the receipt store: its database is memory-mapped, at the size of its slice, and its pages
+  are file-backed and clean, so they count toward the process's resident size only as they are read or
+  written. A live run after 10 minutes (`vmmap`, release build, 391 sets, 33 MB encoded, a 65 MiB file) had
+  6.3 MB of the mapping resident and no dirty pages in it; the process's dirty memory was about 6 MB, and its
+  physical footprint 46 MB, most of it compressed heap. Under a cgroup memory limit these mapped pages count
+  against the limit as page cache charged to the cgroup. The kernel can reclaim them under pressure, but they
+  still count as usage while resident.
 * Disk limits for the receipt store: its database file is at most a quarter of `--disk.limit`, because the
   file's map is that size and a put that finds it full is refused. Its sets stay within half of that quarter
   in encoded bytes, and the lowest block number goes first. The other half is room for pages the database
