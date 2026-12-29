@@ -47,13 +47,12 @@ impl Api {
         let mut fill_refused: Option<FillState> = None;
         loop {
             tokio::time::sleep(POLL).await;
-            if let Some(head) = self.chain.head() {
-                if last != Some(head.hash) {
-                    last = Some(head.hash);
-                    if !head.body.transactions.is_empty() && !disk.contains(&head.hash) {
-                        self.store_block(&disk, &head, Room::Evict).await;
-                        continue;
-                    }
+            let head = self.chain.head();
+            if let Some(head) = head.filter(|h| last != Some(h.hash)) {
+                last = Some(head.hash);
+                if !head.body.transactions.is_empty() && !disk.contains(&head.hash) {
+                    self.store_block(&disk, &head, Room::Evict).await;
+                    continue;
                 }
             }
             if fill_paused_until.is_some_and(|until| std::time::Instant::now() < until) {

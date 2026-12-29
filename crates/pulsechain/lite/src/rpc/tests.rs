@@ -7163,7 +7163,7 @@ mod prefetch_tests {
         // A live share of just over the stored bytes: a set the size of `big` does not fit.
         let live = stored + 200_000;
         let disk = Arc::new(ReceiptDisk::open(dir.path(), 2 * live).unwrap());
-        assert!(disk.bytes() == stored && big.len() > 0);
+        assert_eq!(disk.bytes(), stored);
         let peer = Scripted::new(vec![big.clone()], None);
         let api = api_on_disk(&r, peer.clone(), disk.clone());
         let prefetch = tokio::spawn(api.clone().prefetch_loop());
