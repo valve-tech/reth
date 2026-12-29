@@ -39,9 +39,13 @@ pub enum ReceiptDiskError {
         /// The slice's size in bytes.
         limit: u64,
     },
-    /// The store has no room for the set without evicting one, and the write was refused.
+    /// The store has no room for a set of `len` bytes without evicting one, and the write was
+    /// refused.
     #[error("receipt store is full")]
-    Full,
+    Full {
+        /// The refused set's encoded length.
+        len: u64,
+    },
     /// The database failed.
     #[error("receipt store: {0}")]
     Db(reth_libmdbx::Error),
@@ -235,8 +239,15 @@ impl ReceiptDisk {
     /// Whether one more set fits the window and the live share, if it is the size of the last set
     /// held. A fill asks this before it fetches, so it does not fetch a set it cannot keep.
     pub fn has_room(&self) -> bool {
+        let largest = self.held.lock().largest;
+        self.room_for(largest)
+    }
+
+    /// Whether a set of `len` encoded bytes fits the window and the live share now. A set over the
+    /// live share never fits while the slice is the same.
+    pub fn room_for(&self, len: u64) -> bool {
         let held = self.held.lock();
-        held.sets < self.window && held.bytes + held.largest <= self.slice / LIVE_SHARE
+        held.sets < self.window && held.bytes + len <= self.slice / LIVE_SHARE
     }
 
     /// [`Self::put`] or [`Self::put_if_room`], by `room`.
@@ -261,7 +272,7 @@ impl ReceiptDisk {
             return Ok(());
         }
         if room == Room::Refuse && (held.sets + 1 > self.window || held.bytes + len > live) {
-            return Err(ReceiptDiskError::Full);
+            return Err(ReceiptDiskError::Full { len });
         }
         let txn = self.env.begin_rw_txn().map_err(db_err)?;
         let index = txn.open_db(Some(INDEX)).map_err(db_err)?;
@@ -546,7 +557,7 @@ mod tests {
         put_set(&s, 6);
         let set = set();
         let err = s.put_if_room(&header(4, &set), key(4), &set).unwrap_err();
-        assert_eq!(err, ReceiptDiskError::Full);
+        assert!(matches!(err, ReceiptDiskError::Full { .. }), "{err:?}");
         assert!(
             s.contains(&key(5)) && s.contains(&key(6)),
             "an older set was evicted to make room"

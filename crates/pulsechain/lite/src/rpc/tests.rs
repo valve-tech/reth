@@ -7177,4 +7177,119 @@ mod prefetch_tests {
         assert!(!disk.contains(&big_block.hash), "a set that did not fit was stored");
         assert_eq!(disk.sets(), 12, "the fill changed the stored sets");
     }
+
+    /// A receipt with a log of 1 KB of data, so a set of n of them is more than a megabyte.
+    fn bulky_receipt(cumulative: u64) -> WireReceipt {
+        ReceiptWithBloom {
+            receipt: alloy_consensus::EthereumReceipt {
+                tx_type: alloy_consensus::TxType::Legacy,
+                success: true,
+                cumulative_gas_used: cumulative,
+                logs: vec![alloy_primitives::Log::new_unchecked(
+                    ALICE,
+                    vec![B256::repeat_byte(1)],
+                    Bytes::from(vec![7u8; 1_000]),
+                )],
+            },
+            logs_bloom: Default::default(),
+        }
+    }
+
+    /// Answers each block with the set its root names, except that it gives no set for `fails`.
+    struct FailsAt {
+        fails: u64,
+        sets: Vec<Vec<WireReceipt>>,
+        asked: std::sync::Mutex<Vec<u64>>,
+    }
+
+    #[async_trait]
+    impl ReceiptSource for FailsAt {
+        async fn receipts(&self, header: &Header) -> Result<Vec<WireReceipt>, FetchError> {
+            self.asked.lock().unwrap().push(header.number);
+            if header.number == self.fails {
+                return Err(FetchError::NoSource);
+            }
+            let named =
+                self.sets.iter().find(|s| calculate_receipt_root(s) == header.receipts_root);
+            Ok(named.unwrap_or(&self.sets[0]).clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_set_too_large_for_the_store_is_fetched_once_and_older_blocks_still_fill() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        // A 4 MiB slice keeps 2 MiB of sets live: the 3000-receipt set is over that alone.
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 4 << 20).unwrap());
+        let small = two_receipts();
+        let old = head_with(&r, &small).0;
+        let big: Vec<WireReceipt> =
+            (0..3_000u64).map(|i| bulky_receipt(21_000 * (i + 1))).collect();
+        let (newest, _) = head_with(&r, &big);
+        let peer = Scripted::new(vec![small.clone(), big.clone()], None);
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        let filled = settle_for(Duration::from_secs(4), || disk.contains(&old.hash)).await;
+        stop(prefetch).await;
+        assert!(filled, "the older block was not stored behind a set that can never fit");
+        assert_eq!(
+            peer.asked_count(newest.header.number),
+            1,
+            "the too-large set was fetched again"
+        );
+        assert!(!disk.contains(&newest.hash));
+    }
+
+    #[tokio::test]
+    async fn a_block_that_fails_to_fetch_does_not_block_older_blocks() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let set = two_receipts();
+        let old = head_with(&r, &set).0;
+        let (newest, _) = head_with(&r, &set);
+        let peer = Arc::new(FailsAt {
+            fails: newest.header.number,
+            sets: vec![set.clone()],
+            asked: std::sync::Mutex::new(Vec::new()),
+        });
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        let filled = settle_for(Duration::from_secs(3), || disk.contains(&old.hash)).await;
+        stop(prefetch).await;
+        assert!(filled, "a block no peer serves held back the older blocks");
+    }
+
+    #[tokio::test]
+    async fn with_the_head_moving_a_refused_set_is_not_refetched_until_room_grows() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let big: Vec<WireReceipt> = (0..1_500u64).map(|i| wire_receipt(21_000 * (i + 1))).collect();
+        let (big_block, _) = head_with(&r, &big);
+        let stored = {
+            let disk = ReceiptDisk::open(dir.path(), 1 << 30).unwrap();
+            for n in 0..12u64 {
+                stored_block(&r, &disk, 100 + n, 500);
+            }
+            disk.bytes()
+        };
+        let live = stored + 200_000;
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 2 * live).unwrap());
+        let peer = Scripted::new(vec![big.clone()], None);
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        // The head moves three times; no set is stored and no room opens.
+        for _ in 0..3 {
+            push_head_with(&r, vec![], |_| {});
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        stop(prefetch).await;
+        assert_eq!(
+            peer.asked_count(big_block.header.number),
+            1,
+            "a refused set was refetched as the head moved"
+        );
+        assert!(!disk.contains(&big_block.hash));
+    }
 }

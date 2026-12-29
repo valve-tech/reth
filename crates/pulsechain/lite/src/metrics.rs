@@ -160,6 +160,8 @@ pub struct LiteMetrics {
     pub receipt_fill_stored: Counter,
     /// `lite_receipt_fill_full`
     pub receipt_fill_full: Gauge,
+    /// `lite_receipt_fill_refused`
+    pub receipt_fill_refused: Gauge,
     /// `lite_receipt_hits_total`
     pub receipt_hits: Counter,
     /// `lite_receipt_prefetch_failures_total`
@@ -236,6 +238,10 @@ impl LiteMetrics {
             "Receipt sets the fill stored from held blocks the head prefetch did not reach"
         );
         describe_gauge!(
+            "lite_receipt_fill_refused",
+            "Held blocks the fill has refused and will not fetch again until the store has room for them or a retry is due"
+        );
+        describe_gauge!(
             "lite_receipt_fill_full",
             "1 when the receipt store has no room for another fill set, so the fill has stopped"
         );
@@ -308,6 +314,7 @@ impl LiteMetrics {
             receipt_file_bytes: gauge!("lite_receipt_file_bytes"),
             receipt_fill_stored: counter!("lite_receipt_fill_stored_total"),
             receipt_fill_full: gauge!("lite_receipt_fill_full"),
+            receipt_fill_refused: gauge!("lite_receipt_fill_refused"),
             receipt_hits: counter!("lite_receipt_hits_total"),
             receipt_prefetch_failures: counter!("lite_receipt_prefetch_failures_total"),
             disk_limit_bytes: gauge!("lite_disk_limit_bytes"),
@@ -457,6 +464,7 @@ mod tests {
             "lite_receipt_bytes 0",
             "lite_receipt_file_bytes 0",
             "lite_receipt_fill_full 0",
+            "lite_receipt_fill_refused 0",
             "lite_receipt_fill_stored_total 0",
             "lite_receipt_hits_total 0",
             "lite_receipt_prefetch_failures_total 0",
