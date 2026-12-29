@@ -156,6 +156,10 @@ pub struct LiteMetrics {
     pub receipt_bytes: Gauge,
     /// `lite_receipt_file_bytes`
     pub receipt_file_bytes: Gauge,
+    /// `lite_receipt_fill_stored_total`
+    pub receipt_fill_stored: Counter,
+    /// `lite_receipt_fill_full`
+    pub receipt_fill_full: Gauge,
     /// `lite_receipt_hits_total`
     pub receipt_hits: Counter,
     /// `lite_receipt_prefetch_failures_total`
@@ -227,6 +231,14 @@ impl LiteMetrics {
             "Disk used by the state store's generations: its share of --disk.limit"
         );
         describe_gauge!("lite_receipt_sets", "Block receipt sets held on disk");
+        describe_counter!(
+            "lite_receipt_fill_stored_total",
+            "Receipt sets the fill stored from held blocks the head prefetch did not reach"
+        );
+        describe_gauge!(
+            "lite_receipt_fill_full",
+            "1 when the receipt store has no room for another fill set, so the fill has stopped"
+        );
         describe_gauge!(
             "lite_receipt_file_bytes",
             "Size of the receipt database file, free pages included"
@@ -294,6 +306,8 @@ impl LiteMetrics {
             receipt_sets: gauge!("lite_receipt_sets"),
             receipt_bytes: gauge!("lite_receipt_bytes"),
             receipt_file_bytes: gauge!("lite_receipt_file_bytes"),
+            receipt_fill_stored: counter!("lite_receipt_fill_stored_total"),
+            receipt_fill_full: gauge!("lite_receipt_fill_full"),
             receipt_hits: counter!("lite_receipt_hits_total"),
             receipt_prefetch_failures: counter!("lite_receipt_prefetch_failures_total"),
             disk_limit_bytes: gauge!("lite_disk_limit_bytes"),
@@ -340,6 +354,8 @@ impl LiteMetrics {
         m.anchor_disagreements.increment(0);
         m.receipt_hits.increment(0);
         m.receipt_prefetch_failures.increment(0);
+        m.receipt_fill_stored.increment(0);
+        m.receipt_fill_full.set(0.0);
         m.sync_too_few_signers.increment(0);
         m.checkpoint_refresh.increment(0);
         for r in &m.rounds {
@@ -440,6 +456,8 @@ mod tests {
             "lite_receipt_sets 0",
             "lite_receipt_bytes 0",
             "lite_receipt_file_bytes 0",
+            "lite_receipt_fill_full 0",
+            "lite_receipt_fill_stored_total 0",
             "lite_receipt_hits_total 0",
             "lite_receipt_prefetch_failures_total 0",
             "lite_disk_limit_bytes 0",

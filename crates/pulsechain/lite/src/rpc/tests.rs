@@ -6464,18 +6464,19 @@ mod prefetch_tests {
         let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
         let set = two_receipts();
         let (head, txs) = head_with(&r, &set);
-        let peer = Arc::new(Answers(set, AtomicUsize::new(0)));
+        // The fill may also fetch older held blocks, so the head's requests are counted by number.
+        let peer = Scripted::new(vec![set], None);
         let api = api_on_disk(&r, peer.clone(), disk.clone());
         let prefetch = tokio::spawn(api.clone().prefetch_loop());
         assert!(settle(|| disk.contains(&head.hash)).await, "the head's set is stored");
         stop(prefetch).await;
-        assert_eq!(peer.1.load(SeqCst), 1, "one prefetch request, for the head");
+        assert_eq!(peer.asked_count(head.header.number), 1, "one prefetch request, for the head");
 
         let rcpt =
             call(&api, "eth_getTransactionReceipt", json!([format!("{:#x}", txs[1].tx_hash())]))
                 .await;
         assert_eq!(receipt_of(&rcpt)["cumulativeGasUsed"], json!("0xa410"), "{rcpt}");
-        assert_eq!(peer.1.load(SeqCst), 1, "the read needed no peer");
+        assert_eq!(peer.asked_count(head.header.number), 1, "the read needed no peer");
     }
 
     #[tokio::test]
@@ -7000,5 +7001,147 @@ mod prefetch_tests {
             .expect("a single read queued behind the scan permits");
         assert_ne!(receipt_of(&answer), Value::Null, "{answer}");
         drop(held);
+    }
+
+    /// `count` blocks with transactions and no stored set, oldest first.
+    fn held_blocks(r: &Rig, count: usize, set: &[WireReceipt]) -> Vec<HeldBlock> {
+        (0..count).map(|_| head_with(r, set).0).collect()
+    }
+
+    #[tokio::test]
+    async fn the_fill_stores_held_blocks_it_lacks_newest_first() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let set = two_receipts();
+        let blocks = held_blocks(&r, 5, &set);
+        let peer = Scripted::new(vec![set.clone()], None);
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        let all =
+            settle_for(Duration::from_secs(20), || blocks.iter().all(|b| disk.contains(&b.hash)))
+                .await;
+        stop(prefetch).await;
+        assert!(all, "the fill left held blocks unstored");
+        let newest_first: Vec<u64> = blocks.iter().rev().map(|b| b.header.number).collect();
+        let asked = peer.asked.lock().unwrap().clone();
+        assert_eq!(asked[..5], newest_first[..], "the fill asked for blocks out of order");
+    }
+
+    #[tokio::test]
+    async fn the_fill_stops_at_the_window_and_keeps_the_newer_sets() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open_bounded(dir.path(), 1 << 30, 2).unwrap());
+        let set = two_receipts();
+        let blocks = held_blocks(&r, 5, &set);
+        let peer = Scripted::new(vec![set.clone()], None);
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        let two = settle(|| disk.contains(&blocks[4].hash) && disk.contains(&blocks[3].hash)).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        stop(prefetch).await;
+        assert!(two, "the newest two sets were not stored");
+        assert_eq!(disk.sets(), 2, "the store holds more than its window");
+        assert!(!disk.contains(&blocks[2].hash), "the fill stored an older set past the window");
+        assert!(
+            disk.contains(&blocks[4].hash) && disk.contains(&blocks[3].hash),
+            "a newer set was evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fill_waits_while_a_client_read_is_in_flight() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let set = two_receipts();
+        let blocks = held_blocks(&r, 5, &set);
+        // The client's read of rig block 1003 never answers until released.
+        let peer = Scripted::new(vec![set.clone()], Some(1003));
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let tx = json!([format!("{:#x}", r.blocks[3].body.transactions[0].tx_hash())]);
+        let client = tokio::spawn({
+            let api = api.clone();
+            async move { call(&api, "eth_getTransactionReceipt", tx).await }
+        });
+        assert!(settle(|| peer.asked_count(1003) == 1).await, "the client read is in flight");
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let asked_during = blocks.iter().filter(|b| peer.asked_count(b.header.number) > 0).count();
+        assert_eq!(asked_during, 0, "the fill went to a peer while a client read waited");
+        peer.release.notify_one();
+        let all =
+            settle_for(Duration::from_secs(20), || blocks.iter().all(|b| disk.contains(&b.hash)))
+                .await;
+        client.abort();
+        stop(prefetch).await;
+        assert!(all, "the fill did not resume after the client read");
+    }
+
+    #[tokio::test]
+    async fn a_restart_does_not_fetch_stored_blocks_again() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let set = two_receipts();
+        let blocks = held_blocks(&r, 5, &set);
+        {
+            let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+            let peer = Scripted::new(vec![set.clone()], None);
+            let api = api_on_disk(&r, peer, disk.clone());
+            let prefetch = tokio::spawn(api.clone().prefetch_loop());
+            let all = settle_for(Duration::from_secs(20), || {
+                blocks.iter().all(|b| disk.contains(&b.hash))
+            })
+            .await;
+            stop(prefetch).await;
+            assert!(all, "the first run left held blocks unstored");
+        }
+        // The same chain and store, reopened: the stored blocks are skipped.
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let peer = Scripted::new(vec![set.clone()], None);
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        stop(prefetch).await;
+        let refetched = blocks.iter().filter(|b| peer.asked_count(b.header.number) > 0).count();
+        assert_eq!(refetched, 0, "a restart fetched stored blocks again");
+        assert!(blocks.iter().all(|b| disk.contains(&b.hash)));
+    }
+
+    #[tokio::test]
+    async fn a_100_block_log_range_stored_in_full_answers_without_a_peer() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let mut first = 0;
+        for n in 0..100u64 {
+            let (b, _) = stored_block(&r, &disk, 1_000 + n, 20);
+            if n == 0 {
+                first = b.header.number;
+            }
+        }
+        let peer = Arc::new(Refuses(AtomicUsize::new(0)));
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let topic = format!("{:#x}", B256::repeat_byte(2));
+        let filter = json!([{"fromBlock": format!("{first:#x}"), "toBlock": format!("{:#x}", first + 99), "topics": [topic]}]);
+        let answer = call(&api, "eth_getLogs", filter).await;
+        assert_eq!(answer["result"], json!([]), "{answer}");
+        assert_eq!(peer.0.load(SeqCst), 0, "a stored range asked a peer");
+    }
+
+    #[tokio::test]
+    async fn a_range_with_more_than_32_unstored_blocks_is_refused() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let set = two_receipts();
+        let blocks = held_blocks(&r, 40, &set);
+        let api = api_on_disk(&r, Arc::new(Refuses(AtomicUsize::new(0))), disk.clone());
+        let filter =
+            json!([{"fromBlock": format!("{:#x}", blocks[0].header.number), "toBlock": "latest"}]);
+        let answer = call(&api, "eth_getLogs", filter).await;
+        assert_eq!(answer["error"]["code"], json!(-32005), "{answer}");
+        assert_eq!(answer["error"]["message"], json!(crate::rpc::LOG_BLOCKS_TOO_MANY), "{answer}");
     }
 }
