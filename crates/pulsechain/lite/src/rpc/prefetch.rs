@@ -121,10 +121,11 @@ impl Api {
             // Nothing to fill is looked for again only when the store, the head, or a retry
             // changes.
             let state: FillState = (head.map(|h| h.hash), disk.bytes(), disk.sets());
-            if let Some((seen, due)) = idle {
-                if seen == state && due.is_none_or(|t| Instant::now() < t) {
-                    continue;
-                }
+            if let Some((seen, due)) = idle &&
+                seen == state &&
+                due.is_none_or(|t| Instant::now() < t)
+            {
+                continue;
             }
             match self.next_fill_block(&disk, &refused) {
                 None => idle = Some((state, refused.earliest_retry())),
