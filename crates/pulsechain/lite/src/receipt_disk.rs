@@ -39,12 +39,22 @@ pub enum ReceiptDiskError {
         /// The slice's size in bytes.
         limit: u64,
     },
+    /// The store has no room for the set without evicting one, and the write was refused.
+    #[error("receipt store is full")]
+    Full,
     /// The database failed.
     #[error("receipt store: {0}")]
     Db(reth_libmdbx::Error),
     /// The store's directory could not be made or removed.
     #[error("receipt store directory: {0}")]
     Io(std::io::ErrorKind),
+}
+
+/// Whether a write may evict the oldest sets to make room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Room {
+    Evict,
+    Refuse,
 }
 
 /// The on-disk receipt store: one database under the datadir, with two tables. `sets` maps a
@@ -203,6 +213,36 @@ impl ReceiptDisk {
         hash: B256,
         receipts: &[WireReceipt],
     ) -> Result<(), ReceiptDiskError> {
+        self.put_with(header, hash, receipts, Room::Evict)
+    }
+
+    /// Stores `receipts` under `hash` only if they fit without evicting any set: a fill that walks
+    /// down from the newest block must not push out the newer sets it has stored. Otherwise
+    /// [`ReceiptDiskError::Full`], and nothing changes.
+    pub fn put_if_room(
+        &self,
+        header: &Header,
+        hash: B256,
+        receipts: &[WireReceipt],
+    ) -> Result<(), ReceiptDiskError> {
+        self.put_with(header, hash, receipts, Room::Refuse)
+    }
+
+    /// Whether one more set fits the window and the live share, if it is the size of the last set
+    /// held. A fill asks this before it fetches, so it does not fetch a set it cannot keep.
+    pub fn has_room(&self) -> bool {
+        let held = self.held.lock();
+        held.sets < self.window && held.bytes < self.slice / LIVE_SHARE
+    }
+
+    /// [`Self::put`] or [`Self::put_if_room`], by `room`.
+    pub(crate) fn put_with(
+        &self,
+        header: &Header,
+        hash: B256,
+        receipts: &[WireReceipt],
+        room: Room,
+    ) -> Result<(), ReceiptDiskError> {
         if calculate_receipt_root(receipts) != header.receipts_root {
             return Err(ReceiptDiskError::RootMismatch);
         }
@@ -215,6 +255,9 @@ impl ReceiptDisk {
         let mut held = self.held.lock();
         if self.contains(&hash) {
             return Ok(());
+        }
+        if room == Room::Refuse && (held.sets + 1 > self.window || held.bytes + len > live) {
+            return Err(ReceiptDiskError::Full);
         }
         let txn = self.env.begin_rw_txn().map_err(db_err)?;
         let index = txn.open_db(Some(INDEX)).map_err(db_err)?;
@@ -488,5 +531,22 @@ mod tests {
             "the file is {} bytes, past the {slice}-byte slice",
             s.file_bytes()
         );
+    }
+
+    #[test]
+    fn put_if_room_refuses_instead_of_evicting() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ReceiptDisk::open_bounded(dir.path(), 1 << 30, 2).unwrap();
+        put_set(&s, 5);
+        put_set(&s, 6);
+        let set = set();
+        let err = s.put_if_room(&header(4, &set), key(4), &set).unwrap_err();
+        assert_eq!(err, ReceiptDiskError::Full);
+        assert!(
+            s.contains(&key(5)) && s.contains(&key(6)),
+            "an older set was evicted to make room"
+        );
+        assert_eq!(s.sets(), 2);
+        assert!(!s.has_room());
     }
 }
