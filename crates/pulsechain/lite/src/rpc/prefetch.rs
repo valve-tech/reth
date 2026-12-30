@@ -24,9 +24,9 @@ pub(crate) const CLIENT_WAIT: Duration = Duration::from_secs(2);
 /// [`FETCH_RETRY_MAX`].
 const FETCH_RETRY_FIRST: Duration = Duration::from_secs(5);
 const FETCH_RETRY_MAX: Duration = Duration::from_secs(300);
-/// Refused blocks remembered at once. Past it the oldest memory is dropped, so the memory stays
-/// small on a long run.
-const MAX_REFUSED: usize = 64;
+/// Refused blocks remembered at once: one per held block, so a refusal is never dropped while its
+/// block can still be a candidate. Past it the oldest memory is dropped.
+const MAX_REFUSED: usize = crate::receipt_disk::WINDOW_SETS;
 
 /// The store's bytes, sets and head when a scan last found nothing to fill.
 type FillState = (Option<B256>, u64, usize);
@@ -127,6 +127,7 @@ impl Api {
             {
                 continue;
             }
+            self.metrics.receipt_fill_scans.increment(1);
             match self.next_fill_block(&disk, &refused) {
                 None => idle = Some((state, refused.earliest_retry())),
                 Some(block) => {
@@ -234,5 +235,24 @@ impl Api {
     fn refuse_receipt_prefetch(&self, reason: &str) {
         tracing::debug!(reason, "receipt store fetch got no set");
         self.metrics.receipt_prefetch_failures.increment(1);
+    }
+}
+
+#[cfg(test)]
+mod refused_tests {
+    use super::*;
+
+    /// Every held block can be refused at once and none is forgotten, so a refused block is never
+    /// fetched again before its retry while it stays a candidate.
+    #[test]
+    fn a_full_window_of_refusals_is_remembered() {
+        let mut refused = Refused::default();
+        let hashes: Vec<B256> = (0..crate::receipt_disk::WINDOW_SETS as u64)
+            .map(|i| B256::from(U256::from(i)))
+            .collect();
+        for hash in &hashes {
+            refused.set(*hash, Refusal::Size { len: 1 });
+        }
+        assert!(hashes.iter().all(|hash| refused.get(hash).is_some()));
     }
 }

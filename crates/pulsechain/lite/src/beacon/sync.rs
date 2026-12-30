@@ -1820,7 +1820,13 @@ mod tests {
         };
         let mut r = Rig::start(Setup { metrics: Some(metrics), ..Default::default() }).await;
         r.wait_head(&r.signed.anchor().clone()).await;
-        // The `updates` answer that brought the next committee had every member.
+        // The head is the finalized anchor, which is published before any update is accepted, so
+        // wait for the update the gauges report. The `updates` answer that brought the next
+        // committee had every member.
+        r.wait("the accepted update's participation", || {
+            prometheus.render().lines().any(|l| l == format!("lite_sync_participation {SIZE}"))
+        })
+        .await;
         assert_eq!(value("lite_sync_participation"), SIZE as f64);
         assert_eq!(value("lite_sync_too_few_signers_total"), 0.0);
 

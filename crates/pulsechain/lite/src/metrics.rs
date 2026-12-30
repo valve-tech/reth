@@ -162,6 +162,8 @@ pub struct LiteMetrics {
     pub receipt_fill_full: Gauge,
     /// `lite_receipt_fill_refused`
     pub receipt_fill_refused: Gauge,
+    /// `lite_receipt_fill_scans_total`
+    pub receipt_fill_scans: Counter,
     /// `lite_receipt_hits_total`
     pub receipt_hits: Counter,
     /// `lite_receipt_prefetch_failures_total`
@@ -236,6 +238,10 @@ impl LiteMetrics {
         describe_counter!(
             "lite_receipt_fill_stored_total",
             "Receipt sets the fill stored from held blocks the head prefetch did not reach"
+        );
+        describe_counter!(
+            "lite_receipt_fill_scans_total",
+            "Scans of the held window for a block the fill can store"
         );
         describe_gauge!(
             "lite_receipt_fill_refused",
@@ -315,6 +321,7 @@ impl LiteMetrics {
             receipt_fill_stored: counter!("lite_receipt_fill_stored_total"),
             receipt_fill_full: gauge!("lite_receipt_fill_full"),
             receipt_fill_refused: gauge!("lite_receipt_fill_refused"),
+            receipt_fill_scans: counter!("lite_receipt_fill_scans_total"),
             receipt_hits: counter!("lite_receipt_hits_total"),
             receipt_prefetch_failures: counter!("lite_receipt_prefetch_failures_total"),
             disk_limit_bytes: gauge!("lite_disk_limit_bytes"),
@@ -362,6 +369,7 @@ impl LiteMetrics {
         m.receipt_hits.increment(0);
         m.receipt_prefetch_failures.increment(0);
         m.receipt_fill_stored.increment(0);
+        m.receipt_fill_scans.increment(0);
         m.receipt_fill_full.set(0.0);
         m.sync_too_few_signers.increment(0);
         m.checkpoint_refresh.increment(0);
@@ -465,6 +473,7 @@ mod tests {
             "lite_receipt_file_bytes 0",
             "lite_receipt_fill_full 0",
             "lite_receipt_fill_refused 0",
+            "lite_receipt_fill_scans_total 0",
             "lite_receipt_fill_stored_total 0",
             "lite_receipt_hits_total 0",
             "lite_receipt_prefetch_failures_total 0",

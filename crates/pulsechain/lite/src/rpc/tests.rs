@@ -7292,4 +7292,32 @@ mod prefetch_tests {
         );
         assert!(!disk.contains(&big_block.hash));
     }
+
+    #[tokio::test]
+    async fn an_idle_store_is_not_scanned_again_until_something_changes() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let prometheus = recorder.handle();
+        let mut r = rig(OnMiss::Fetch, true);
+        r.metrics = metrics::with_local_recorder(&recorder, LiteMetrics::new);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        let set = two_receipts();
+        let (head, _) = head_with(&r, &set);
+        disk.put(&head.header, head.hash, &set).unwrap();
+        // The rig's own block with transactions has no stored set, and the peer's answer fails its
+        // receipts root, so the fill tries it once, is refused, and then waits out its retry.
+        // Nothing else changes.
+        let peer = Scripted::new(vec![set.clone()], None);
+        let api = api_on_disk(&r, peer.clone(), disk.clone());
+        let prefetch = tokio::spawn(api.clone().prefetch_loop());
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stop(prefetch).await;
+        let render = prometheus.render();
+        let scans: f64 = render
+            .lines()
+            .find_map(|l| l.strip_prefix("lite_receipt_fill_scans_total ")?.parse().ok())
+            .unwrap_or(f64::NAN);
+        // Twenty polls in two seconds: an idle store scanned on each would count about twenty.
+        assert!(scans <= 4.0, "the window was scanned {scans} times in 2 s with nothing to change");
+    }
 }
