@@ -7219,12 +7219,12 @@ mod prefetch_tests {
     async fn a_set_too_large_for_the_store_is_fetched_once_and_older_blocks_still_fill() {
         let r = rig(OnMiss::Fetch, true);
         let dir = tempfile::tempdir().unwrap();
-        // A 4 MiB slice keeps 2 MiB of sets live: the 3000-receipt set is over that alone.
-        let disk = Arc::new(ReceiptDisk::open(dir.path(), 4 << 20).unwrap());
+        // A 128 KiB slice keeps 64 KiB of sets live: the 100-receipt set (about 100 KiB) is over
+        // that alone. Small, so the receipt-root hashing of a debug build stays quick on CI.
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 128 << 10).unwrap());
         let small = two_receipts();
         let old = head_with(&r, &small).0;
-        let big: Vec<WireReceipt> =
-            (0..3_000u64).map(|i| bulky_receipt(21_000 * (i + 1))).collect();
+        let big: Vec<WireReceipt> = (0..100u64).map(|i| bulky_receipt(21_000 * (i + 1))).collect();
         let (newest, _) = head_with(&r, &big);
         let peer = Scripted::new(vec![small.clone(), big.clone()], None);
         let api = api_on_disk(&r, peer.clone(), disk.clone());
