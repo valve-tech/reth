@@ -530,14 +530,15 @@ mod tests {
     #[test]
     fn the_file_stays_within_its_slice_under_churn() {
         let dir = tempfile::tempdir().unwrap();
-        let slice = 8u64 << 20;
+        let slice = 4u64 << 20;
         let s = ReceiptDisk::open(dir.path(), slice).unwrap();
-        // About three times the slice goes through the store. One set serves every put, so its
-        // root is computed once; each put still verifies it.
+        // About 2.5 times the slice goes through the store, so the file must reuse pages. One set
+        // serves every put, so its root is computed once; each put still verifies it, which in a
+        // debug build on the CI runner is most of the test's time.
         let set: Vec<WireReceipt> =
             (0..1_000u64).map(|i| heavy_receipt(21_000 * (i + 1))).collect();
         let root = calculate_receipt_root(&set);
-        for n in 1..=100u64 {
+        for n in 1..=40u64 {
             let header = Header { number: n, receipts_root: root, ..Default::default() };
             s.put(&header, key(n), &set).unwrap();
         }
