@@ -403,9 +403,9 @@ and it never falls back from sync-committee mode to quorum mode.
   for that.
 * **The checkpoint ages out.** A `--checkpoint` or a saved store older than 30 days is refused. A
   pin older than 30 days is replaced at start by the anchor's root, only when a second source
-  confirms it (see above); otherwise the start is refused. The 369 pin is at slot 11461280, read on
-  2026-12-27. Without a fresh pin, a new sync-committee node depends on that confirmation after
-  about 2027-01-26, so each release still needs a fresh pin.
+  confirms it (see above); otherwise the start is refused. The 369 pin is at slot 11486912, read on
+  2026-12-30. Without a fresh pin, a new sync-committee node depends on that confirmation after
+  about 2027-01-29, so each release still needs a fresh pin.
 * **Chain 943 has no pin.** Sync-committee mode there bootstraps from the anchor's root unless
   you give `--checkpoint`.
 * **Light-client data is scarce.** Sync-committee mode needs lighthouse-pulse with

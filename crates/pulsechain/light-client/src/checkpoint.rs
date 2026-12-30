@@ -159,21 +159,21 @@ mod tests {
         // The 369 pin's execution block, as a public RPC gives it.
         let pin = pulsechain_network(369).unwrap().checkpoint;
         let execution = shipped_bootstrap(pin.unwrap().root, Preset::PULSECHAIN).unwrap().header;
-        assert_eq!(execution.execution.block_number, 28_416_200);
+        assert_eq!(execution.execution.block_number, 28_440_971);
         assert_eq!(
             execution.execution.block_hash,
             alloy_primitives::b256!(
-                "0xabcb85e2813b5fcb2478a2a1d7f844e1c6a540bd1efd590fe6156d8082959941"
+                "0x31124b4de9a5c375951bdbf1df56e561605e26b3ff4aded70b94a898dc40ba27"
             )
         );
         // The mainnet pin's execution block, as a public RPC gives it.
         let pin = beacon_network(1).unwrap().checkpoint.unwrap();
         let execution = shipped_bootstrap(pin.root, Preset::MAINNET).unwrap().header.execution;
-        assert_eq!(execution.block_number, 26_723_625);
+        assert_eq!(execution.block_number, 26_744_789);
         assert_eq!(
             execution.block_hash,
             alloy_primitives::b256!(
-                "0x4740d8793e3fa97c3eb52512b5bbf9cfd7f3bad22d5e0e2f4d6eb9320ca25131"
+                "0x493c6c913637204101b0db36005b4dd76fa4dfbeef82504a56178277dac196b7"
             )
         );
         assert!(shipped_bootstrap(B256::repeat_byte(7), Preset::PULSECHAIN).is_none());

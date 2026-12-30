@@ -163,20 +163,20 @@ pub const PULSECHAIN_NETWORKS: [PulsechainNetwork; 2] = [
                 },
             ],
         },
-        // Read from `https://checkpoint.pulsechain.com` on 2026-12-27 with
-        // `lite/scripts/checkpoint-root.sh`: the finalized root (epoch 358165), its block, and
-        // the SSZ of `/eth/v2/debug/beacon/states/finalized` (slot 11461280). Checkpointz does
+        // Read from `https://checkpoint.pulsechain.com` on 2026-12-30 with
+        // `lite/scripts/checkpoint-root.sh`: the finalized root (epoch 358966), its block, and
+        // the SSZ of `/eth/v2/debug/beacon/states/finalized` (slot 11486912). Checkpointz does
         // not serve `headers`, so the script hashed the root again from the header, with the
         // body root from the state's `latest_block_header`. That state hashes to the block's
         // state root, and `light-client/checkpoints/369.json` is the bootstrap built from it
-        // (execution block 28416200, whose hash `https://rpc.pulsechain.com` gives too). A
+        // (execution block 28440971, whose hash `https://rpc.pulsechain.com` gives too). A
         // second, independent beacon node, `https://pulsechain-beacon-api.publicnode.com`,
         // answers `headers/{root}` with `finalized: true`, `canonical: true` and the same header
         // fields.
         checkpoint: Some(BeaconCheckpoint {
-            root: b256!("0x66725bb054494d8c4bdc351d6c789cd6575aa3587de1def2191ce1d54121790a"),
-            slot: 11_461_280,
-            taken: "2026-12-27",
+            root: b256!("0x054fff976ae453ac97cc9a93454a9639f12f4a97d50e966e4e83e17a9e886c45"),
+            slot: 11_486_912,
+            taken: "2026-12-30",
         }),
     },
     PulsechainNetwork {
@@ -305,14 +305,14 @@ pub const ETHEREUM_NETWORKS: [BeaconNetwork; 2] = [
         },
         // Made by `checkpoint-root.sh -o light-client/checkpoints/1.json
         // https://mainnet.checkpoint.sigp.io https://ethereum-beacon-api.publicnode.com` on
-        // 2026-12-27: Sigma Prime's Checkpointz gave the finalized root, and publicnode called it
+        // 2026-12-30: Sigma Prime's Checkpointz gave the finalized root, and publicnode called it
         // finalized and canonical with the same header and served the bootstrap, whose header
         // hashes to the root. A public RPC, `https://ethereum-rpc.publicnode.com`, gives its
-        // execution block hash (block 26723625).
+        // execution block hash (block 26744789).
         checkpoint: Some(BeaconCheckpoint {
-            root: b256!("0x16e00c8b048c1abe8dc22a4bd3dc58ac7fee12e2963561fef558858f8c2f484a"),
-            slot: 15_964_512,
-            taken: "2026-12-27",
+            root: b256!("0x57f2a5f6a4dee57ab420c430b9c4c69d86584837fefe932dba1285d8105c87ec"),
+            slot: 15_985_824,
+            taken: "2026-12-30",
         }),
     },
     BeaconNetwork {
