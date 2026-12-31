@@ -2581,6 +2581,10 @@ mod tests {
         .await;
         assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
 
+        // The attacker's source stops serving its fork before the adoption. Its update is valid
+        // under the committee it holds, so a re-served copy after the adoption is taken as any
+        // signed update would be; the test checks that the fork is gone when the adoption lands.
+        r.send(0, &r.signed.update(&b3, UpdateKind::Finality), UpdateKind::Finality);
         anchor_finalized(&r, b1.root());
         serve_bootstrap(&r, &b1);
         r.wait("serving", || r.chain.refusal().is_none()).await;
