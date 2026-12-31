@@ -4159,8 +4159,7 @@ async fn fee_history_over_old_blocks_leaves_the_tip_window_cached() {
     let window = tip::window(&r.chain, &head, tip::Rules::Erigon);
     assert_eq!(window.len(), 20);
 
-    // three fee histories of 32 blocks each, all below the window: 96 blocks, more than the
-    // window cache holds
+    // three fee histories of 32 blocks each, all below the window: 96 blocks, all kept
     for newest in [head.header.number - 20, head.header.number - 52, head.header.number - 84] {
         let v = call(&api, "eth_feeHistory", json!(["0x20", hex_u64(newest), [50]])).await;
         assert_eq!(result(&v)["reward"].as_array().unwrap().len(), 32, "{v}");
@@ -4168,7 +4167,7 @@ async fn fee_history_over_old_blocks_leaves_the_tip_window_cached() {
     assert_eq!(recovered(), 40 + 96 * 2, "each old block's senders are recovered once");
     assert!(window.iter().all(|b| api.tips.in_window(&b.hash)), "the window stays cached");
     let (in_window, others) = api.tips.cached_blocks();
-    assert_eq!((in_window, others), (20, tip::OTHER_BLOCKS));
+    assert_eq!((in_window, others), (20, 96));
 
     // a new head recovers its own two senders only
     let txs = vec![tipped(1_000, 2_000 * GWEI_TIP, ALICE), tipped(1_001, 2_000 * GWEI_TIP, ALICE)];
@@ -4182,6 +4181,62 @@ async fn fee_history_over_old_blocks_leaves_the_tip_window_cached() {
     let v = call(&api, "eth_feeHistory", json!(["0x10", "latest", [50]])).await;
     assert_eq!(result(&v)["reward"].as_array().unwrap().len(), 16, "{v}");
     assert_eq!(recovered(), 40 + 96 * 2 + 2);
+}
+
+/// A 369 chain of `n` blocks, two transactions each, whose receipt sets are on disk: a reward
+/// history over them reads no peer. The directory is returned so it outlives the store.
+fn tipped_chain_on_disk(n: u64) -> (Rig, Arc<Api>, tempfile::TempDir) {
+    let r = rig(OnMiss::Fetch, true);
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(crate::receipt_disk::ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+    for i in 0..n {
+        let txs = vec![
+            tipped(2 * i, 2_000 * GWEI_TIP, ALICE),
+            tipped(2 * i + 1, 3_000 * GWEI_TIP, ALICE),
+        ];
+        let set = vec![receipt_of(21_000, vec![]), receipt_of(42_000, vec![])];
+        let root = alloy_consensus::proofs::calculate_receipt_root(&set);
+        let b = push_head_with(&r, txs, |h| {
+            h.gas_used = 42_000;
+            h.receipts_root = root;
+        });
+        disk.put(&b.header, b.hash, &set).unwrap();
+    }
+    let cfg = LiteConfig { chain_id: 369, ..LiteConfig::default() };
+    let parts = ApiParts {
+        cfg,
+        chain: r.chain.clone(),
+        store: r.honest.store.clone(),
+        fetcher: r.honest.clone(),
+        receipts: Arc::new(Receipts(vec![])),
+        metrics: r.metrics.clone(),
+        hot: Arc::new(HotSet::new(0)),
+        net: Arc::new(NoPeers),
+        trust_label: String::new(),
+    };
+    let api = Api::new_with_receipt_disk(parts, disk).unwrap();
+    (r, api, dir)
+}
+
+/// A repeated reward history over the whole header window recovers no sender the second time,
+/// and a count past the window is truncated to it, recovering nothing more.
+#[tokio::test]
+async fn a_repeated_window_reward_history_recovers_no_sender_twice() {
+    let (_rig, api, _dir) = tipped_chain_on_disk(MAX_REWARD_BLOCKS + 20);
+    let recovered = || api.tips.recovered.load(std::sync::atomic::Ordering::Relaxed);
+    tip_369(&api).await;
+    let window_recovered = recovered();
+    let window = json!(["0x200", "latest", [50]]);
+    let first = call(&api, "eth_feeHistory", window.clone()).await;
+    assert_eq!(result(&first)["reward"].as_array().unwrap().len(), 512, "{first}");
+    let after_first = recovered();
+    assert_eq!(after_first - window_recovered, 2 * 492, "each uncached block recovered once");
+    let second = call(&api, "eth_feeHistory", window).await;
+    assert_eq!(result(&second), result(&first));
+    assert_eq!(recovered(), after_first, "a repeat recovers no sender");
+    let beyond = call(&api, "eth_feeHistory", json!(["0x400", "latest", [50]])).await;
+    assert_eq!(result(&beyond)["reward"].as_array().unwrap().len(), 512, "{beyond}");
+    assert_eq!(recovered(), after_first, "a count past the window recovers nothing more");
 }
 
 /// A fee history waiting to recover senders holds no lock of the tip oracle: with every render

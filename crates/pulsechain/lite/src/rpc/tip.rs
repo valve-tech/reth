@@ -50,8 +50,9 @@ const MAX_SAMPLES: usize = 1_000;
 pub(super) const INITIAL_TIP: u128 = 50_000 * GWEI;
 /// The blocks whose samples are kept: the window, and room for a reorganisation.
 pub(super) const CACHED_BLOCKS: usize = 64;
-/// The blocks outside the window whose tips a fee history keeps: one fee history's worth.
-pub(super) const OTHER_BLOCKS: usize = 32;
+/// The blocks outside the window whose tips a fee history keeps: the header window, so a repeat
+/// of a reward history over it recovers no sender. A block holds only its kept tips.
+pub(super) const OTHER_BLOCKS: usize = crate::chain::HEADERS_WINDOW as usize;
 
 /// geth's `IgnorePrice`: tips under 2 wei are ignored.
 const GETH_IGNORE_PRICE: u128 = 2;
