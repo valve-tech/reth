@@ -88,7 +88,7 @@ bench = false
 
 # The root workspace's patches this crate's graph uses: a separate workspace does not inherit them.
 [patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2 = { path = "../../../../vendor/evm2/crates/evm2" }
 
 [patch.crates-io]
 reth-codecs = { git = "https://github.com/paradigmxyz/reth-core", rev = "275ce4cf5befeb9f1e8acd935ff2882d2d25fc61" }

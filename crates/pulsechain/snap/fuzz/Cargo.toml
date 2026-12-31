@@ -42,9 +42,9 @@ bench = false
 
 # The root workspace's patches, so this crate builds the same dependency tree.
 [patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
-evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
-evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2 = { path = "../../../../vendor/evm2/crates/evm2" }
+evm2-inspectors = { path = "../../../../vendor/evm2/crates/inspectors" }
+evm2-jit = { path = "../../../../vendor/evm2/crates/jit" }
 
 [patch.crates-io]
 # Detached transaction tracing, until firehose-tracer 5.8.0 is released.
