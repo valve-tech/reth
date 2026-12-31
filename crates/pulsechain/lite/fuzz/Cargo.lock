@@ -5734,6 +5734,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror",
  "tree_hash",
+ "url",
 ]
 
 [[package]]

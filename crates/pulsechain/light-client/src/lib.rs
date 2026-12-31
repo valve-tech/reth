@@ -13,6 +13,8 @@
 pub mod capella;
 pub mod checkpoint;
 pub mod derive;
+pub mod host;
 pub mod json;
+pub mod refresh;
 pub mod ssz_merkle;
 pub mod sync_committee;

@@ -10570,6 +10570,7 @@ dependencies = [
  "snap",
  "thiserror 2.0.21",
  "tree_hash",
+ "url",
 ]
 
 [[package]]

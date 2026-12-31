@@ -15,9 +15,7 @@ use crate::{
     beacon::{
         BeaconClient, SourceError, BLOCK_TIMEOUT, MAX_ANCHOR_AGE, MAX_SMALL_BODY, SMALL_TIMEOUT,
     },
-    sync_committee::{
-        BeaconBlockHeader, LightClientBootstrap, LightClientStore, LightClientUpdate, Preset,
-    },
+    sync_committee::{LightClientBootstrap, LightClientStore, LightClientUpdate, Preset},
 };
 use alloy_primitives::B256;
 use reth_pulsechain_forks::network::{
@@ -31,6 +29,9 @@ pub use reth_pulsechain_light_client::{
 use reth_pulsechain_light_client::{
     checkpoint::{shipped_bootstrap, stale_days, REFRESH_HINT},
     json::{self, JsonError},
+    refresh::{
+        self, check_fresh_root, decide_confirmation, ConfirmFailure, ConfirmedRoot, HeaderVerdict,
+    },
 };
 use serde::Deserialize;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -667,124 +668,13 @@ fn pin_refused(
     }
 }
 
-/// What a source off the anchor's host says about the anchor's finalized root.
-#[derive(Debug)]
-enum HeaderVerdict {
-    /// The source gives the root's header, marked finalized and canonical.
-    Confirms(BeaconBlockHeader),
-    /// The source does not confirm yet, and neither confirms nor refuses: it does not answer, or
-    /// it has the root's canonical header but not yet finalized (it lags behind the anchor).
-    Silent(String),
-    /// The source answers, but not as the root. The start is refused.
-    Disagrees(String),
-}
-
-/// A source's answer for the root's canonical header that it has not finalized yet.
-const NOT_FINALIZED: &str = "it does not mark the block finalized";
-
 /// Asks `client` for the header of `root` and says what the answer means for the start.
 async fn header_verdict(client: &BeaconClient, root: B256) -> HeaderVerdict {
-    match client.block_header(root).await {
-        Err(error) => {
-            HeaderVerdict::Silent(format!("did not answer {HEADERS_PATH}/{root:#x}: {error}"))
-        }
-        // The right header, canonical, not finalized yet: the source lags, so it is skipped.
-        Ok(answer)
-            if !answer.finalized &&
-                answer.canonical &&
-                answer.root == root &&
-                answer.header.hash_tree_root() == root =>
-        {
-            HeaderVerdict::Silent(NOT_FINALIZED.to_owned())
-        }
-        Ok(answer) => match header_fault(&answer, root) {
-            Some(reason) => HeaderVerdict::Disagrees(reason.to_owned()),
-            None => HeaderVerdict::Confirms(answer.header),
-        },
-    }
-}
-
-/// Why `answer` does not confirm `root`: it must be finalized and canonical, and its header must
-/// hash to `root`. `None` when it does.
-fn header_fault(answer: &json::HeaderAnswer, root: B256) -> Option<&'static str> {
-    if !answer.finalized {
-        return Some(NOT_FINALIZED);
-    }
-    if !answer.canonical {
-        return Some("it does not mark the block canonical");
-    }
-    if answer.root != root || answer.header.hash_tree_root() != root {
-        return Some("it gives a different header for the root");
-    }
-    None
-}
-
-/// An anchor root that the anchor and the sources off its host agree on.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ConfirmedRoot {
-    /// The anchor's finalized block root.
-    pub root: B256,
-    /// The root's header, as a confirming source gives it.
-    pub header: BeaconBlockHeader,
-    /// The indices of the sources that confirmed the root, in the order of the beacon URLs.
-    pub confirming: Vec<usize>,
-}
-
-/// Why the sources off the anchor's host did not confirm a root. A disagreement is definitive: the
-/// root is refused for good, while the anchor gives it. A source that is silent or lags is not:
-/// it may answer on the next pass.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ConfirmFailure {
-    /// A source answers with something other than the root: the root is refused.
-    Disagrees(String),
-    /// No source confirmed, and none disagrees: silent or lagging sources, or none off the host.
-    Unconfirmed(String),
-}
-
-impl ConfirmFailure {
-    /// The reason, for the log and the refusal.
-    pub(crate) fn into_reason(self) -> String {
-        match self {
-            Self::Disagrees(reason) | Self::Unconfirmed(reason) => reason,
-        }
-    }
-}
-
-/// Decides what the sources off the anchor's host say about `root`. A source that answers with
-/// anything but the root's header disagrees. A silent source, or one that lags, is skipped. At
-/// least one source must confirm. `same_host` names the sources on the anchor's host, which are
-/// not independent, for the reason.
-fn decide_confirmation(
-    root: B256,
-    verdicts: Vec<(usize, String, HeaderVerdict)>,
-    same_host: Vec<String>,
-) -> Result<ConfirmedRoot, ConfirmFailure> {
-    let (mut confirmed, mut silent, mut disagrees) = (Vec::new(), Vec::new(), Vec::new());
-    for (idx, host, verdict) in verdicts {
-        match verdict {
-            HeaderVerdict::Confirms(header) => confirmed.push((idx, header)),
-            HeaderVerdict::Silent(reason) => silent.push(format!("{host}: {reason}")),
-            HeaderVerdict::Disagrees(reason) => disagrees.push(format!("{host}: {reason}")),
-        }
-    }
-    if !disagrees.is_empty() {
-        return Err(ConfirmFailure::Disagrees(format!(
-            "a source off the anchor's host disagrees about the root {root:#x} ({})",
-            disagrees.join("; ")
-        )));
-    }
-    let Some(&(_, header)) = confirmed.first() else {
-        silent.extend(
-            same_host
-                .into_iter()
-                .map(|host| format!("{host}: on the anchor's host, so not independent")),
-        );
-        let sources = if silent.is_empty() { "no source".to_owned() } else { silent.join("; ") };
-        return Err(ConfirmFailure::Unconfirmed(format!(
-            "no source off the anchor's host confirmed the root {root:#x} ({sources})"
-        )));
-    };
-    Ok(ConfirmedRoot { root, header, confirming: confirmed.iter().map(|&(idx, _)| idx).collect() })
+    let fetched = client
+        .block_header(root)
+        .await
+        .map_err(|error| format!("did not answer {HEADERS_PATH}/{root:#x}: {error}"));
+    refresh::header_verdict(fetched, root)
 }
 
 /// Asks each of `matched` that is off the anchor's host for the header of `root`, and decides
@@ -834,42 +724,6 @@ pub fn chain_has_pin(pins: &PulsechainBeacon) -> bool {
     networks.into_iter().any(|(beacon, checkpoint)| {
         checkpoint.is_some() && beacon.genesis_validators_root == pins.genesis_validators_root
     })
-}
-
-/// Whether a fresh root at `slot` may start or replace a store. It must be newer than
-/// `floor_slot`, inside the chain's age limit, and under `max_anchor_age` old: a store seeds only
-/// from a bootstrap block that recent, so an older root would be replaced at once. A start passes
-/// [`MAX_ANCHOR_AGE`]; a re-bootstrap passes the follower's configured anchor age.
-pub(crate) fn check_fresh_root(
-    slot: u64,
-    floor_slot: u64,
-    pins: &PulsechainBeacon,
-    now: SystemTime,
-    max_anchor_age: Duration,
-) -> Result<(), String> {
-    if slot <= floor_slot {
-        return Err(format!(
-            "the anchor's finalized root is at slot {slot}, not newer than the pin's slot {floor_slot}"
-        ));
-    }
-    if let Some(days) = stale_days(slot, pins, now) {
-        return Err(format!(
-            "the anchor's finalized root is at slot {slot}, {days} days old, more than the limit"
-        ));
-    }
-    let now_secs = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    let slot_secs = pins.genesis_time.saturating_add(slot.saturating_mul(pins.seconds_per_slot));
-    let age_secs = now_secs.saturating_sub(slot_secs);
-    let max_secs = max_anchor_age.as_secs();
-    if age_secs > max_secs {
-        return Err(format!(
-            "the anchor's finalized root is at slot {slot}, {} minutes old: it must be under {} \
-             minutes old to seed a store",
-            age_secs / 60,
-            max_secs / 60
-        ));
-    }
-    Ok(())
 }
 
 /// Replaces a stale pin with the anchor's finalized root, when sources off the anchor's host
@@ -1383,21 +1237,22 @@ pub(crate) mod tests {
     }
 
     /// `source` under another host name. Loopback names and addresses are one host, so the
-    /// anchor's `127.0.0.1` and every `localhost` are the same host. `0.0.0.0` is not loopback, and
-    /// it reaches the loopback fake, so it is a host of its own for an independent source.
+    /// anchor's `127.0.0.1` and every `localhost` are the same host. A test gives a source another name with
+    /// [`BeaconClient::resolving`], which connects it to the loopback fake: it is then a host of its own.
     fn on_host(source: &Fake, host: &str) -> BeaconClient {
         let mut url = source.beacon_url();
+        let addr = url.socket_addrs(|| None).unwrap()[0];
         url.set_host(Some(host)).unwrap();
-        BeaconClient::new(url)
+        BeaconClient::resolving(url, addr)
     }
 
     /// `source` as an independent beacon source, off the anchor's host.
     fn on_other_host(source: &Fake) -> BeaconClient {
-        on_host(source, "0.0.0.0")
+        on_host(source, "beacon.example")
     }
 
     /// The host label of [`on_other_host`].
-    const OTHER_HOST: &str = "http://0.0.0.0";
+    const OTHER_HOST: &str = "http://beacon.example";
 
     /// A fresh root's age in the tests: a root under [`MAX_ANCHOR_AGE`] old, which seeds.
     const FRESH_SECS: u64 = 600;
@@ -1792,7 +1647,7 @@ pub(crate) mod tests {
         mismatched.answer(GENESIS_PATH, "200 OK", genesis.to_string());
         let clients = [
             on_other_host(&confirms),
-            on_host(&silent, "0.0.0.0"),
+            on_host(&silent, "silent.example"),
             on_host(&mismatched, "localhost"),
         ];
         let started = start_from_pin(&clients, &anchor, stale_pin(), FRESH_SECS).await.unwrap();

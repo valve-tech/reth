@@ -1494,8 +1494,8 @@ mod tests {
         metrics: Option<LiteMetrics>,
         /// The weak-subjectivity estimate, in place of the chain's.
         ws_estimate: Option<Duration>,
-        /// Whether the sources are reached as `0.0.0.0`: off the anchor's host (`127.0.0.1`), so
-        /// their answers can confirm a root on a pinned chain.
+        /// Whether the sources are reached under names of their own, off the anchor's host
+        /// (`127.0.0.1`), so their answers can confirm a root on a pinned chain.
         off_host_sources: bool,
     }
 
@@ -1587,7 +1587,11 @@ mod tests {
                     .map(|fake| {
                         let mut url = fake.beacon_url();
                         if off_host {
-                            url.set_host(Some("0.0.0.0")).unwrap();
+                            // A name of its own, so the source is off the anchor's host.
+                            let addr = url.socket_addrs(|| None).unwrap()[0];
+                            let name = format!("beacon.{}.example", addr.port());
+                            crate::beacon::test_hosts::register(&name, addr);
+                            url.set_host(Some(&name)).unwrap();
                         }
                         url
                     })

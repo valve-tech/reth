@@ -46,7 +46,6 @@ use reth_pulsechain_forks::network::{beacon_network, PulsechainBeacon};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    net::IpAddr,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -66,7 +65,7 @@ mod sync;
 pub const MAX_ANCESTORS: usize = 512;
 /// The oldest finalized anchor accepted at start. Finality runs about two epochs (some 11
 /// minutes) behind the head; an anchor much older is stale, replayed or from another chain.
-pub const MAX_ANCHOR_AGE: Duration = Duration::from_secs(60 * 60);
+pub use reth_pulsechain_light_client::refresh::MAX_ANCHOR_AGE;
 /// The shortest gap between two anchor checks woken by finality events.
 pub const MIN_ANCHOR_GAP: Duration = Duration::from_secs(30);
 /// Anchor checks after a finality event until finality moves: at [`MIN_ANCHOR_GAP`] apart they
@@ -253,53 +252,58 @@ pub fn host_label(url: &Url) -> String {
     format!("{}://{host}", url.scheme())
 }
 
-/// The host of `url` spelled one way, for telling sources apart and for the config's duplicate
-/// check: lower case, with one trailing dot dropped. Every loopback name (`localhost` and names
-/// under it, RFC 6761) and every loopback address (IPv4 `127.0.0.0/8`, IPv6 `::1`, and an
-/// IPv4-mapped IPv6 address of those) is `localhost`. An IPv6 address is canonical, so an
-/// IPv4-mapped one is its IPv4 address. `None` when the URL has no host.
-pub fn folded_host(url: &Url) -> Option<String> {
-    let ip = match url.host()? {
-        url::Host::Domain(d) => {
-            let d = d.strip_suffix('.').unwrap_or(d).to_ascii_lowercase();
-            let loopback = d == "localhost" || d.ends_with(".localhost");
-            return Some(if loopback { "localhost".to_owned() } else { d });
-        }
-        url::Host::Ipv4(ip) => IpAddr::V4(ip),
-        url::Host::Ipv6(ip) => IpAddr::V6(ip).to_canonical(),
-    };
-    Some(if ip.is_loopback() { "localhost".to_owned() } else { ip.to_string() })
-}
+pub use reth_pulsechain_light_client::host::{folded_host, host_key};
 
-/// The host key of `url`, which decides whether two sources are one host: [`folded_host`], and for
-/// a name the last two labels with a `*` in front (`*.sigp.io`), as [`host_label`] shows. Two
-/// names under one provider's domain are one host; two addresses are one host only when equal.
-pub fn host_key(url: &Url) -> String {
-    let Some(host) = folded_host(url) else { return "unknown".to_owned() };
-    let is_name = matches!(url.host(), Some(url::Host::Domain(_))) && host != "localhost";
-    if !is_name {
-        return host;
+/// Host names that tests give to fake sources, so that a client built from a URL alone (as the
+/// follower builds its clients) reaches the fake. Each name is registered once, before the URL
+/// is used, and a name is unique to one fake.
+#[cfg(test)]
+pub(crate) mod test_hosts {
+    use std::{net::SocketAddr, sync::Mutex};
+
+    static HOSTS: Mutex<Vec<(String, SocketAddr)>> = Mutex::new(Vec::new());
+
+    /// Makes `name` resolve to `addr` for every client built after this call.
+    pub(crate) fn register(name: &str, addr: SocketAddr) {
+        HOSTS.lock().unwrap().push((name.to_owned(), addr));
     }
-    match host.rmatch_indices('.').nth(1) {
-        Some((i, _)) => format!("*{}", &host[i..]),
-        None => host,
+
+    /// The address that `name` was registered for, if any.
+    pub(crate) fn lookup(name: &str) -> Option<SocketAddr> {
+        HOSTS.lock().unwrap().iter().rev().find(|(host, _)| host == name).map(|(_, addr)| *addr)
     }
 }
 
 impl BeaconClient {
     /// A client for `base`.
     pub fn new(base: Url) -> Self {
+        Self::build(base, None)
+    }
+
+    /// A client for `base` that connects to `addr` whatever the host name. A test gives its fake
+    /// sources other host names this way, so that they are independent of the anchor's host.
+    #[cfg(test)]
+    pub(crate) fn resolving(base: Url, addr: std::net::SocketAddr) -> Self {
+        Self::build(base, Some(addr))
+    }
+
+    fn build(base: Url, resolve: Option<std::net::SocketAddr>) -> Self {
+        // A test that registered the host name gets its fake's address, as `resolving` gives.
+        #[cfg(test)]
+        let resolve = resolve.or_else(|| base.host_str().and_then(test_hosts::lookup));
         // Redirects are not followed: one could move a request to another host or to plain http.
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .read_timeout(READ_IDLE)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
-        let stream = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none());
+        let mut stream = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
+            .redirect(reqwest::redirect::Policy::none());
+        if let (Some(addr), Some(name)) = (resolve, base.host_str()) {
+            http = http.resolve(name, addr);
+            stream = stream.resolve(name, addr);
+        }
+        let http = http.build().unwrap_or_default();
+        let stream = stream.build().unwrap_or_default();
         let host = host_label(&base);
         Self { http, stream, base, host }
     }
@@ -860,24 +864,7 @@ impl<'de> serde::de::Visitor<'de> for &'static Shape {
     }
 }
 
-/// Whether a beacon answer says the source has not validated the execution payload. A source
-/// that does not send the flag is taken as validating. Any flag [`flag`] cannot read is `None`:
-/// the answer is malformed.
-pub(crate) fn optimistic(v: &Value) -> Option<bool> {
-    flag(v, "execution_optimistic", false)
-}
-
-/// The bool flag `key` of a beacon answer, or `absent` when the answer does not send it. The flag
-/// may be a bool or the string `"true"` or `"false"`, as checkpoint.pulsechain.com has sent
-/// `execution_optimistic`. Any other value is `None`.
-pub(crate) fn flag(v: &Value, key: &str, absent: bool) -> Option<bool> {
-    match v.get(key) {
-        None => Some(absent),
-        Some(Value::Bool(b)) => Some(*b),
-        Some(Value::String(s)) => s.parse().ok(),
-        Some(_) => None,
-    }
-}
+pub(crate) use reth_pulsechain_light_client::json::{execution_optimistic as optimistic, flag};
 
 fn root_at(v: &Value, path: &[&str]) -> Result<B256, SourceError> {
     let mut cur = v;
@@ -9080,7 +9067,7 @@ mod host_key_tests {
         assert_eq!(key("http://mainnet.checkpoint.sigp.io"), "*.sigp.io");
         assert_eq!(key("https://Mainnet.Checkpoint.SIGP.io./eth/v1"), "*.sigp.io");
         assert_eq!(key("https://ethereum.sigp.io"), key("https://mainnet.checkpoint.sigp.io"));
-        assert_eq!(key("https://sigp.io"), "sigp.io");
+        assert_eq!(key("https://sigp.io"), "*.sigp.io");
     }
 
     /// `localhost` and every loopback address are one host, as the config's duplicate check says.

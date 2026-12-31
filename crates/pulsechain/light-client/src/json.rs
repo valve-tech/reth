@@ -757,6 +757,25 @@ pub(crate) fn empty_committee(preset: Preset) -> SyncCommittee {
     SyncCommittee::from_ssz_bytes(&zeros, preset).expect("the length is the preset's")
 }
 
+/// The bool flag `key` of a beacon answer: a JSON bool, or the string `"true"` or `"false"`, as
+/// checkpoint.pulsechain.com sends `execution_optimistic`. `absent` when the answer does not send
+/// the key. Any other value is `None`.
+pub fn flag(answer: &serde_json::Value, key: &str, absent: bool) -> Option<bool> {
+    match answer.get(key) {
+        None => Some(absent),
+        Some(serde_json::Value::Bool(b)) => Some(*b),
+        Some(serde_json::Value::String(s)) => s.parse().ok(),
+        Some(_) => None,
+    }
+}
+
+/// Whether a beacon answer says the source has not validated the execution payload. An answer
+/// that does not send the flag is taken as validating. `None` when the flag cannot be read: the
+/// answer is malformed.
+pub fn execution_optimistic(answer: &serde_json::Value) -> Option<bool> {
+    flag(answer, "execution_optimistic", false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{test_utils::*, *};
@@ -923,5 +942,36 @@ mod tests {
             update_json(&updates[0].0, BeaconFork::Phase0, UpdateKind::Full),
             Err(JsonError::UnsupportedFork)
         );
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::{execution_optimistic, flag};
+    use serde_json::json;
+
+    #[test]
+    fn the_optimistic_flag_is_read_as_a_bool_or_a_string() {
+        assert_eq!(execution_optimistic(&json!({"execution_optimistic": true})), Some(true));
+        assert_eq!(execution_optimistic(&json!({"execution_optimistic": false})), Some(false));
+        assert_eq!(execution_optimistic(&json!({"execution_optimistic": "true"})), Some(true));
+        assert_eq!(execution_optimistic(&json!({"execution_optimistic": "false"})), Some(false));
+    }
+
+    #[test]
+    fn a_missing_optimistic_flag_is_not_optimistic() {
+        assert_eq!(execution_optimistic(&json!({"finalized": true})), Some(false));
+    }
+
+    #[test]
+    fn an_unreadable_optimistic_flag_is_none() {
+        assert_eq!(execution_optimistic(&json!({"execution_optimistic": "maybe"})), None);
+        assert_eq!(execution_optimistic(&json!({"execution_optimistic": 1})), None);
+    }
+
+    #[test]
+    fn a_missing_flag_takes_the_value_it_is_given() {
+        assert_eq!(flag(&json!({}), "finalized", true), Some(true));
+        assert_eq!(flag(&json!({}), "finalized", false), Some(false));
     }
 }
