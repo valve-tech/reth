@@ -3954,7 +3954,11 @@ mod tests {
         // The hostile source (asked first) serves a forged block under the real root.
         let mut forged = retimed(&real, 1, 0);
         forged.root = real.root;
+        // The honest block comes only after the forged one is charged. A source after the pick
+        // is not asked, so an honest block offered first would leave the forging source unasked.
         r.beacons[0].push(&forged);
+        wait_until("the vetoed block's source is charged", || r.follower.source_failures(0) >= 1)
+            .await;
         r.beacons[1].push(&real);
         wait_until("the real head", || r.chain.head().is_some_and(|h| h.hash == real.hash)).await;
         assert!(r.follower.source_failures(0) >= 1, "the vetoed block's source is charged");
