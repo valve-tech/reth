@@ -274,11 +274,14 @@ const LOG_RECEIPT_FETCHES: usize = 8;
 const MAX_LOG_BYTES: usize = 24 << 20;
 /// The most reward percentiles one `eth_feeHistory` takes, as geth.
 const MAX_REWARD_PERCENTILES: usize = 100;
-/// The most blocks one `eth_feeHistory` with reward percentiles covers: the header window, so
-/// every block whose receipts are on disk answers. A block whose receipts are not held counts
-/// against [`MAX_LOG_FETCHES`], as in `eth_getLogs`. As geth truncates a long history, a longer
-/// count answers the newest blocks, from a later `oldestBlock`.
+/// The most blocks one `eth_feeHistory` with reward percentiles covers: the header window. A
+/// reward history past its fetch or disk limit drops its oldest blocks
+/// ([`Api::reward_blocks_within_reads`]), as geth truncates a long history: a longer count answers
+/// the newest blocks, from a later `oldestBlock`.
 const MAX_REWARD_BLOCKS: u64 = crate::chain::HEADERS_WINDOW;
+/// Sender recoveries of fee history rewards that run at once. One pass at a time: a pass holds
+/// no render permit, and a request that waits for it finds the blocks its predecessor recovered.
+const REWARD_RECOVERY_RUNS: usize = 1;
 /// geth's size limit of one transaction (`txMaxSize`).
 const MAX_TX_BYTES: usize = 128 << 10;
 /// The init code limit of a contract creation (EIP-3860, Shanghai).
@@ -332,6 +335,11 @@ impl DiskBudget {
     fn charge(&self, len: u64) -> bool {
         let used = std::sync::atomic::Ordering::Relaxed;
         self.used.fetch_add(len, used).saturating_add(len) <= self.limit
+    }
+
+    /// The encoded bytes still free: what a read may charge before it is refused.
+    fn remaining(&self) -> u64 {
+        self.limit.saturating_sub(self.used.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 /// The text for an `eth_getLogs` that would read more stored receipts than its disk budget.
@@ -388,6 +396,16 @@ enum Keep {
     /// In the wide cache, pushing out only wide sets: a wide read must not push out the sets of
     /// single reads.
     Wide,
+}
+
+/// What reading one block's receipts costs a reward history ([`Api::read_cost`]).
+enum ReadCost {
+    /// Nothing: the block has no transactions, or a cache holds its set.
+    Free,
+    /// The encoded bytes of the stored set, charged to the disk budget.
+    Stored(u64),
+    /// A fetch from a peer, counted against [`MAX_LOG_FETCHES`].
+    Fetch,
 }
 
 /// A receipt fetch that every read of its block waits on.
@@ -585,6 +603,8 @@ pub struct Api {
     /// Bounds the wide receipt reads that wait on a fetch at once, across all requests: each
     /// holds one permit for its block ([`Api::receipts_wide`]).
     wide_fetches: tokio::sync::Semaphore,
+    /// Bounds the sender recoveries of fee history rewards ([`REWARD_RECOVERY_RUNS`]).
+    reward_recovery: Arc<tokio::sync::Semaphore>,
     /// The newest state probe, for `GET /ready`.
     state_probe: Mutex<Option<StateProbe>>,
     /// The tip oracle of 369 ([`tip`]).
@@ -682,6 +702,7 @@ impl Api {
             warm_calls: tokio::sync::Semaphore::new(WARM_CALLS_RUNNING),
             warm_reads: tokio::sync::Semaphore::new(WARM_READS_RUNNING),
             wide_fetches: tokio::sync::Semaphore::new(WIDE_FETCHES),
+            reward_recovery: Arc::new(tokio::sync::Semaphore::new(REWARD_RECOVERY_RUNS)),
             recent_txs: Mutex::default(),
             state_probe: Mutex::default(),
             tips: tip::TipOracle::new(tip_rules),
@@ -1775,6 +1796,50 @@ impl Api {
         Ok(b.header.number)
     }
 
+    /// The newest of `blocks`, oldest first, that a reward history reads within its limits: at
+    /// most [`MAX_LOG_FETCHES`] fetches and the disk budget left. Older blocks are dropped, as
+    /// geth truncates a long history. The newest block is always kept, so one too large for the
+    /// budget is still refused. Only a fetching read truncates: a miss refuses as before.
+    fn reward_blocks_within_reads(
+        &self,
+        mut blocks: Vec<HeldBlock>,
+        mode: OnMiss,
+    ) -> Vec<HeldBlock> {
+        if mode != OnMiss::Fetch {
+            return blocks;
+        }
+        let remaining = self.wide_disk_budget().remaining();
+        let (mut fetches, mut bytes, mut first) = (0usize, 0u64, blocks.len());
+        for (i, b) in blocks.iter().enumerate().rev() {
+            match self.read_cost(b) {
+                ReadCost::Free => {}
+                ReadCost::Stored(len) => bytes = bytes.saturating_add(len),
+                ReadCost::Fetch => fetches += 1,
+            }
+            let over = fetches > MAX_LOG_FETCHES || bytes > remaining;
+            if over && first < blocks.len() {
+                break;
+            }
+            first = i;
+        }
+        blocks.drain(..first);
+        blocks
+    }
+
+    /// What reading the receipts of `b` may cost. A stored set counts even when a cache holds it:
+    /// a set the cache loses while the read runs is charged from disk, so the count must not
+    /// depend on the cache. A block held only in memory costs nothing.
+    fn read_cost(&self, b: &HeldBlock) -> ReadCost {
+        if b.body.transactions.is_empty() {
+            return ReadCost::Free;
+        }
+        match self.receipt_disk.as_ref().and_then(|disk| disk.stored_len(&b.hash)) {
+            Some(len) => ReadCost::Stored(len),
+            None if self.cached_receipts(&b.hash).is_some() => ReadCost::Free,
+            None => ReadCost::Fetch,
+        }
+    }
+
     /// Checks the receipts a wide read over `blocks` needs before it fetches any: a read that
     /// does not fetch misses on every block whose receipts are not held, and a fetching one is
     /// refused past [`MAX_LOG_FETCHES`] such blocks. Shared by `eth_getLogs` and the reward
@@ -1915,6 +1980,9 @@ impl Api {
             blocks.push(parent);
         }
         blocks.reverse();
+        if !percentiles.is_empty() {
+            blocks = self.reward_blocks_within_reads(blocks, mode);
+        }
         let first = blocks[0].header.number;
         let mut base_fees: Vec<String> =
             blocks.iter().map(|b| hex_u64(b.header.base_fee_per_gas.unwrap_or(0))).collect();
@@ -1965,18 +2033,21 @@ impl Api {
                 if let Some(tips) = self.tips.cached(&b.hash) {
                     return block_rewards(&b, &receipts, percentiles, Some(&tips.kept))
                 }
-                // The senders are recovered off the async workers, with no lock held, and the
-                // block is cached apart from the tip window.
+                // The senders are recovered off the async workers, under the one reward recovery
+                // permit and no render permit. A request that waited for the permit finds the
+                // block its predecessor recovered, so recovers nothing. The block is cached
+                // apart from the tip window.
                 let percentiles = percentiles.to_vec();
-                let (hash, txs) = (b.hash, b.body.transactions.len());
-                let (tips, rewards) = run_blocking(&self.render_permits, move || {
-                    let tips = Arc::new(tip::block_tips(&b, tip::Rules::Erigon));
-                    let rewards = block_rewards(&b, &receipts, &percentiles, Some(&tips.kept));
-                    (tips, rewards)
+                let api = self.clone();
+                run_blocking_in(None, &self.reward_recovery, move || {
+                    let tips = api.tips.cached(&b.hash).unwrap_or_else(|| {
+                        let tips = Arc::new(tip::block_tips(&b, tip::Rules::Erigon));
+                        api.tips.insert_other(b.hash, b.body.transactions.len(), tips.clone());
+                        tips
+                    });
+                    block_rewards(&b, &receipts, &percentiles, Some(&tips.kept))
                 })
-                .await?;
-                self.tips.insert_other(hash, txs, tips);
-                rewards
+                .await?
             })
             .buffered(LOG_RECEIPT_FETCHES)
             .try_collect()

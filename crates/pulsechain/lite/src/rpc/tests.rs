@@ -1637,23 +1637,31 @@ async fn fee_history_rewards_cover_the_header_window_and_truncate_past_it() {
     assert_eq!(MAX_REWARD_BLOCKS, crate::chain::HEADERS_WINDOW);
 }
 
-/// Reward percentiles fetch receipts under the same cap as `eth_getLogs`: a read over more
-/// than [`MAX_LOG_FETCHES`] blocks whose receipts the node lacks is refused before any fetch,
-/// and one at the cap fetches each of them once.
+/// Reward percentiles fetch at most [`MAX_LOG_FETCHES`] receipt sets, as `eth_getLogs` does. A
+/// history over more blocks whose receipts the node lacks drops its oldest blocks and answers the
+/// newest ones, from a later `oldestBlock`: the fetches are the newest blocks, each once.
 #[tokio::test]
-async fn fee_history_rewards_fetch_at_most_32_sets_as_get_logs_does() {
+async fn fee_history_rewards_fetch_at_most_32_sets_and_drop_the_oldest_blocks() {
     let r = rig(OnMiss::Fetch, true);
     let source = Arc::new(ReceiptsByNumber::default());
     for _ in 0..=MAX_LOG_FETCHES {
         push_logged(&r, &source, vec![vec![log_of(ALICE, &[T1])]]);
     }
+    let head = r.chain.head().unwrap().header.number;
     let api = api_with(&r, cfg_943(), r.honest.clone(), source.clone());
-    let too_many = json!(["0x21", "latest", [50]]);
-    let v = call(&api, "eth_feeHistory", too_many).await;
-    assert_eq!(error(&v), (-32005, LOG_BLOCKS_TOO_MANY));
-    assert!(source.fetches.lock().is_empty(), "receipts fetched before the cap");
+    let v = call(&api, "eth_feeHistory", json!(["0x21", "latest", [50]])).await;
+    let oldest_kept = head + 1 - MAX_LOG_FETCHES as u64;
+    assert_eq!(result(&v)["oldestBlock"], json!(hex_u64(oldest_kept)), "{v}");
+    assert_eq!(result(&v)["reward"].as_array().unwrap().len(), MAX_LOG_FETCHES, "{v}");
+    assert_eq!(result(&v)["gasUsedRatio"].as_array().unwrap().len(), MAX_LOG_FETCHES, "{v}");
+    let mut fetched = source.fetches.lock().clone();
+    fetched.sort_unstable();
+    let newest_fetched: Vec<u64> = (oldest_kept..=head).collect();
+    assert_eq!(fetched, newest_fetched, "the fetches are not the newest blocks");
+    // At the cap nothing is dropped.
     let at_cap = json!([format!("{:#x}", MAX_LOG_FETCHES), "latest", [50]]);
     let v = call(&api, "eth_feeHistory", at_cap).await;
+    assert_eq!(result(&v)["oldestBlock"], json!(hex_u64(oldest_kept)), "{v}");
     assert_eq!(result(&v)["reward"].as_array().unwrap().len(), MAX_LOG_FETCHES);
     assert_eq!(source.fetches.lock().len(), MAX_LOG_FETCHES);
 }
@@ -4239,16 +4247,15 @@ async fn a_repeated_window_reward_history_recovers_no_sender_twice() {
     assert_eq!(recovered(), after_first, "a count past the window recovers nothing more");
 }
 
-/// A fee history waiting to recover senders holds no lock of the tip oracle: with every render
-/// permit taken, so its recovery cannot start, `eth_gasPrice` at an answered head still answers
-/// at once, and the fee history finishes once a permit is free.
+/// A fee history waiting to recover senders holds no lock of the tip oracle: with the one reward
+/// recovery permit taken by an earlier pass, `eth_gasPrice` and a full block render at an answered
+/// head still answer at once, and the fee history finishes once the permit is free.
 #[tokio::test]
 async fn a_fee_history_waiting_to_recover_holds_no_tip_lock() {
     let (r, api, _source) = tipped_chain(60);
     tip_369(&api).await;
     let head = r.chain.head().unwrap();
-    let permits = api.render_permits.clone().acquire_many_owned(MAX_CONCURRENT_RENDERS as u32);
-    let permits = permits.await.unwrap();
+    let permits = api.reward_recovery.clone().acquire_owned().await.unwrap();
 
     let fee = {
         let api = api.clone();
@@ -4258,15 +4265,52 @@ async fn a_fee_history_waiting_to_recover_holds_no_tip_lock() {
         )
     };
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert!(!fee.is_finished(), "the fee history waits for a render permit");
+    assert!(!fee.is_finished(), "the fee history waits for the reward recovery permit");
     let price =
         tokio::time::timeout(Duration::from_secs(2), call(&api, "eth_gasPrice", json!([]))).await;
     assert!(price.is_ok(), "eth_gasPrice waited on the fee history");
+    let render = json!(["0x2", true]);
+    let block =
+        tokio::time::timeout(Duration::from_secs(2), call(&api, "eth_getBlockByNumber", render))
+            .await;
+    assert!(block.is_ok(), "a full block render waited on the fee history");
     assert_eq!(api.tips.cached_blocks().0, 20);
 
     drop(permits);
     let v = tokio::time::timeout(Duration::from_secs(10), fee).await.unwrap().unwrap();
     assert_eq!(result(&v)["reward"].as_array().unwrap().len(), 8, "{v}");
+}
+
+/// A reward history recovers its senders under no render permit: with both render permits taken,
+/// a history over blocks whose senders are not recovered still answers, with every block's tips.
+#[tokio::test]
+async fn a_reward_history_recovers_senders_under_no_render_permit() {
+    let (_rig, api, _dir) = tipped_chain_on_disk(4);
+    let _renders =
+        api.render_permits.clone().acquire_many_owned(MAX_CONCURRENT_RENDERS as u32).await.unwrap();
+    let v = tokio::time::timeout(
+        Duration::from_secs(5),
+        call(&api, "eth_feeHistory", json!(["0x4", "latest", [50]])),
+    )
+    .await
+    .expect("the reward history waited for a render permit");
+    assert_eq!(result(&v)["reward"].as_array().unwrap().len(), 4, "{v}");
+    assert_eq!(api.tips.recovered.load(std::sync::atomic::Ordering::Relaxed), 8);
+}
+
+/// Two reward histories over the same cold blocks recover each block's senders once: the second
+/// waits for the one reward recovery permit, then finds the block its predecessor recovered.
+#[tokio::test]
+async fn concurrent_reward_histories_recover_each_block_once() {
+    let (_rig, api, _dir) = tipped_chain_on_disk(4);
+    let request = json!(["0x4", "latest", [50]]);
+    let (first, second) = tokio::join!(
+        call(&api, "eth_feeHistory", request.clone()),
+        call(&api, "eth_feeHistory", request),
+    );
+    assert_eq!(result(&first)["reward"], result(&second)["reward"], "{first} {second}");
+    // Four blocks of two transactions each, recovered once.
+    assert_eq!(api.tips.recovered.load(std::sync::atomic::Ordering::Relaxed), 8);
 }
 
 const GWEI_TIP: u128 = 1_000_000_000;
@@ -6946,6 +6990,43 @@ mod prefetch_tests {
         let short = json!([{"fromBlock": format!("{first:#x}"), "toBlock": format!("{:#x}", first + 9), "topics": [topic]}]);
         let answer = call(&api, "eth_getLogs", short).await;
         assert_eq!(answer["result"], json!([]), "{answer}");
+    }
+
+    /// A reward history past its disk budget answers the newest blocks whose sets fit, from a later
+    /// `oldestBlock`. The newest block is always read, so one set past the budget is refused.
+    #[tokio::test]
+    async fn a_reward_history_past_its_disk_budget_answers_the_newest_blocks_that_fit() {
+        let r = rig(OnMiss::Fetch, true);
+        let dir = tempfile::tempdir().unwrap();
+        let disk = Arc::new(ReceiptDisk::open(dir.path(), 1 << 30).unwrap());
+        for n in 1..=6 {
+            stored_block(&r, &disk, n, 2);
+        }
+        let head = r.chain.head().unwrap();
+        // Every set holds the same receipts, so every stored set has the same encoded length.
+        let set = disk.stored_len(&head.hash).unwrap();
+        let request = json!(["0x6", "latest", [50]]);
+        let budget = 3 * set;
+        let api = api_on_disk_with_budget(
+            &r,
+            Arc::new(Refuses(AtomicUsize::new(0))),
+            disk.clone(),
+            budget,
+        );
+        let v = call(&api, "eth_feeHistory", request.clone()).await;
+        assert_eq!(result(&v)["oldestBlock"], json!(hex_u64(head.header.number - 2)), "{v}");
+        assert_eq!(result(&v)["reward"].as_array().unwrap().len(), 3, "{v}");
+        // A repeat on the same node, with the sets it just read in memory, answers the same.
+        let again = call(&api, "eth_feeHistory", request.clone()).await;
+        assert_eq!(result(&again)["oldestBlock"], result(&v)["oldestBlock"], "{again}");
+        let tight = api_on_disk_with_budget(
+            &r,
+            Arc::new(Refuses(AtomicUsize::new(0))),
+            disk.clone(),
+            set - 1,
+        );
+        let v = call(&tight, "eth_feeHistory", request).await;
+        assert_eq!(error(&v), (-32005, crate::rpc::LOG_STORED_TOO_LARGE), "{v}");
     }
 
     #[tokio::test]
