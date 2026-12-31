@@ -1540,17 +1540,20 @@ mod tests {
     /// `eth_call` rule, which lifts both caps for Osaka and Amsterdam alike.
     #[test]
     fn call_env_lifts_the_transaction_gas_caps_under_every_fork() {
-        let (ctx, header, _) = setup(OnMiss::Fetch);
+        // Chain 1, where Osaka (1764798551) and Amsterdam (1800974423) are scheduled: on 943 both
+        // forks are never active and the caps would be lifted whatever `call_env` did.
+        let (_, header, honest) = setup(OnMiss::Fetch);
+        let store: Arc<dyn NodeStore> = Arc::new(Store::in_memory(1 << 24));
+        let ctx = ExecCtx::new(1, store, Arc::new(|_| None), honest, OnMiss::Fetch, 40).unwrap();
         let caps_at = |timestamp: u64| {
             let mut at = header.clone();
             at.timestamp = timestamp;
             let env = call_env(&ctx, &at, 0).unwrap();
             (env.version().tx_gas_limit_cap, env.version().tx_total_gas_cap)
         };
-        let osaka = caps_at(0);
-        let amsterdam = caps_at(1_800_974_423);
-        assert_eq!(osaka, (u64::MAX, u64::MAX));
-        assert_eq!(amsterdam, (u64::MAX, u64::MAX));
+        assert_eq!(caps_at(1_764_798_550), (u64::MAX, u64::MAX), "before Osaka");
+        assert_eq!(caps_at(1_764_798_551), (u64::MAX, u64::MAX), "Osaka");
+        assert_eq!(caps_at(1_800_974_423), (u64::MAX, u64::MAX), "Amsterdam");
     }
 
     /// Enough gas for SPINNER to loop for minutes.
