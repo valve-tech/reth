@@ -202,6 +202,14 @@ impl Fake {
         Upstream::new(self.url(), TIMEOUTS)
     }
 
+    /// An upstream for this fake under the name `host`, which connects to this fake. Two names
+    /// give two hosts for the same-host rule, though both reach one fake.
+    pub(crate) fn upstream_as(&self, host: &str) -> Upstream {
+        let mut url = self.url();
+        url.set_host(Some(host)).unwrap();
+        Upstream::resolving(url, self.addr, TIMEOUTS)
+    }
+
     /// The number of requests for `path`, under the key.
     pub(crate) fn calls(&self, path: &str) -> usize {
         self.state.lock().calls.get(path).copied().unwrap_or(0)

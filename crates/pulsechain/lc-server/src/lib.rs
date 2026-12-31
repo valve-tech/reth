@@ -16,6 +16,7 @@ pub mod archive;
 pub mod checkpoint;
 pub mod config;
 pub mod head;
+pub mod refresh;
 pub mod server;
 pub mod upstream;
 

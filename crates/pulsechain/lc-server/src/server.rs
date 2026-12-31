@@ -8,13 +8,15 @@ use crate::{
     config::Config,
     current_slot,
     head::HeadTask,
+    refresh::confirm_pin_root,
     upstream::{check_upstreams, Beacons, StartCheckError, Timeouts, Upstream},
     SECONDS_PER_SLOT,
 };
-use reth_pulsechain_forks::network::{pulsechain_network, PulsechainBeacon};
+use reth_pulsechain_forks::network::{pulsechain_network, BeaconCheckpoint, PulsechainBeacon};
 use reth_pulsechain_light_client::{
     checkpoint::{max_checkpoint_age, shipped_bootstrap, stale_days, Checkpoint, REFRESH_HINT},
     derive::CheckedState,
+    refresh::{check_fresh_root, MAX_ANCHOR_AGE},
     sync_committee::{LightClientBootstrap, LightClientStore, Preset},
 };
 use std::{
@@ -67,6 +69,19 @@ pub enum RunError {
     /// no checkpoint and the server would serve nothing new.
     #[error(transparent)]
     NotChained(SelfCheckError),
+    /// The checkpoint pin is past [`max_checkpoint_age`], and no fresh finalized root from the
+    /// anchor is confirmed by a source on another host.
+    #[error("{}", pin_refresh_refused(.pin, *.age_days, *.max_days, .reason))]
+    PinRefreshRefused {
+        /// The pin.
+        pin: BeaconCheckpoint,
+        /// The pin's age in days, rounded up.
+        age_days: u64,
+        /// The chain's limit in days: [`max_checkpoint_age`].
+        max_days: u64,
+        /// Why no fresh root was confirmed.
+        reason: String,
+    },
     /// The checkpoint's block is older than [`max_checkpoint_age`].
     #[error("{}", stale_checkpoint(.checkpoint, *.slot, *.age_days, *.max_days))]
     StaleCheckpoint {
@@ -160,8 +175,10 @@ impl Server {
         let store = match saved {
             Some(store) => store,
             None => {
+                let checkpoint =
+                    checkpoint_for_start(cfg.checkpoint, &state_url, &beacons, now).await?;
                 let bootstrapped =
-                    self_check_store(cfg.checkpoint, &archive, &state_url, &beacons, now).await?;
+                    self_check_store(checkpoint, &archive, &state_url, &beacons, now).await?;
                 let store =
                     archive.check(bootstrapped.clone(), slot).await.map_err(RunError::Archive)?;
                 reaches(preset, &store, slot).map_err(RunError::NotChained)?;
@@ -325,6 +342,34 @@ async fn build_bootstrap(
     Ok(checked.bootstrap())
 }
 
+/// The checkpoint a start bootstraps the self-check store at. A pin past its age limit is
+/// refreshed: the anchor's finalized root, confirmed by a source on another host and fresh enough,
+/// replaces it. A pin inside the limit, and a `--checkpoint` root, are used as they are.
+pub(crate) async fn checkpoint_for_start(
+    checkpoint: Checkpoint,
+    state_url: &Upstream,
+    beacons: &Beacons,
+    now: SystemTime,
+) -> Result<Checkpoint, RunError> {
+    let Checkpoint::Pinned(pin) = checkpoint else { return Ok(checkpoint) };
+    let pins = *beacons.pins();
+    let Some(age_days) = stale_days(pin.slot, &pins, now) else { return Ok(checkpoint) };
+    let refused = |reason: String| RunError::PinRefreshRefused {
+        pin,
+        age_days,
+        max_days: max_checkpoint_age(&pins).as_secs() / 86_400,
+        reason,
+    };
+    let confirmed = confirm_pin_root(state_url, beacons.upstreams(), &pins)
+        .await
+        .map_err(|failure| refused(failure.into_reason()))?;
+    check_fresh_root(confirmed.header.slot, pin.slot, &pins, now, MAX_ANCHOR_AGE)
+        .map_err(refused)?;
+    metrics::counter!("lc_server_checkpoint_refresh_total").increment(1);
+    info!(target: "lc_server", root = %confirmed.root, slot = confirmed.header.slot, pin_slot = pin.slot, "the checkpoint pin is older than the limit: a fresh finalized root from the anchor is confirmed by a source on another host, and the self-check store starts from it");
+    Ok(Checkpoint::Flag(confirmed.root))
+}
+
 /// Refuses `checkpoint` when the block at `slot` is older than [`max_checkpoint_age`] at `now`.
 fn check_age(
     checkpoint: Checkpoint,
@@ -358,6 +403,16 @@ fn stale_checkpoint(checkpoint: &Checkpoint, slot: u64, age_days: u64, max: u64)
              {max}-day limit: give a recent finalized block root you trust ({REFRESH_HINT})"
         ),
     }
+}
+
+/// The text of [`RunError::PinRefreshRefused`].
+fn pin_refresh_refused(pin: &BeaconCheckpoint, age_days: u64, max: u64, reason: &str) -> String {
+    format!(
+        "the checkpoint pinned for this chain (slot {}, taken {}) is {age_days} days old, more than \
+         the {max}-day limit, and no fresh finalized root from the anchor was confirmed by a source \
+         on another host: {reason} ({REFRESH_HINT})",
+        pin.slot, pin.taken
+    )
 }
 
 /// The text of [`RunError::Checkpoint`].
@@ -623,22 +678,17 @@ mod tests {
         let (state, beacon) = (Fake::start(&pins(369)).await, Fake::start(&pins(369)).await);
         let datadir = tempfile::tempdir().unwrap();
         let cfg = config(datadir.path(), state.url(), vec![beacon.url()]);
+        // The anchor gives the pin's root, and the only source is on the anchor's host.
+        state.finalize(pin_369().root);
         let stale = after_pin(MAX_CHECKPOINT_AGE + Duration::from_secs(1));
         let err = Server::start_at(&cfg, stale).await.unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "the checkpoint pinned for this chain (slot {}, taken {}) is 31 days old, more \
-                 than the 30-day limit, and there is no usable saved self-check store: use a \
-                 newer release, or give --checkpoint=<root> with a recent finalized block root \
-                 you trust ({REFRESH_HINT})",
-                pin_369().slot,
-                pin_369().taken
-            )
-        );
+        assert!(matches!(err, RunError::PinRefreshRefused { age_days: 31, .. }), "{err}");
+        assert!(err.to_string().contains("on the anchor's host, so not independent"), "{err}");
+        assert!(err.to_string().contains(REFRESH_HINT), "{err}");
         start(&cfg).await.unwrap();
         let err = Server::start_at(&cfg, stale).await.unwrap_err();
-        assert!(matches!(err, RunError::StaleCheckpoint { age_days: 31, .. }), "{err}");
+        assert!(matches!(err, RunError::PinRefreshRefused { age_days: 31, .. }), "{err}");
+        assert!(err.to_string().contains("on the anchor's host, so not independent"), "{err}");
     }
 
     /// The time from the 369 pin's block to the start of the next sync-committee period.

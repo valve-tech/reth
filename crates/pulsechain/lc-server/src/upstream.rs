@@ -56,6 +56,9 @@ pub enum UpstreamError {
     /// The body is not what the API sends.
     #[error("unexpected response body")]
     Body,
+    /// The answer says the source has not validated the execution payload.
+    #[error("the answer says it is optimistic")]
+    Optimistic,
     /// The body is larger than the request's limit.
     #[error("response body too large")]
     TooLarge,
@@ -161,17 +164,30 @@ struct HeadEvent {
 impl Upstream {
     /// A client for `base`.
     pub fn new(base: Url, timeouts: Timeouts) -> Self {
+        Self::build(base, timeouts, None)
+    }
+
+    /// A client for `base` that connects to `addr` whatever the host name, for tests that give
+    /// fake sources different names.
+    #[cfg(test)]
+    pub(crate) fn resolving(base: Url, addr: std::net::SocketAddr, timeouts: Timeouts) -> Self {
+        Self::build(base, timeouts, Some(addr))
+    }
+
+    fn build(base: Url, timeouts: Timeouts, resolve: Option<std::net::SocketAddr>) -> Self {
         // A redirect could move a request to another host or to plain http.
-        let http = reqwest::Client::builder()
+        let mut http = reqwest::Client::builder()
             .read_timeout(timeouts.request)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
-        let stream = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none());
+        let mut stream = reqwest::Client::builder()
             .connect_timeout(timeouts.request)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap_or_default();
+            .redirect(reqwest::redirect::Policy::none());
+        if let (Some(addr), Some(name)) = (resolve, base.host_str()) {
+            http = http.resolve(name, addr);
+            stream = stream.resolve(name, addr);
+        }
+        let http = http.build().unwrap_or_default();
+        let stream = stream.build().unwrap_or_default();
         let host = host_label(&base);
         let genesis = Arc::new(parking_lot::Mutex::new(GenesisCheck::Unchecked));
         Self { http, stream, base, host, timeouts, genesis }
@@ -310,6 +326,31 @@ impl Upstream {
         self.get(&path, true, MAX_STATE_BODY, self.timeouts.state)
             .await?
             .ok_or(UpstreamError::Status(404))
+    }
+
+    /// Whether `other` is on the same host, by the host key of the light-client crate. Two sources
+    /// on one host are not independent.
+    pub fn same_host(&self, other: &Self) -> bool {
+        reth_pulsechain_light_client::host::same_host(&self.base, &other.base)
+    }
+
+    /// Fetches the header of `root` from `/eth/v1/beacon/headers/{root}`. An answer that says it is
+    /// optimistic is refused. A missing flag counts as not optimistic, as reth-lite counts it, and
+    /// a flag that cannot be read is a malformed answer.
+    pub async fn header_answer(
+        &self,
+        root: B256,
+    ) -> Result<reth_pulsechain_light_client::json::HeaderAnswer, UpstreamError> {
+        let bytes = self.get_small(&format!("/eth/v1/beacon/headers/{root:#x}")).await?;
+        let body: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|_| UpstreamError::Body)?;
+        match reth_pulsechain_light_client::json::execution_optimistic(&body) {
+            Some(false) => {}
+            Some(true) => return Err(UpstreamError::Optimistic),
+            None => return Err(UpstreamError::Body),
+        }
+        reth_pulsechain_light_client::json::parse_header_answer(&bytes)
+            .map_err(|_| UpstreamError::Body)
     }
 
     /// Fetches the root of the newest finalized block.
