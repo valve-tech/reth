@@ -47,6 +47,12 @@ impl Transport for NoNetwork {
         Vec::new()
     }
     fn drop_peer(&self, _: PeerId) {}
+    fn may_drop_as_silent(&self, _: &PeerId) -> bool {
+        false
+    }
+    fn drop_silent(&self, _: PeerId) -> bool {
+        false
+    }
     fn proven(&self, _: PeerId) {}
     async fn snap(&self, _: PeerId, _: Snap1Message) -> Result<Snap1Message, TransportError> {
         Err(TransportError::Disconnected)
@@ -91,6 +97,18 @@ impl Transport for AnyNet {
         match self {
             Self::Real(n) => n.drop_peer(peer),
             Self::None(n) => n.drop_peer(peer),
+        }
+    }
+    fn may_drop_as_silent(&self, peer: &PeerId) -> bool {
+        match self {
+            Self::Real(n) => n.may_drop_as_silent(peer),
+            Self::None(n) => n.may_drop_as_silent(peer),
+        }
+    }
+    fn drop_silent(&self, peer: PeerId) -> bool {
+        match self {
+            Self::Real(n) => n.drop_silent(peer),
+            Self::None(n) => n.drop_silent(peer),
         }
     }
     fn proven(&self, peer: PeerId) {
@@ -1307,6 +1325,7 @@ mod tests {
             chain_id: 369,
             key: reth_network::config::rng_secret_key(),
             statics: Vec::new(),
+            head_peers: Vec::new(),
             discovery: true,
             max_peers,
             bootnodes: Some(Vec::new()),

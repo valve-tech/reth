@@ -58,9 +58,10 @@ trusted peer by its id and keeps it past the inbound limit.
 | `--cache.size` | 25% of memory, `64MB` to `1GB` | in-memory verified cache. The memory found is the process's cgroup memory limit (on cgroup v2 the lower of `memory.max` and `memory.high`, systemd's `MemoryMax=` and `MemoryHigh=`), or physical RAM when no limit is set or the limit is above it; when neither can be read, the default is `1GB`. The fixed budgets are twice the held-body budget (see Notes), 32 MiB of receipts and 256 MiB for the runtime, the network and the EVM. The node counts the cache at its heap bound, 1.2 times the size. A size given here wins, but the node refuses to start when that bound plus the fixed budgets is more than the memory found. The default is cut to fit, so it can be below `64MB`; when the fixed budgets alone do not fit, the default is `0` and the node logs a warning, and only `0` is taken here. The limit counts each value plus 384 bytes of bookkeeping per entry, and the cache's heap stays within about 1.2 times this value, so a `1GB` cache takes at most about 1.2 GiB. `0` turns the memory cache off: every read goes to disk |
 | `--disk.limit` | `3GB` | disk limit for the state store (`<datadir>/store`) and the receipt store (`<datadir>/receipts`, a quarter of the limit; the state store keeps the rest); at least `22MB`. A bare number is bytes |
 | `--peer` | none | static `snap/1` peer enode, repeatable; always kept and tried before discovered peers. The peer must serve `snap/1` (pulse-reth needs `--pulsechain.snap1`). The node keeps a static peer that does not, and logs a warning when it does not answer the probe (see Notes). The host must be an IP address: a host name is refused. `--head.confirm=peer`, the default with `--head.verify=quorum`, needs at least one |
-| `--discovery` | `on` without `--peer`, `off` with `--peer` | `on` or `off`: discv4 and DNS discovery from the chain's boot nodes (PulseChain's, or reth's Ethereum lists). With `on`, the node also dials the peers it remembered (see "Remembered peers"). With `off` it dials only the `--peer` nodes, and it neither reads nor writes the remembered peers file |
+| `--discovery` | `on` without `--peer`, `off` with `--peer` | `on` or `off`: discv4 and DNS discovery from the chain's boot nodes (PulseChain's, or reth's Ethereum lists). With `on`, the node also dials the peers it remembered (see "Remembered peers"). With `off` it dials only the `--peer` nodes and the built-in ones, and it neither reads nor writes the remembered peers file |
+| `--built-in-peers` | `on` | `on` or `off`: the chain's built-in static peers (`src/config.rs`, `built_in_enodes`) are dialed beside any `--peer`, as static peers. The list is empty today. A built-in peer serves state only: it never confirms a head, so `--head.confirm=peer` still needs a `--peer`. `off` leaves the list out |
 | `--max-peers` | `8` | most discovered peers kept connected. Each static `--peer` has a slot of its own on top; while one is not connected, a discovered peer can take its slot |
-| `--head.confirm` | `peer` with `--head.verify=quorum`, `none` with `--head.verify=sync-committee` | `peer`: a static `--peer` must report a new head's hash before the node follows it, so `peer` needs a `--peer`, in either mode; `none`: the beacon quorum alone decides the head, or with `--head.verify=sync-committee` the committee's signature. With `none`, two starts have nothing but the anchor to confirm the first block, and the node seeds from the anchor alone: `--beacon.quorum 1` in quorum mode, and in sync-committee mode a bootstrap at the anchor's root (no pin, no `--checkpoint` and no saved store). It still starts, but it logs `UNCONFIRMED START` at warn level, logs `UNCONFIRMED SEED` with the block hash when it seeds, and sets `lite_unconfirmed_start` to 1. See the trust model |
+| `--head.confirm` | `peer` with `--head.verify=quorum`, `none` with `--head.verify=sync-committee` | `peer`: a static `--peer` must report a new head's hash before the node follows it, so `peer` needs a `--peer` (a built-in peer does not count), in either mode; `none`: the beacon quorum alone decides the head, or with `--head.verify=sync-committee` the committee's signature. With `none`, two starts have nothing but the anchor to confirm the first block, and the node seeds from the anchor alone: `--beacon.quorum 1` in quorum mode, and in sync-committee mode a bootstrap at the anchor's root (no pin, no `--checkpoint` and no saved store). It still starts, but it logs `UNCONFIRMED START` at warn level, logs `UNCONFIRMED SEED` with the block hash when it seeds, and sets `lite_unconfirmed_start` to 1. See the trust model |
 | `--head.verify` | `quorum` | `quorum`: `--beacon.quorum` sources choose the head; `sync-committee`: opt-in light-client verification (see `SYNC-COMMITTEE-DESIGN.md`). It needs a source with lighthouse-pulse `--light-client-server` and refuses to start without one. A head is then a block whose header the sync committee signed, and a verified finality update moves finality. The node keeps its light-client store in `<datadir>/sync-committee.ssz`. It writes the file atomically on a committee change or a finality move, at most once every 10 minutes. A restart uses the file when it is for this chain and its finalized header is within the checkpoint's limit (30 days on PulseChain, 14 days on 1, 1 day on 11155111): the node then catches up with `light_client/updates` and does not bootstrap again. A damaged, stale or wrong-chain file is ignored with a warning, and the node bootstraps. After the seed an anchor that disagrees with the verified chain is logged and counted, and does not halt serving |
 | `--checkpoint` | the root pinned for 369 (slot 11486912) and 1 (slot 15985824); none on 943 and 11155111 | trusted finalized beacon block root (`0x` hex) that the first `--head.verify=sync-committee` bootstrap proves the first committee from. It wins over the pin, and a usable `sync-committee.ssz` wins over both. The node refuses a root or a pin whose block is older than the chain's limit: 30 days on PulseChain, 14 days on 1 and 1 day on 11155111 (inside Ethereum's weak-subjectivity period). The error says how to get a fresh one. An expired pin is replaced at start when a second source confirms the anchor's finalized root (see "Checkpoint" under Ethereum mainnet and Sepolia). Without a pin or this flag (943 today) the anchor's finalized root decides the first committee, and the node warns. With `--head.confirm=none` too, that is an unconfirmed start: see the trust model. Refused without `--head.verify=sync-committee` |
 | `--head.max-age` | `60s` | latest and state reads answer `-32000` `head is stale` when the head is older than this, or has not moved for this long; at least `20s`, and the node warns when it is not above one slot (`10s` on PulseChain, `12s` on Ethereum) plus `--beacon.poll`, or two slots with `--head.verify=sync-committee` |
@@ -296,7 +297,9 @@ Sizes take the forms of pulse-reth's size flags, because reth-lite uses the same
   the state store takes three quarters of it and the receipt store one quarter.
   `lite_head_number`, `lite_peers{kind=static|discovered}`,
   `lite_proof_failures_total{source=beacon|anchor|peer|upstream}`,
-  `lite_anchor_mismatch`, `lite_anchor_ahead`, `lite_anchor_unreachable_total`, `lite_warm_queue`,
+  `lite_anchor_mismatch`, `lite_anchor_ahead`, `lite_anchor_unreachable_total`,
+  `lite_silent_drops_total` (discovered peers refused as silent, one per peer and refusal: see
+  Notes), `lite_warm_queue`,
   `lite_beacon_optimistic_total{source}`, `lite_head_verify{mode}`, `lite_unconfirmed_start` (1
   when nothing but the anchor confirms the block the node starts from: alert on it), and with
   `--head.verify=sync-committee` `lite_sync_committee_period`, `lite_sync_participation` (the
@@ -529,7 +532,8 @@ block itself: it learns the head from the beacon URLs. Here is what each source 
   accounts and slots the node reads, and the URL may hold a key: use one you run or trust.
 * **Discovered and static peers** that serve state cannot make the node give a wrong answer: every
   piece is checked against the head's state root. A peer whose data fails verification is dropped
-  and ignored for 30 minutes.
+  and ignored for 30 minutes. A built-in peer serves state only: it never confirms a head, and a
+  silent discovered peer is refused for 6 hours (see Notes).
 
 ### Weak subjectivity and the anchor check
 
@@ -633,7 +637,14 @@ With discovery on, the node keeps the peers that answered a fetch with data that
   with `--head.confirm=none`) discovery is on and the node finds its own state peers. A
   discovered peer is kept only if it negotiated eth/68, advertises snap/1 and has this chain's
   genesis and a matching fork id. With `--peer` discovery is off unless `--discovery=on`, and only
-  the listed peers are used.
+  the listed peers and the built-in ones are used. A built-in peer serves state only.
+* A discovered peer that times out or gives no answer 6 times in a row, and never gives a good
+  answer, is silent. Its session ends at once, and the node refuses it for 6 hours: the refusal
+  bans it again each time the audit of connected peers sees it, and each such ban is not a new
+  drop. Empty answers (busy, or an unknown root) never make a peer silent, so a peer that is
+  behind or loaded is not refused. The 6th failure counts only after the first 5-failure bench
+  has ended. Each drop counts once in `lite_silent_drops_total`. A peer the peers file remembers
+  as good, and a static `--peer`, are never silent.
 * Many PulseChain peers advertise snap/1 and never answer a snap/1 request. So the node's first
   request to a new peer is a probe: `GetByteCodes` for a hash that no account has. An honest
   server answers it at once with an empty list. A discovered peer that answers neither the probe
@@ -643,8 +654,8 @@ With discovery on, the node keeps the peers that answered a fetch with data that
 * With `--beacon.quorum` above 1, every beacon URL must be on its own host. The check treats
   every loopback name and address as one host and ignores a trailing dot, but it cannot see two
   DNS names for one provider.
-* With `--discovery=off` and no `--peer` the node cannot fetch state, unless it has an
-  `--upstream.url`: reads outside held state miss.
+* With `--discovery=off`, no `--peer` and no built-in peer, the node cannot fetch state, unless
+  it has an `--upstream.url`: reads outside held state miss.
 * Receipts of new heads are kept on disk. After each verified head with transactions, the node asks a peer
   for that block's receipts in the background, one fetch at a time. Before each fetch it waits up to 2 s for
   client receipt fetches to end, then fetches anyway. A head that arrives during a fetch is skipped, so a slow

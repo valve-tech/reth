@@ -301,6 +301,11 @@ impl LiteMetrics {
             "Light-client updates refused because fewer than two thirds of the sync committee \
              signed"
         );
+        describe_counter!(
+            "lite_silent_drops_total",
+            "Discovered snap/1 peers dropped as silent: they never gave a good answer and failed \
+             the first bench's worth of requests in a row"
+        );
         describe_gauge!("lite_head_verify", "1 for the head verification mode in use, by mode");
         describe_counter!(
             "lite_checkpoint_refresh_total",
@@ -378,6 +383,7 @@ impl LiteMetrics {
             r.exhausted.increment(0);
         }
         counter!("lite_anchor_unreachable_total").increment(0);
+        counter!("lite_silent_drops_total").increment(0);
         for source in FailureSource::ALL {
             counter!("lite_proof_failures_total", "source" => source.label()).increment(0);
             counter!("lite_beacon_optimistic_total", "source" => source.label()).increment(0);
@@ -425,6 +431,11 @@ impl LiteMetrics {
     /// Counts one rejected piece of data.
     pub fn proof_failure(&self, source: FailureSource) {
         counter!("lite_proof_failures_total", "source" => source.label()).increment(1);
+    }
+
+    /// `lite_silent_drops_total`: a discovered peer's session ended as silent.
+    pub fn silent_drop(&self) {
+        counter!("lite_silent_drops_total").increment(1);
     }
 
     /// `lite_anchor_unreachable_total`: an anchor fetch that got no answer.

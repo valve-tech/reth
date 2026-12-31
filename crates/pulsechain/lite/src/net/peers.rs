@@ -18,6 +18,10 @@
 //! * a discovered peer that fails [`DROP_AFTER`] times in a row has its session ended, so its slot
 //!   can go to another peer; its failure count stays until it gives a good answer or leaves. Each
 //!   failure past [`BENCH_AFTER`] needs the bench before it to end, so this takes 150 s at least;
+//! * a discovered peer that has never given a good answer and times out or gives no answer
+//!   [`SILENT_AFTER`] times in a row (one failure past the first bench) is silent: its session ends
+//!   at once, and [`SilentPeers`] refuses it for [`SILENT_FOR`]. Empty answers never make a peer
+//!   silent. A peer the peers file remembers as good, and a static peer, are never silent;
 //! * a peer that is not connected is forgotten once it has no ban, bench or request in flight;
 //! * static peers sort ahead of discovered ones;
 //! * a peer whose data failed verification is banned for [`BAN_FOR`] and never a candidate
@@ -52,6 +56,18 @@ pub const MAX_CANDIDATES: usize = 6;
 pub const BENCH_AFTER: u32 = 5;
 /// Consecutive failures, across benches, after which a discovered peer's session is ended.
 pub const DROP_AFTER: u32 = 20;
+/// Consecutive timeouts or missing answers, with no good answer ever, that make a discovered peer
+/// silent. One more than [`BENCH_AFTER`]: the failure that makes it silent comes after the first
+/// bench has ended, so a burst that fails together (a stall of ours, a head change) cannot do it.
+/// Empty answers do not count (see [`PeerBook::empty`]).
+pub const SILENT_AFTER: u32 = BENCH_AFTER + 1;
+/// How long a silent peer is refused, from the drop. Discovery re-dials a peer after each 30 minute
+/// reputation ban. The audit of connected peers bans a refused one again, so it does not serve
+/// state for this long; a re-ban is not a new drop. Short enough that a peer fixed in a day is
+/// back.
+pub const SILENT_FOR: Duration = Duration::from_secs(6 * 60 * 60);
+/// Most silent peers remembered. Past it the one that expires first is forgotten.
+pub const MAX_SILENT_PEERS: usize = 256;
 /// Empty answers, with no older request to the peer on the wire, that one good answer excuses.
 pub const BUSY_PER_GOOD: u32 = 4;
 /// The most such empty answers a peer can have excused in advance.
@@ -73,8 +89,43 @@ pub const ANSWERED_WITHIN: Duration = Duration::from_secs(4);
 /// The time between two paced sends to one peer.
 const PACE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / PEER_RATE as u64);
 
+/// Silent peers and when each one's refusal ends. Bounded by [`MAX_SILENT_PEERS`].
+#[derive(Debug, Default)]
+pub struct SilentPeers {
+    until: HashMap<PeerId, Instant>,
+}
+
+impl SilentPeers {
+    /// Refuses `peer` from `now` for [`SILENT_FOR`]. Expired refusals are forgotten first, then,
+    /// at the bound, the one that expires first.
+    ///
+    /// Returns whether `peer` is newly refused: a peer already refused keeps its first end time,
+    /// and is not counted again.
+    pub fn insert(&mut self, peer: PeerId, now: Instant) -> bool {
+        self.until.retain(|_, end| *end > now);
+        if self.until.contains_key(&peer) {
+            return false;
+        }
+        if self.until.len() >= MAX_SILENT_PEERS &&
+            let Some(soonest) = self.until.iter().min_by_key(|(_, end)| **end).map(|(p, _)| *p)
+        {
+            self.until.remove(&soonest);
+        }
+        self.until.insert(peer, now + SILENT_FOR);
+        true
+    }
+
+    /// Whether `peer` is refused at `now`.
+    pub fn contains(&self, peer: &PeerId, now: Instant) -> bool {
+        self.until.get(peer).is_some_and(|end| *end > now)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct PeerStat {
+    /// Consecutive timeouts and missing answers that were counted in `fails`: the ones that make a
+    /// peer silent. Empty answers are not in it.
+    silent_fails: u32,
     inflight: u32,
     ewma: Option<Duration>,
     fails: u32,
@@ -101,6 +152,22 @@ impl PeerStat {
             self.ewma.map_or(latency, |old| old.saturating_mul(7).saturating_add(latency) / 8),
         );
     }
+}
+
+/// Books one failed request of `s` at `now`. A failure while the peer is benched is not counted,
+/// since the requests in flight when the bench began fail with it; counting them too would let one
+/// busy moment of an honest peer end its session. Returns whether the failure was counted.
+fn count_failure(s: &mut PeerStat, now: Instant) -> bool {
+    s.inflight = s.inflight.saturating_sub(1);
+    if s.benched_until.is_some_and(|t| t > now) {
+        return false;
+    }
+    s.fails = s.fails.saturating_add(1);
+    if s.fails >= BENCH_AFTER {
+        let secs = u64::from((s.fails - 4).min(6)) * 2;
+        s.benched_until = Some(now + Duration::from_secs(secs));
+    }
+    true
 }
 
 /// Per-peer request statistics.
@@ -199,6 +266,7 @@ impl PeerBook {
         let s = self.peers.entry(peer).or_default();
         s.inflight = s.inflight.saturating_sub(1);
         s.fails = 0;
+        s.silent_fails = 0;
         s.benched_until = None;
         s.credit = s.credit.saturating_add(BUSY_PER_GOOD).min(BUSY_CREDIT);
         s.sample(latency);
@@ -224,7 +292,8 @@ impl PeerBook {
 
     /// The request to `peer` with send number `seq` (`None`: not sent) was answered empty after
     /// `ran_for`. A busy peer while an older request to it is on the wire or while it has credit,
-    /// otherwise a [`Self::failure`]. Returns what that returns.
+    /// otherwise a failure. An empty answer counts toward the bench and [`DROP_AFTER`], never
+    /// toward [`Self::is_silent`]. Returns whether `peer` has failed [`DROP_AFTER`] times in a row.
     pub fn empty(
         &mut self,
         peer: PeerId,
@@ -244,24 +313,28 @@ impl PeerBook {
             s.inflight = s.inflight.saturating_sub(1);
             return false;
         }
-        self.failure(peer, now)
+        count_failure(s, now);
+        s.fails >= DROP_AFTER
     }
 
-    /// A request to `peer` failed (timeout, disconnect, no answer). Returns whether `peer` has
-    /// now failed [`DROP_AFTER`] times in a row, with no success between.
+    /// A request to `peer` failed by a timeout, a disconnect or no answer. Returns whether `peer`
+    /// has now failed [`DROP_AFTER`] times in a row, with no success between. Such a failure
+    /// counts toward [`Self::is_silent`] too.
     pub fn failure(&mut self, peer: PeerId, now: Instant) -> bool {
         let s = self.peers.entry(peer).or_default();
-        s.inflight = s.inflight.saturating_sub(1);
-        // The requests in flight when the bench began fail with it; counting them too would let
-        // one busy moment of an honest peer end its session.
-        if !s.benched_until.is_some_and(|t| t > now) {
-            s.fails = s.fails.saturating_add(1);
-            if s.fails >= BENCH_AFTER {
-                let secs = u64::from((s.fails - 4).min(6)) * 2;
-                s.benched_until = Some(now + Duration::from_secs(secs));
-            }
+        if count_failure(s, now) {
+            s.silent_fails = s.silent_fails.saturating_add(1);
         }
         s.fails >= DROP_AFTER
+    }
+
+    /// Whether `peer` is silent: it has timed out or gave no answer [`SILENT_AFTER`] times in a row
+    /// and never given a good answer. Empty answers do not count. Only its session's end is decided
+    /// here; the caller decides who is exempt.
+    pub fn is_silent(&self, peer: &PeerId) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|s| s.silent_fails >= SILENT_AFTER && s.answered_at.is_none())
     }
 
     /// Whether `peer` is benched at `now`.
@@ -1106,5 +1179,104 @@ mod tests {
     fn hedge_delay_is_a_quarter_capped_at_500ms() {
         assert_eq!(PeerBook::hedge_delay(Duration::from_secs(4)), Duration::from_millis(500));
         assert_eq!(PeerBook::hedge_delay(Duration::from_millis(800)), Duration::from_millis(200));
+    }
+
+    #[test]
+    fn a_peer_failing_silent_after_times_with_no_good_answer_is_silent() {
+        let mut b = PeerBook::default();
+        let now = Instant::now();
+        for n in 1..SILENT_AFTER {
+            // Spaced past the longest bench (12 s), so each failure counts.
+            let at = now + Duration::from_secs(20 * u64::from(n));
+            assert!(!b.failure(p(1), at));
+            assert!(!b.is_silent(&p(1)), "silent after {n} failures");
+        }
+        assert!(!b.failure(p(1), now + Duration::from_secs(200)));
+        assert!(b.is_silent(&p(1)), "not silent at {SILENT_AFTER} failures");
+        assert!(!b.is_silent(&p(2)), "a peer never tried is not silent");
+    }
+
+    #[test]
+    fn a_peer_that_answered_once_is_never_silent_and_keeps_the_drop_rule() {
+        let mut b = PeerBook::default();
+        let now = Instant::now();
+        b.success(p(1), Duration::from_millis(50));
+        assert!(b.answered(p(1), now));
+        for n in 0..DROP_AFTER {
+            let due = b.failure(p(1), now + Duration::from_secs(20 * u64::from(n)));
+            assert_eq!(due, n + 1 >= DROP_AFTER, "failure {}", n + 1);
+            assert!(!b.is_silent(&p(1)), "silent after {} failures", n + 1);
+        }
+    }
+
+    #[test]
+    fn silent_peers_are_refused_until_their_time_ends() {
+        let mut s = SilentPeers::default();
+        let now = Instant::now();
+        s.insert(p(1), now);
+        assert!(s.contains(&p(1), now + SILENT_FOR - Duration::from_secs(1)));
+        assert!(!s.contains(&p(1), now + SILENT_FOR));
+        assert!(!s.contains(&p(2), now));
+    }
+
+    #[test]
+    fn silent_peers_report_only_a_new_refusal() {
+        let mut s = SilentPeers::default();
+        let now = Instant::now();
+        assert!(s.insert(p(1), now), "a new refusal is counted");
+        assert!(!s.insert(p(1), now + Duration::from_secs(60)), "a repeat is not");
+        assert!(!s.contains(&p(1), now + SILENT_FOR), "the repeat extended the first refusal");
+        assert!(s.insert(p(1), now + SILENT_FOR), "an expired refusal counts again");
+    }
+
+    #[test]
+    fn silent_peers_are_bounded_and_the_soonest_to_expire_leaves_first() {
+        let mut s = SilentPeers::default();
+        let now = Instant::now();
+        let id = |n: usize| {
+            let mut bytes = [0u8; 64];
+            bytes[..2].copy_from_slice(&(n as u16).to_be_bytes());
+            PeerId::from_slice(&bytes)
+        };
+        for n in 0..MAX_SILENT_PEERS + 5 {
+            s.insert(id(n), now + Duration::from_millis(n as u64));
+        }
+        let at = now + Duration::from_millis(1);
+        assert!(!s.contains(&id(0), at), "the first to expire stayed");
+        assert!(!s.contains(&id(4), at), "the fifth to expire stayed");
+        assert!(s.contains(&id(5), at));
+        assert!(s.contains(&id(MAX_SILENT_PEERS + 4), at));
+    }
+
+    #[test]
+    fn a_burst_of_failures_inside_one_bench_is_not_silent() {
+        let mut b = PeerBook::default();
+        let now = Instant::now();
+        for _ in 0..BENCH_AFTER {
+            b.failure(p(1), now);
+        }
+        assert!(b.is_benched(&p(1), now), "the burst benches the peer");
+        for _ in 0..(SILENT_AFTER * 2) {
+            b.failure(p(1), now);
+        }
+        assert!(!b.is_silent(&p(1)), "a burst inside one bench silenced the peer");
+        // The failure after the bench is the one that counts past the first bench.
+        b.failure(p(1), now + Duration::from_secs(20));
+        assert!(b.is_silent(&p(1)), "a failure after the first bench did not silence");
+    }
+
+    #[test]
+    fn empty_answers_never_make_a_peer_silent() {
+        let mut b = PeerBook::default();
+        let now = Instant::now();
+        for n in 0..(SILENT_AFTER * 2) {
+            b.empty(
+                p(1),
+                None,
+                Duration::from_millis(10),
+                now + Duration::from_secs(20 * u64::from(n)),
+            );
+        }
+        assert!(!b.is_silent(&p(1)), "empty answers silenced the peer");
     }
 }

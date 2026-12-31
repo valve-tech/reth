@@ -522,6 +522,10 @@ pub struct LiteArgs {
     /// Peer discovery: `on` or `off`. Default: on without `--peer`, off with `--peer`.
     #[arg(long = "discovery")]
     pub discovery: Option<Toggle>,
+    /// The built-in static peers of the chain, dialed beside any `--peer`: `on` or `off`. Default:
+    /// on. The list is empty until the dedicated pair is added to it.
+    #[arg(long = "built-in-peers")]
+    pub built_in_peers: Option<Toggle>,
     /// Most discovered peers kept connected. Each static peer has a slot of its own on top; while
     /// a static peer is not connected, a discovered peer can take its slot.
     #[arg(long = "max-peers", default_value_t = DEFAULT_MAX_PEERS, value_parser = parse_max_peers)]
@@ -656,6 +660,33 @@ impl FromStr for Toggle {
     }
 }
 
+/// The built-in static peers of `chain`, as enodes that `--peer` takes. They are dialed beside any
+/// `--peer` unless `--built-in-peers=off`, and they serve state only: they never confirm a head.
+/// The dedicated pair goes here.
+// shortcut: one list for every chain, empty; add a match arm per chain when the pair exists.
+pub const fn built_in_enodes(_chain: u64) -> &'static [&'static str] {
+    &[]
+}
+
+/// The static peers: the `--peer` nodes, then the `built_in` enodes when `built_in` is on. A peer
+/// id appears once, the first time it is named, so a built-in that repeats a `--peer` is dropped.
+fn static_peers(
+    explicit: &[NodeRecord],
+    built_in: Toggle,
+    list: &[&str],
+) -> Result<Vec<NodeRecord>, ConfigError> {
+    let list: &[&str] = if built_in == Toggle::On { list } else { &[] };
+    let mut peers = explicit.to_vec();
+    for enode in list {
+        let node = NodeRecord::from_str(enode)
+            .map_err(|_| ConfigError::BadBuiltInPeer { enode: (*enode).to_owned() })?;
+        peers.push(node);
+    }
+    let mut seen = std::collections::HashSet::new();
+    peers.retain(|node| seen.insert(node.id));
+    Ok(peers)
+}
+
 /// Why a configuration is refused. No variant carries a URL: they may hold a key.
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -723,6 +754,12 @@ pub enum ConfigError {
     NoDefaultAnchor {
         /// The chain id.
         chain: u64,
+    },
+    /// A built-in peer that is not an enode. Only a bad edit of the built-in list reaches this.
+    #[error("built-in peer `{enode}` is not an enode")]
+    BadBuiltInPeer {
+        /// The entry as written in the list.
+        enode: String,
     },
     /// `--finalized.url-file` holds more than one URL.
     #[error("--finalized.url-file must hold exactly one URL")]
@@ -881,8 +918,10 @@ pub struct LiteConfig {
     pub anchor_url: Url,
     /// Anchor re-check interval.
     pub anchor_recheck: Duration,
-    /// Static peers.
+    /// Static peers: the `--peer` nodes, then the built-in ones.
     pub peers: Vec<NodeRecord>,
+    /// The `--peer` nodes: the only static peers that confirm a head.
+    pub head_peers: Vec<NodeRecord>,
     /// Whether peer discovery (discv4 and DNS) runs.
     pub discovery: bool,
     /// Most discovered peers kept connected, plus one per static peer that is not connected.
@@ -1029,6 +1068,7 @@ impl Default for LiteConfig {
             anchor_url: Url::parse("https://checkpoint.pulsechain.com").expect("valid"),
             anchor_recheck: Duration::from_secs(600),
             peers: Vec::new(),
+            head_peers: Vec::new(),
             discovery: true,
             max_peers: DEFAULT_MAX_PEERS,
             on_miss: OnMiss::Fetch,
@@ -1070,6 +1110,17 @@ impl LiteArgs {
 
     /// [`Self::into_config`] on a box with `memory`, or one whose memory is not found.
     fn into_config_with(self, memory: Option<Memory>) -> Result<LiteConfig, ConfigError> {
+        let built_in = built_in_enodes(self.chain);
+        self.into_config_with_built_in(memory, built_in)
+    }
+
+    /// [`Self::into_config_with`] with the built-in static peers `built_in` in place of the
+    /// chain's.
+    fn into_config_with_built_in(
+        self,
+        memory: Option<Memory>,
+        built_in: &[&str],
+    ) -> Result<LiteConfig, ConfigError> {
         let beacon_poll = self.beacon_poll.unwrap_or(DEFAULT_BEACON_POLL);
         if looks_like_url(&self.datadir.display().to_string()) {
             return Err(ConfigError::DatadirLooksLikeUrl);
@@ -1179,6 +1230,9 @@ impl LiteArgs {
             });
         }
         let (cache_max_bytes, body_budget) = memory_budgets(self.cache_size, memory)?;
+        let statics =
+            static_peers(&self.peer, self.built_in_peers.unwrap_or(Toggle::On), built_in)?;
+        // Only a `--peer` confirms a head: a built-in peer serves state and never a head.
         if head_confirm == HeadConfirm::Peer && self.peer.is_empty() {
             return Err(ConfigError::HeadConfirmNeedsPeer { mode: self.head_verify });
         }
@@ -1270,7 +1324,8 @@ impl LiteArgs {
             anchor_recheck: self.finalized_recheck,
             discovery: self.discovery.map_or(self.peer.is_empty(), |t| t == Toggle::On),
             max_peers: self.max_peers,
-            peers: self.peer,
+            peers: statics,
+            head_peers: self.peer,
             on_miss: self.state_on_miss,
             hot_set: self.state_hot_set,
             head_confirm,
@@ -1413,6 +1468,73 @@ mod tests {
             .into_config()
             .unwrap();
         assert_eq!(cfg.http_api, ["net"]);
+    }
+
+    #[test]
+    fn built_in_peers_come_after_the_named_ones_and_each_id_once() {
+        let named_enode = format!("enode://{}@10.3.58.6:30303", "11".repeat(64));
+        let repeat_enode = format!("enode://{}@10.3.58.7:30303", "11".repeat(64));
+        let other_enode = format!("enode://{}@10.3.58.8:30303", "22".repeat(64));
+        let named = NodeRecord::from_str(&named_enode).unwrap();
+        let other = NodeRecord::from_str(&other_enode).unwrap();
+        let list = [repeat_enode.as_str(), other_enode.as_str(), other_enode.as_str()];
+        let peers = static_peers(&[named], Toggle::On, &list).unwrap();
+        assert_eq!(peers, vec![named, other], "the --peer wins its id; the built-in repeats go");
+    }
+
+    #[test]
+    fn the_built_in_toggle_off_leaves_out_the_list() {
+        let named_enode = format!("enode://{}@10.3.58.6:30303", "11".repeat(64));
+        let other_enode = format!("enode://{}@10.3.58.8:30303", "22".repeat(64));
+        let named = NodeRecord::from_str(&named_enode).unwrap();
+        let list = [other_enode.as_str()];
+        assert_eq!(static_peers(&[named], Toggle::Off, &list).unwrap(), vec![named]);
+        assert_eq!(static_peers(&[], Toggle::On, &list).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_built_in_that_is_not_an_enode_is_refused_by_name() {
+        let err = static_peers(&[], Toggle::On, &["enode://zz@10.3.58.8:30303"]).unwrap_err();
+        assert!(
+            matches!(&err, ConfigError::BadBuiltInPeer { enode } if enode == "enode://zz@10.3.58.8:30303"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn the_built_in_lists_of_every_chain_they_name_parse() {
+        for chain in [369, 943, 1] {
+            assert!(static_peers(&[], Toggle::On, built_in_enodes(chain)).is_ok(), "{chain}");
+        }
+    }
+
+    #[test]
+    fn a_built_in_peer_never_confirms_a_head() {
+        let enode = format!("enode://{}@10.3.58.8:30303", "22".repeat(64));
+        let beacon = "--beacon.url=http://127.0.0.1:5052";
+        let built_in = [enode.as_str()];
+        // Built-in peers alone: the head needs a `--peer`, so the start is refused.
+        let err = parse_exact(&[beacon])
+            .unwrap()
+            .into_config_with_built_in(ram(16 * GIB), &built_in)
+            .unwrap_err();
+        assert!(matches!(err, ConfigError::HeadConfirmNeedsPeer { .. }), "{err}");
+        // With a `--peer`, the built-in peer still serves state but is not a head confirmer.
+        let named = format!("--peer=enode://{}@10.3.58.6:30303", "11".repeat(64));
+        let cfg = parse_exact(&[beacon, &named])
+            .unwrap()
+            .into_config_with_built_in(ram(16 * GIB), &built_in)
+            .unwrap();
+        assert_eq!(cfg.peers.len(), 2, "the built-in peer is dialed");
+        assert_eq!(cfg.head_peers.len(), 1, "only the --peer confirms a head");
+        assert_eq!(cfg.head_peers[0].id, cfg.peers[0].id);
+    }
+
+    #[test]
+    fn built_in_peers_takes_on_or_off() {
+        assert!(parse(&["--built-in-peers=maybe"]).is_err());
+        assert_eq!(parse(&["--built-in-peers=off"]).unwrap().built_in_peers, Some(Toggle::Off));
+        assert_eq!(parse(&[]).unwrap().built_in_peers, None);
     }
 
     #[test]
@@ -2300,6 +2422,7 @@ mod tests {
         .upstream_mode;
         assert_eq!(mode, UpstreamMode::Fallback);
         let computed = [
+            ("built-in-peers", "`on`".to_owned()),
             (
                 "beacon.quorum",
                 "a majority (more than half the URLs), or `1` with `--head.verify=sync-committee`"

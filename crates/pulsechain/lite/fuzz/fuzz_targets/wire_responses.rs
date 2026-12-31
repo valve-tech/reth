@@ -454,6 +454,12 @@ impl Transport for Mock {
     }
 
     fn drop_peer(&self, _peer: PeerId) {}
+    fn may_drop_as_silent(&self, _peer: &PeerId) -> bool {
+        false
+    }
+    fn drop_silent(&self, _peer: PeerId) -> bool {
+        false
+    }
     fn proven(&self, _peer: PeerId) {}
 
     async fn snap(&self, _peer: PeerId, msg: Snap1Message) -> Result<Snap1Message, TransportError> {

@@ -150,6 +150,11 @@ impl Known {
         self.state.lock().peers.clone()
     }
 
+    /// Whether the file remembers `peer` as one that served state.
+    pub fn remembers(&self, peer: PeerId) -> bool {
+        self.state.lock().peers.iter().any(|p| p.node.id == peer)
+    }
+
     /// Records that `node` answered with a verified answer at `now`.
     pub fn proven(&self, node: NodeRecord, now: u64) {
         let mut state = self.state.lock();

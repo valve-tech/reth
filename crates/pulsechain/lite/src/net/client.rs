@@ -125,6 +125,17 @@ pub trait Transport: Send + Sync + 'static {
     /// row: end its session so its slot can go to another peer. It is not banned and may connect
     /// again. No default: a wrapper that forgets to forward it would keep such peers forever.
     fn drop_peer(&self, peer: PeerId);
+    /// Whether `peer` may be dropped as silent (see [`SilentPeers`](super::peers::SilentPeers)):
+    /// a discovered peer that the peers file does not remember as good. No default: a wrapper that
+    /// forgets to forward it would never drop a silent peer.
+    fn may_drop_as_silent(&self, peer: &PeerId) -> bool;
+    /// `peer` is silent: end its session and refuse it for a while. Called only when
+    /// [`Self::may_drop_as_silent`] said so. Returns whether `peer` is newly refused, so the
+    /// caller counts a drop once per peer. No default, as for [`Self::drop_peer`].
+    fn drop_silent(&self, peer: PeerId) -> bool;
+    /// `peer` is silent: end its session and refuse it for a while. Called only when
+    /// [`Self::may_drop_as_silent`] said so. Returns whether `peer` is newly refused, so the
+    /// caller counts a drop once per peer. No default, as for [`Self::drop_peer`].
     /// Sends one snap/1 request and waits for the matching response.
     async fn snap(&self, peer: PeerId, msg: Snap1Message) -> Result<Snap1Message, TransportError>;
     /// Asks for the receipts of one block (eth/68 `GetReceipts`). `None` when the peer answers
@@ -842,6 +853,15 @@ fn judge<T: Transport, R>(
         }
         Err(_) => book.lock().failure(peer, Instant::now().into_std()),
     };
+    // The book's check is cheap and takes its lock alone; the transport's may take another.
+    let silent_so_far = book.lock().is_silent(&peer);
+    if silent_so_far && transport.may_drop_as_silent(&peer) {
+        if transport.drop_silent(peer) {
+            metrics.silent_drop();
+            tracing::debug!(%peer, "dropping a silent peer: no good answer, and failing in a row");
+        }
+        return None;
+    }
     if due && !transport.is_static(&peer) {
         tracing::debug!(%peer, "dropping a peer that gives no answers");
         transport.drop_peer(peer);
@@ -937,7 +957,7 @@ impl<T: Transport> Fetcher for P2pFetcher<T> {
 mod tests {
     use super::*;
     use crate::{
-        net::peers::{BENCH_AFTER, DROP_AFTER, PEER_BURST, PEER_RATE},
+        net::peers::{BENCH_AFTER, DROP_AFTER, PEER_BURST, PEER_RATE, SILENT_AFTER},
         store::Store,
         testing::{serve_snap, world, Acct, World},
     };
@@ -965,6 +985,9 @@ mod tests {
         calls: AtomicUsize,
         banned: Mutex<Vec<PeerId>>,
         dropped: Mutex<Vec<PeerId>>,
+        silenced: Mutex<Vec<PeerId>>,
+        /// Peers the peers file remembers as good: never silent.
+        remembered: Mutex<Vec<PeerId>>,
         statics: Mutex<Vec<PeerId>>,
         receipts: Mutex<HashMap<PeerId, ReceiptsBehavior>>,
         inflight: AtomicUsize,
@@ -994,6 +1017,8 @@ mod tests {
                 calls: AtomicUsize::new(0),
                 banned: Mutex::default(),
                 dropped: Mutex::default(),
+                silenced: Mutex::default(),
+                remembered: Mutex::default(),
                 statics: Mutex::default(),
                 receipts: Mutex::default(),
                 inflight: AtomicUsize::new(0),
@@ -1022,6 +1047,13 @@ mod tests {
         }
         fn drop_peer(&self, peer: PeerId) {
             self.dropped.lock().push(peer);
+        }
+        fn may_drop_as_silent(&self, peer: &PeerId) -> bool {
+            !self.statics.lock().contains(peer) && !self.remembered.lock().contains(peer)
+        }
+        fn drop_silent(&self, peer: PeerId) -> bool {
+            self.silenced.lock().push(peer);
+            true
         }
         fn proven(&self, peer: PeerId) {
             if let Some(run) = self.during_proof.lock().take() {
@@ -1447,16 +1479,40 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_discovered_peer_that_never_helps_is_dropped() {
+    async fn a_discovered_peer_that_never_answers_is_silenced_at_the_failure_after_the_bench() {
+        let (w, store, root) = setup();
+        let t = Mock::new();
+        t.add(pid(1), Duration::from_secs(3600), honest(w));
+        let f = fetcher(t.clone(), store);
+        ask_until(&f, &t, root, pid(1), SILENT_AFTER as usize - 1).await;
+        assert!(t.silenced.lock().is_empty(), "silenced before the failure past the bench");
+        ask_until(&f, &t, root, pid(1), SILENT_AFTER as usize).await;
+        assert_eq!(*t.silenced.lock(), vec![pid(1)]);
+        assert!(t.dropped.lock().is_empty(), "silent, not dropped at DROP_AFTER");
+        assert!(t.banned.lock().is_empty(), "silenced, not banned");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fresh_peer_answering_empty_is_not_silenced() {
         let (_w, store, root) = setup();
         let t = Mock::new();
         t.add(pid(1), Duration::ZERO, empty());
         let f = fetcher(t.clone(), store);
-        ask_until(&f, &t, root, pid(1), DROP_AFTER as usize - 1).await;
-        assert!(t.dropped.lock().is_empty());
+        // Empty answers bench the peer and count toward DROP_AFTER, but never silence it.
+        ask_until(&f, &t, root, pid(1), SILENT_AFTER as usize * 2).await;
+        assert!(t.silenced.lock().is_empty(), "empty answers silenced a fresh peer");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_peer_the_peers_file_remembers_as_good_is_not_silenced() {
+        let (w, store, root) = setup();
+        let t = Mock::new();
+        t.add(pid(1), Duration::from_secs(3600), honest(w));
+        t.remembered.lock().push(pid(1));
+        let f = fetcher(t.clone(), store);
         ask_until(&f, &t, root, pid(1), DROP_AFTER as usize).await;
-        assert_eq!(*t.dropped.lock(), vec![pid(1)]);
-        assert!(t.banned.lock().is_empty(), "dropped, not banned");
+        assert!(t.silenced.lock().is_empty(), "a remembered peer was silenced");
+        assert_eq!(*t.dropped.lock(), vec![pid(1)], "it keeps the drop rule");
     }
 
     /// A `snap/1` server's cold lane at its defaults (`cold_per_peer: 1`): one request of the
@@ -1508,6 +1564,7 @@ mod tests {
         assert!(calls > misses.len() * 3 / 2, "the retries were not asked: {calls}");
         assert!(!f.book().lock().is_benched(&pid(1), Instant::now().into_std()));
         assert!(t.dropped.lock().is_empty(), "a busy peer was dropped");
+        assert!(t.silenced.lock().is_empty(), "a busy peer was silenced");
         // Once the lane is free, it serves at once.
         let start = Instant::now();
         f.fetch_account(root, A2).await.unwrap();
@@ -1540,14 +1597,14 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_discovered_peer_that_never_answers_is_dropped_while_another_answers() {
+    async fn a_discovered_peer_that_never_answers_is_silenced_while_another_answers() {
         let (w, store, root) = setup();
         let t = Mock::new();
         t.add(pid(1), Duration::from_secs(3600), honest(w.clone()));
         t.add(pid(2), Duration::from_millis(100), honest(w));
         let f = fetcher(t.clone(), store);
         for _ in 0..1000 {
-            if !t.dropped.lock().is_empty() {
+            if !t.silenced.lock().is_empty() {
                 break;
             }
             // Two reads at once: the honest peer has one in flight when the second picks, so
@@ -1556,8 +1613,8 @@ mod tests {
             assert_eq!((a.is_ok(), b.is_ok()), (true, true));
             sleep(Duration::from_secs(1)).await;
         }
-        assert_eq!(*t.dropped.lock(), vec![pid(1)]);
-        assert!(t.banned.lock().is_empty(), "dropped, not banned");
+        assert_eq!(*t.silenced.lock(), vec![pid(1)]);
+        assert!(t.banned.lock().is_empty(), "silenced, not banned");
     }
 
     #[tokio::test(start_paused = true)]

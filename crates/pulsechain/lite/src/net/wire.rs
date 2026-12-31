@@ -19,7 +19,7 @@ use super::{
     admit::{admit_peer, Expect},
     client::{Transport, TransportError, WireReceipt, CODE_BYTES},
     known::{dial_plan, Known, FLUSH_EVERY, KNOWN_PEERS_FILE, REDIAL_AFTER},
-    peers::BAN_FOR,
+    peers::{SilentPeers, BAN_FOR},
 };
 use crate::beacon::{HeadConfirm, PeerHeader};
 use alloy_consensus::{Header, TxEnvelope};
@@ -523,6 +523,12 @@ fn dial_all(net: &LiteNetwork, nodes: &[NodeRecord]) {
     }
 }
 
+/// Whether `peer` may be dropped as silent: a discovered one that the peers file does not remember
+/// as good. A static peer is the operator's own, and a remembered one has served state before.
+fn silent_eligible(statics: &HashSet<PeerId>, known: &Known, peer: &PeerId) -> bool {
+    !statics.contains(peer) && !known.remembers(*peer)
+}
+
 /// The peers a transaction goes to, or a backfill asks, out of the `connected` ones: the static
 /// ones first, then the others, at most [`TX_PEERS`].
 fn preferred_peers(statics: &HashSet<PeerId>, mut connected: Vec<PeerId>) -> Vec<PeerId> {
@@ -539,8 +545,11 @@ pub struct NetOptions {
     pub chain_id: u64,
     /// The node key.
     pub key: reth_network::config::SecretKey,
-    /// Static `--peer` nodes: always kept, tried first.
+    /// Static peers: the `--peer` nodes, then the built-in ones. Always kept, tried first.
     pub statics: Vec<NodeRecord>,
+    /// The `--peer` nodes: the only static peers that confirm a head. A built-in peer serves
+    /// state.
+    pub head_peers: Vec<NodeRecord>,
     /// Whether discv4 and DNS discovery run and non-static peers are accepted.
     pub discovery: bool,
     /// Most discovered peers kept connected, plus one per static peer that is not connected.
@@ -573,6 +582,7 @@ impl NetOptions {
             chain_id: cfg.chain_id,
             key,
             statics: cfg.peers.clone(),
+            head_peers: cfg.head_peers.clone(),
             discovery: cfg.discovery,
             max_peers: cfg.max_peers,
             bootnodes: None,
@@ -596,8 +606,12 @@ pub struct LiteNetwork {
     admitted: Arc<Mutex<HashMap<PeerId, SocketAddr>>>,
     /// The `--peer` nodes' addresses, so a proven one can be remembered.
     static_addrs: Arc<HashMap<PeerId, SocketAddr>>,
+    /// The peers that confirm a head: the `--peer` nodes, a subset of `statics`.
+    head_peers: Arc<HashSet<PeerId>>,
     /// The remembered peers that proved they serve state.
     known: Arc<Known>,
+    /// Discovered peers ended as silent, refused until their time ends.
+    silent: Arc<Mutex<SilentPeers>>,
 }
 
 impl std::fmt::Debug for LiteNetwork {
@@ -612,15 +626,18 @@ impl LiteNetwork {
         handle: NetworkHandle<EthNetworkPrimitives>,
         snap: Snap1Client,
         static_addrs: HashMap<PeerId, SocketAddr>,
+        head_peers: HashSet<PeerId>,
         known: Arc<Known>,
     ) -> Self {
         Self {
             handle,
             snap,
             statics: Arc::new(static_addrs.keys().copied().collect()),
+            head_peers: Arc::new(head_peers),
             admitted: Arc::new(Mutex::new(HashMap::new())),
             static_addrs: Arc::new(static_addrs),
             known,
+            silent: Arc::new(Mutex::new(SilentPeers::default())),
         }
     }
 
@@ -691,6 +708,10 @@ impl LiteNetwork {
         let mut keep = HashMap::new();
         for info in &all {
             if self.statics.contains(&info.remote_id) {
+                continue;
+            }
+            if self.silent.lock().contains(&info.remote_id, std::time::Instant::now()) {
+                self.ban_discovered(info.remote_id);
                 continue;
             }
             match admit_peer(expect, info) {
@@ -836,7 +857,8 @@ impl LiteNetwork {
         let known = Arc::new(Known::open(opts.known_path.clone(), now_secs()));
         let static_addrs: HashMap<PeerId, SocketAddr> =
             opts.statics.iter().map(|n| (n.id, n.tcp_addr())).collect();
-        let net = Self::new(handle, snap, static_addrs, known.clone());
+        let head_peers = opts.head_peers.iter().map(|node| node.id).collect();
+        let net = Self::new(handle, snap, static_addrs, head_peers, known.clone());
         if opts.discovery {
             let audit = net.clone();
             runtime.spawn_task(async move {
@@ -956,8 +978,9 @@ impl HeadConfirm for LiteNetwork {
 }
 
 impl LiteNetwork {
+    /// The head-confirming peers in a fixed order: the index a head confirm names them by.
     fn sorted_statics(&self) -> Vec<PeerId> {
-        let mut peers: Vec<PeerId> = self.statics.iter().copied().collect();
+        let mut peers: Vec<PeerId> = self.head_peers.iter().copied().collect();
         peers.sort_unstable();
         peers
     }
@@ -1001,6 +1024,16 @@ impl Transport for LiteNetwork {
     fn drop_peer(&self, peer: PeerId) {
         // A local disconnect backs the peer off briefly, and reth fills the slot meanwhile.
         self.handle.disconnect_peer(peer);
+    }
+
+    fn may_drop_as_silent(&self, peer: &PeerId) -> bool {
+        silent_eligible(&self.statics, &self.known, peer)
+    }
+
+    fn drop_silent(&self, peer: PeerId) -> bool {
+        let newly = self.silent.lock().insert(peer, std::time::Instant::now());
+        self.ban_discovered(peer);
+        newly
     }
 
     async fn snap(&self, peer: PeerId, msg: Snap1Message) -> Result<Snap1Message, TransportError> {
@@ -1596,7 +1629,12 @@ mod tests {
         let rt = reth_tasks::Runtime::test();
         let b = LiteNetwork::start_with(test_opts(369, vec![]), rt.clone()).await.unwrap();
         let (b_id, b_rec) = (b.local_record().id, loopback(&b));
-        let opts = NetOptions { statics: vec![b_rec], discovery: false, ..test_opts(369, vec![]) };
+        let opts = NetOptions {
+            statics: vec![b_rec],
+            head_peers: vec![b_rec],
+            discovery: false,
+            ..test_opts(369, vec![])
+        };
         let a = LiteNetwork::start_with(opts, rt).await.unwrap();
         wait_for("A to connect to B", || a.connected_peers() == 1).await;
         assert_eq!(HeadConfirm::headers_at(&a, 5).await, [None]);
@@ -1611,6 +1649,7 @@ mod tests {
             chain_id,
             key: reth_network::config::rng_secret_key(),
             statics: Vec::new(),
+            head_peers: Vec::new(),
             discovery: true,
             max_peers: 4,
             bootnodes: Some(boot),
@@ -2375,5 +2414,17 @@ mod tests {
             assert_eq!(got.to_secret_bytes(), key.to_secret_bytes(), "{text:?}");
             assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         }
+    }
+
+    #[test]
+    fn a_static_or_remembered_peer_is_never_silent_eligible() {
+        let statics = HashSet::from([PeerId::repeat_byte(1)]);
+        let remembered = PeerId::repeat_byte(2);
+        let known = Known::open(None, 0);
+        let addr = std::net::SocketAddr::from(([203, 0, 113, 2], 30303));
+        known.proven(reth_network_peers::NodeRecord::new(addr, remembered), 0);
+        assert!(!silent_eligible(&statics, &known, &PeerId::repeat_byte(1)), "static");
+        assert!(!silent_eligible(&statics, &known, &remembered), "remembered as good");
+        assert!(silent_eligible(&statics, &known, &PeerId::repeat_byte(3)), "discovered");
     }
 }
