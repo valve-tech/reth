@@ -2581,10 +2581,9 @@ mod tests {
         .await;
         assert_eq!(r.chain.refusal(), Some(crate::chain::HaltReason::WeakSubjectivity));
 
-        // The attacker's source stops serving its fork before the adoption. Its update is valid
-        // under the committee it holds, so a re-served copy after the adoption is taken as any
-        // signed update would be; the test checks that the fork is gone when the adoption lands.
-        r.send(0, &r.signed.update(&b3, UpdateKind::Finality), UpdateKind::Finality);
+        // Source 0 stops serving finality updates before the adoption. Its honest b3 update would
+        // otherwise move the head back to b3 after the adoption, racing the head check below.
+        r.sources[0].answer(FINALITY_UPDATE_PATH, "404 Not Found", String::new());
         anchor_finalized(&r, b1.root());
         serve_bootstrap(&r, &b1);
         r.wait("serving", || r.chain.refusal().is_none()).await;
