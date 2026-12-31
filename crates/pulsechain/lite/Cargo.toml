@@ -72,7 +72,7 @@ futures.workspace = true
 humantime.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "signal", "net"] }
 metrics-exporter-prometheus = { workspace = true, features = ["http-listener"] }
-tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "std", "ansi", "env-filter"] }
 parking_lot.workspace = true
 clap = { workspace = true, features = ["derive"] }
 metrics.workspace = true

@@ -556,12 +556,49 @@ pub fn install_prometheus(addr: std::net::SocketAddr) -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// Logs to stderr at info level. Log lines never carry a URL: sources are named by host.
+/// The log filter: info for every target, then the `RUST_LOG` directives on top when they parse.
+/// Without the info default, a `RUST_LOG` that names one target would silence the node's own lines.
+pub fn log_filter(rust_log: Option<&str>) -> tracing_subscriber::EnvFilter {
+    rust_log
+        .and_then(|directives| tracing_subscriber::EnvFilter::try_new(format!("info,{directives}")).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"))
+}
+
+/// Logs to stderr, filtered by `RUST_LOG` (info when unset). Log lines never carry a URL from the
+/// node's own code: sources are named by host.
 pub fn init_logging() {
+    let rust_log = std::env::var("RUST_LOG").ok();
     tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::INFO)
+        .with_env_filter(log_filter(rust_log.as_deref()))
         .with_writer(std::io::stderr)
         .init();
+}
+
+#[cfg(test)]
+mod log_filter_tests {
+    use super::log_filter;
+    use tracing_subscriber::{layer::SubscriberExt, Registry};
+
+    #[test]
+    fn rust_log_enables_the_named_target_below_info() {
+        let subscriber = Registry::default().with(log_filter(Some("discv4=debug")));
+        tracing::subscriber::with_default(subscriber, || {
+            assert!(tracing::enabled!(target: "discv4", tracing::Level::DEBUG));
+            assert!(!tracing::enabled!(target: "net", tracing::Level::DEBUG));
+            assert!(tracing::enabled!(target: "net", tracing::Level::INFO));
+        });
+    }
+
+    #[test]
+    fn unset_or_invalid_rust_log_is_info() {
+        for rust_log in [None, Some("discv4=loud")] {
+            let subscriber = Registry::default().with(log_filter(rust_log));
+            tracing::subscriber::with_default(subscriber, || {
+                assert!(!tracing::enabled!(target: "discv4", tracing::Level::DEBUG));
+                assert!(tracing::enabled!(target: "discv4", tracing::Level::INFO));
+            });
+        }
+    }
 }
 
 #[cfg(test)]
