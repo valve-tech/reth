@@ -1,0 +1,27 @@
+[package]
+name = "evm2-jit-llvm"
+description = "EVM bytecode compiler LLVM backend"
+
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+categories.workspace = true
+keywords.workspace = true
+repository.workspace = true
+exclude.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+evm2-jit-backend.workspace = true
+
+llvm-sys = "231"
+alloy-primitives = { workspace = true, features = ["std", "map-fxhash"] }
+object = { version = "0.40", default-features = false, features = ["read_core", "elf"] }
+tracing.workspace = true
+
+[build-dependencies]
+cc = "1"

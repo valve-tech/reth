@@ -166,7 +166,7 @@ members = [
     "crates/net/msgboard",
 ]
 default-members = ["bin/reth", "bin/pulse-reth"]
-exclude = ["docs/cli"]
+exclude = ["docs/cli", "vendor/evm2"]
 
 # Explicitly set the resolver to version 2, which is the default for packages with edition >= 2021
 # https://doc.rust-lang.org/edition-guide/rust-2021/default-cargo-resolver.html
@@ -457,9 +457,10 @@ reth-trie-sparse = { path = "crates/trie/sparse", default-features = false }
 reth-zstd-compressors = { version = "0.8.2", default-features = false }
 
 # evm2
-evm2 = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
-evm2-inspectors = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
-evm2-jit = { git = "https://github.com/alloy-rs/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475", default-features = false }
+# Vendored copy of evm2 (base 66687c18 plus Amsterdam fixes), see vendor/evm2/README.md
+evm2 = { path = "vendor/evm2/crates/evm2", default-features = false }
+evm2-inspectors = { path = "vendor/evm2/crates/inspectors", default-features = false }
+evm2-jit = { path = "vendor/evm2/crates/jit", default-features = false }
 
 # eth
 alloy-dyn-abi = "1.6.1"
@@ -704,12 +705,12 @@ reth-firehose = { path = "crates/firehose" }
 reth-firehose-health = { path = "crates/firehose-health" }
 reth-firehose-tests = { path = "crates/firehose-tests" }
 
-# evm2 is patched through its pre-transfer URL, which redirects to alloy-rs/evm2, because Cargo
-# rejects a patch from the same source.
+# Transitive git dependencies (reth-core) still name the upstream evm2 URL, so redirect them to the
+# vendored copy too. See vendor/evm2/README.md.
 [patch."https://github.com/alloy-rs/evm2"]
-evm2 = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
-evm2-inspectors = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
-evm2-jit = { git = "https://github.com/DaniPopes/evm2", rev = "66687c18b34d3bdbb899f5eb7605070615c03475" }
+evm2 = { path = "vendor/evm2/crates/evm2" }
+evm2-inspectors = { path = "vendor/evm2/crates/inspectors" }
+evm2-jit = { path = "vendor/evm2/crates/jit" }
 
 [patch.crates-io]
 # Detached transaction tracing, until firehose-tracer 5.8.0 is released.
