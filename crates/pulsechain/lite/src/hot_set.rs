@@ -13,6 +13,12 @@ pub const MAX_HOT_SET: usize = 65_536;
 /// Misses the refresh sends to peers in one fetch.
 const REFRESH_CHUNK: usize = 1_024;
 
+#[cfg(test)]
+thread_local! {
+    /// Comparisons [`leaders`] made on this thread, for the trim complexity test.
+    static RANK_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// What reads hit.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Hot {
@@ -109,7 +115,11 @@ fn refresh_misses(items: &[Hot], seen: &mut AddressSet) -> [Vec<MissKey>; 2] {
 /// The `size` entries with the most hits, most first, ties by key. Selection is linear in the
 /// map and only the leaders are sorted, so a trim under the lock stays cheap.
 fn leaders(c: &HashMap<Hot, u64>, size: usize) -> Vec<(Hot, u64)> {
-    let rank = |a: &(&Hot, &u64), b: &(&Hot, &u64)| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0));
+    let rank = |a: &(&Hot, &u64), b: &(&Hot, &u64)| {
+        #[cfg(test)]
+        RANK_CALLS.with(|calls| calls.set(calls.get() + 1));
+        b.1.cmp(a.1).then_with(|| a.0.cmp(b.0))
+    };
     let mut v: Vec<_> = c.iter().collect();
     if v.len() > size {
         v.select_nth_unstable_by(size, rank);
@@ -200,31 +210,33 @@ mod tests {
         Hot::Account(Address::from(b))
     }
 
-    /// How long one trim at `size` takes: the record that takes the map past eight times the size.
-    fn trim_time(size: usize) -> Duration {
+    /// Comparisons one trim at `size` makes: the record that takes the map past eight times the
+    /// size. Counted rather than timed, so a loaded runner cannot change the answer.
+    fn trim_comparisons(size: usize) -> u64 {
         let h = HotSet::new(size);
         let bound = u32::try_from(size * 8).unwrap();
         for i in 0..bound {
             h.record(account(i));
         }
         assert_eq!(h.len(), size * 8);
-        let start = std::time::Instant::now();
+        RANK_CALLS.with(|calls| calls.set(0));
         h.record(account(bound));
-        let took = start.elapsed();
         assert_eq!(h.len(), size);
-        took
+        RANK_CALLS.with(|calls| calls.get())
     }
 
     #[test]
     fn a_trim_is_not_quadratic_in_the_size() {
-        // A ratio, not a wall-clock limit, so a slow or loaded runner does not decide it. At
-        // sixteen times the size a linear or n log n trim takes 16 to about 25 times as long, a
-        // quadratic one 256; a 4x step left too little room, as cache effects alone reached 16x.
-        // The fastest of three runs at each size drops one-off stalls.
-        let fastest = |size| (0..3).map(|_| trim_time(size)).min().unwrap();
-        let (small, large) = (fastest(1_000), fastest(16_000));
-        let ratio = large.as_secs_f64() / small.as_secs_f64().max(1e-6);
-        assert!(ratio < 64.0, "a trim took {small:?} at 1000 and {large:?} at 16000 ({ratio:.1}x)");
+        // At sixteen times the size a linear or n log n trim makes about 16 to 20 times as many
+        // comparisons, a quadratic one 256. The bound of 64 sits between them, so the answer does
+        // not depend on the machine.
+        let (small, large) = (trim_comparisons(1_000), trim_comparisons(16_000));
+        assert!(small > 0, "the trim made no comparisons: the count is not wired in");
+        let ratio = large as f64 / small as f64;
+        assert!(
+            ratio < 64.0,
+            "a trim made {small} comparisons at 1000 and {large} at 16000 ({ratio:.1}x)"
+        );
     }
 
     #[test]
