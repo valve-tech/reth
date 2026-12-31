@@ -316,9 +316,10 @@ fn call_env(
             f.remove(EvmFeatures::BALANCE_CHECK | EvmFeatures::BALANCE_TOP_UP);
         }
     }
-    if !env.version().feature(EvmFeatures::EIP8037) {
-        env.version_mut().tx_gas_limit_cap = u64::MAX;
-    }
+    // Calls never go into a block, so the transaction gas caps (EIP-7825 and the EIP-8037 total)
+    // do not apply. Mirrors geth's SkipGasLimitCapCheck and SkipExecutionGasCapCheck.
+    env.version_mut().tx_gas_limit_cap = u64::MAX;
+    env.version_mut().tx_total_gas_cap = u64::MAX;
     if gas_price == 0 {
         env.block_env_mut().basefee = U256::ZERO;
     }
@@ -1533,6 +1534,23 @@ mod tests {
             eth_call(&ctx, both, &h).await.unwrap_err(),
             CallError::Halted("invalid opcode".into())
         );
+    }
+
+    /// The transaction gas caps never apply to a call, under any fork. Mirrors upstream's
+    /// `eth_call` rule, which lifts both caps for Osaka and Amsterdam alike.
+    #[test]
+    fn call_env_lifts_the_transaction_gas_caps_under_every_fork() {
+        let (ctx, header, _) = setup(OnMiss::Fetch);
+        let caps_at = |timestamp: u64| {
+            let mut at = header.clone();
+            at.timestamp = timestamp;
+            let env = call_env(&ctx, &at, 0).unwrap();
+            (env.version().tx_gas_limit_cap, env.version().tx_total_gas_cap)
+        };
+        let osaka = caps_at(0);
+        let amsterdam = caps_at(1_800_974_423);
+        assert_eq!(osaka, (u64::MAX, u64::MAX));
+        assert_eq!(amsterdam, (u64::MAX, u64::MAX));
     }
 
     /// Enough gas for SPINNER to loop for minutes.
