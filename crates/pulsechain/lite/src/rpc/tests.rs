@@ -1621,10 +1621,11 @@ async fn fee_history_reward_percentiles_are_checked_as_geth_checks_them() {
 }
 
 #[tokio::test]
-async fn fee_history_with_rewards_covers_at_most_the_receipt_cache() {
+async fn fee_history_rewards_cover_the_header_window_and_truncate_past_it() {
     let r = rig(OnMiss::Fetch, true);
     extend_head(&r, 2 * MAX_REWARD_BLOCKS);
     let head = r.chain.head().unwrap().header.number;
+    // Empty blocks need no receipts, so the whole header window answers with rewards.
     let v = call(&r.api, "eth_feeHistory", json!(["0x400", "latest", [50]])).await;
     assert_eq!(result(&v)["oldestBlock"], json!(hex_u64(head + 1 - MAX_REWARD_BLOCKS)));
     assert_eq!(result(&v)["reward"].as_array().unwrap().len() as u64, MAX_REWARD_BLOCKS);
@@ -1633,7 +1634,28 @@ async fn fee_history_with_rewards_covers_at_most_the_receipt_cache() {
     let v = call(&r.api, "eth_feeHistory", json!(["0x400", "latest", []])).await;
     let oldest = result(&v)["oldestBlock"].as_str().unwrap();
     assert!(u64::from_str_radix(&oldest[2..], 16).unwrap() < head + 1 - MAX_REWARD_BLOCKS);
-    assert_eq!(MAX_REWARD_BLOCKS, RECEIPT_CACHE as u64);
+    assert_eq!(MAX_REWARD_BLOCKS, crate::chain::HEADERS_WINDOW);
+}
+
+/// Reward percentiles fetch receipts under the same cap as `eth_getLogs`: a read over more
+/// than [`MAX_LOG_FETCHES`] blocks whose receipts the node lacks is refused before any fetch,
+/// and one at the cap fetches each of them once.
+#[tokio::test]
+async fn fee_history_rewards_fetch_at_most_32_sets_as_get_logs_does() {
+    let r = rig(OnMiss::Fetch, true);
+    let source = Arc::new(ReceiptsByNumber::default());
+    for _ in 0..=MAX_LOG_FETCHES {
+        push_logged(&r, &source, vec![vec![log_of(ALICE, &[T1])]]);
+    }
+    let api = api_with(&r, cfg_943(), r.honest.clone(), source.clone());
+    let too_many = json!(["0x21", "latest", [50]]);
+    let v = call(&api, "eth_feeHistory", too_many).await;
+    assert_eq!(error(&v), (-32005, LOG_BLOCKS_TOO_MANY));
+    assert!(source.fetches.lock().is_empty(), "receipts fetched before the cap");
+    let at_cap = json!([format!("{:#x}", MAX_LOG_FETCHES), "latest", [50]]);
+    let v = call(&api, "eth_feeHistory", at_cap).await;
+    assert_eq!(result(&v)["reward"].as_array().unwrap().len(), MAX_LOG_FETCHES);
+    assert_eq!(source.fetches.lock().len(), MAX_LOG_FETCHES);
 }
 
 #[tokio::test]
@@ -5340,10 +5362,7 @@ fn the_wide_cache_pushes_out_only_its_own_sets() {
     }
     assert_eq!(wide.sets.len(), WIDE_RECEIPT_CACHE);
     assert!(!wide.contains(&B256::with_last_byte(0)) && wide.contains(&B256::with_last_byte(1)));
-    assert_eq!(
-        (MAX_LOG_FETCHES, MAX_REWARD_BLOCKS as usize),
-        (WIDE_RECEIPT_CACHE, WIDE_RECEIPT_CACHE)
-    );
+    assert_eq!(MAX_LOG_FETCHES, WIDE_RECEIPT_CACHE);
 }
 
 /// A few logs that carry much data are rendered under a render permit, as a large receipt is.

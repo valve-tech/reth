@@ -274,10 +274,11 @@ const LOG_RECEIPT_FETCHES: usize = 8;
 const MAX_LOG_BYTES: usize = 24 << 20;
 /// The most reward percentiles one `eth_feeHistory` takes, as geth.
 const MAX_REWARD_PERCENTILES: usize = 100;
-/// The most blocks one `eth_feeHistory` with reward percentiles covers: the receipt sets the wide
-/// cache holds, so a repeat of the request reads the cache. As geth truncates a long history, a
-/// longer count answers the newest blocks, from a later `oldestBlock`.
-const MAX_REWARD_BLOCKS: u64 = WIDE_RECEIPT_CACHE as u64;
+/// The most blocks one `eth_feeHistory` with reward percentiles covers: the header window, so
+/// every block whose receipts are on disk answers. A block whose receipts are not held counts
+/// against [`MAX_LOG_FETCHES`], as in `eth_getLogs`. As geth truncates a long history, a longer
+/// count answers the newest blocks, from a later `oldestBlock`.
+const MAX_REWARD_BLOCKS: u64 = crate::chain::HEADERS_WINDOW;
 /// geth's size limit of one transaction (`txMaxSize`).
 const MAX_TX_BYTES: usize = 128 << 10;
 /// The init code limit of a contract creation (EIP-3860, Shanghai).
@@ -1774,6 +1775,22 @@ impl Api {
         Ok(b.header.number)
     }
 
+    /// Checks the receipts a wide read over `blocks` needs before it fetches any: a read that
+    /// does not fetch misses on every block whose receipts are not held, and a fetching one is
+    /// refused past [`MAX_LOG_FETCHES`] such blocks. Shared by `eth_getLogs` and the reward
+    /// percentiles of `eth_feeHistory`.
+    fn check_wide_receipts(&self, blocks: &[HeldBlock], mode: OnMiss) -> Result<(), RpcError> {
+        let missing = blocks.iter().filter(|b| !self.receipts_held(b)).count();
+        // Every block whose receipts are not held counts in the miss.
+        if mode != OnMiss::Fetch && missing > 0 {
+            return Err(RpcError::miss(missing as u64));
+        }
+        if missing > MAX_LOG_FETCHES {
+            return Err(RpcError::new(-32005, LOG_BLOCKS_TOO_MANY));
+        }
+        Ok(())
+    }
+
     /// The logs of `blocks` that match `query`, in block order, and their [`log_bytes`]. The
     /// receipts of up to [`LOG_RECEIPT_FETCHES`] blocks are read at once, through
     /// [`Self::receipts_wide`], and at most [`MAX_LOG_FETCHES`] of them are fetched.
@@ -1784,14 +1801,7 @@ impl Api {
         mode: OnMiss,
     ) -> Result<(Vec<Log>, usize), RpcError> {
         use futures::StreamExt;
-        let missing = blocks.iter().filter(|b| !self.receipts_held(b)).count();
-        // Every block whose receipts are not held counts in the miss.
-        if mode != OnMiss::Fetch && missing > 0 {
-            return Err(RpcError::miss(missing as u64));
-        }
-        if missing > MAX_LOG_FETCHES {
-            return Err(RpcError::new(-32005, LOG_BLOCKS_TOO_MANY));
-        }
+        self.check_wide_receipts(&blocks, mode)?;
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
         let budget = self.wide_disk_budget();
@@ -1940,23 +1950,14 @@ impl Api {
         mode: OnMiss,
     ) -> Result<Vec<Vec<String>>, RpcError> {
         use futures::{StreamExt, TryStreamExt};
-        if mode != OnMiss::Fetch {
-            // Every block whose receipts are not held counts in the miss. A block without
-            // transactions needs none.
-            let missing = blocks.iter().filter(|b| !self.receipts_held(b)).count();
-            if missing > 0 {
-                return Err(RpcError::miss(missing as u64));
-            }
-        }
-        // At most `MAX_REWARD_BLOCKS` blocks, so the fetch cap is never reached.
+        self.check_wide_receipts(blocks, mode)?;
         let fetches = std::sync::atomic::AtomicUsize::new(0);
         let fetches = &fetches;
         let budget = self.wide_disk_budget();
         let disk: &DiskBudget = &budget;
         futures::stream::iter(blocks.iter().cloned())
             .map(|b| async move {
-                let receipts =
-                    self.receipts_wide(&b, mode, fetches, MAX_REWARD_BLOCKS as usize, disk).await?;
+                let receipts = self.receipts_wide(&b, mode, fetches, MAX_LOG_FETCHES, disk).await?;
                 // 369 reads rpc.pulsechain.com's (erigon-pulse's) rewards, 943 geth's
                 if self.cfg.chain_id != 369 || b.body.transactions.is_empty() {
                     return block_rewards(&b, &receipts, percentiles, None)
