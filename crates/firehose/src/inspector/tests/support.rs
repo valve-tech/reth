@@ -11,7 +11,14 @@ use alloy_consensus::{
     proofs::calculate_transaction_root,
     Header, SignableTransaction, TxEip4844, TxEip7702, TxLegacy,
 };
-use alloy_eips::{eip4895::Withdrawals, eip7702::SignedAuthorization};
+use alloy_eips::{
+    eip4895::Withdrawals,
+    eip7702::SignedAuthorization,
+    eip8282::{
+        BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_DEPOSIT_CONTRACT_CODE,
+        BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_CODE,
+    },
+};
 use alloy_primitives::{Signature, TxKind};
 use base64::Engine as _;
 use evm2::{
@@ -210,6 +217,15 @@ impl<'a, F, A> BlockDriver<'a, F, A> {
             EthEvmConfig::new_with_evm_factory(chain_spec(self.spec), self.evm_factory);
 
         let mut db = InMemoryDB::default();
+        if self.spec.enables(SpecId::AMSTERDAM) {
+            // Amsterdam blocks call the EIP-8282 builder request contracts after execution.
+            for (address, code) in [
+                (BUILDER_DEPOSIT_CONTRACT_ADDRESS, &BUILDER_DEPOSIT_CONTRACT_CODE),
+                (BUILDER_EXIT_CONTRACT_ADDRESS, &BUILDER_EXIT_CONTRACT_CODE),
+            ] {
+                db.insert_account_info(&address, code_account(code, 0));
+            }
+        }
         let mut nonces = HashMap::new();
         for (address, info) in self.accounts {
             db.insert_account_info(address, info.clone());

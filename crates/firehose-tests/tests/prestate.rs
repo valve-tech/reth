@@ -82,8 +82,8 @@ fn amsterdam_block_access_list_hash_mismatch() {
 /// That is exactly why the case is worth having — the coverage is incidental, so nothing would
 /// catch it being lost.
 ///
-/// The fixture stands the predeploys up with the EIP-7002 withdrawal-request runtime code. EIP-8282
-/// does not publish its own bytecode in anything we depend on, and it specifies the same design:
+/// The fixture stands the predeploys up with the EIP-7002 withdrawal-request runtime code rather
+/// than the live EIP-8282 code that the shared seeding uses. EIP-8282 specifies the same design:
 /// an excess counter in slot 0, the same `2^256 - 1` sentinel, and the same drain on a
 /// `SYSTEM_ADDRESS` call with empty calldata. What this pins is the Firehose side — that the
 /// resulting state change is reported, and reported outside any transaction — not the predeploy's

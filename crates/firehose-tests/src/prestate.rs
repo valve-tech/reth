@@ -15,7 +15,14 @@ use alloy_consensus::{
     proofs::calculate_transaction_root,
     Header,
 };
-use alloy_eips::{eip2718::Decodable2718, eip4895::Withdrawals};
+use alloy_eips::{
+    eip2718::Decodable2718,
+    eip4895::Withdrawals,
+    eip8282::{
+        BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_DEPOSIT_CONTRACT_CODE,
+        BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_CODE,
+    },
+};
 use alloy_genesis::{Genesis, GenesisAccount};
 use alloy_primitives::{Address, Bytes, B256, U256};
 use base64::{engine::general_purpose, Engine as _};
@@ -284,8 +291,25 @@ fn build_header(
     }
 }
 
+/// The EIP-8282 builder request contracts and their live runtime code.
+///
+/// Amsterdam blocks call both after execution, so a test state that has no code at these
+/// addresses fails with `SystemContractEmpty`. The code is the one deployed on mainnet.
+pub fn builder_request_contracts() -> [(Address, Bytes); 2] {
+    [
+        (BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_DEPOSIT_CONTRACT_CODE.clone()),
+        (BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_CODE.clone()),
+    ]
+}
+
 /// Seed an [`InMemoryDB`] from a genesis `alloc` map, inserting account info and storage slots.
+///
+/// The EIP-8282 builder request contracts go in first, so an `alloc` entry at the same address
+/// replaces them.
 pub fn seed_cache_db(db: &mut InMemoryDB, genesis: &Genesis) -> eyre::Result<()> {
+    for (addr, code) in builder_request_contracts() {
+        db.insert_account_info(&addr, AccountInfo::default().with_code(Bytecode::new_raw(code)));
+    }
     for (addr, account) in &genesis.alloc {
         db.insert_account_info(addr, build_account_info(account));
 

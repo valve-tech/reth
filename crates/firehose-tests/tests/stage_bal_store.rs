@@ -11,6 +11,7 @@ use alloy_consensus::{
     constants::EMPTY_WITHDRAWALS, proofs::calculate_transaction_root, Header, EMPTY_OMMER_ROOT_HASH,
 };
 use alloy_eips::eip4895::Withdrawals;
+use alloy_genesis::GenesisAccount;
 use alloy_primitives::{keccak256, B256};
 use evm2::evm::InMemoryDB;
 use reth_chainspec::ChainSpec;
@@ -19,7 +20,7 @@ use reth_db_common::init::init_genesis;
 use reth_ethereum_primitives::{Block, BlockBody};
 use reth_evm::execute::{BasicBlockExecutor, Executor};
 use reth_evm_ethereum::EthEvmConfig;
-use reth_firehose_tests::prestate::{seed_cache_db, Prestate};
+use reth_firehose_tests::prestate::{builder_request_contracts, seed_cache_db, Prestate};
 use reth_primitives_traits::{Block as _, RecoveredBlock};
 use reth_provider::{
     test_utils::create_test_provider_factory_with_chain_spec, BalProvider, BlockWriter, DBProvider,
@@ -36,6 +37,13 @@ fn execution_stage_stores_the_rebuilt_block_access_list() {
     let mut prestate: Prestate = serde_json::from_slice(&std::fs::read(case).unwrap()).unwrap();
     // The stage executes block 1 on top of a genesis at block 0.
     prestate.genesis.number = Some(0);
+    // The stage reads its state from the stored genesis, so the EIP-8282 contracts must be in it.
+    for (address, code) in builder_request_contracts() {
+        prestate
+            .genesis
+            .alloc
+            .insert(address, GenesisAccount { code: Some(code), ..Default::default() });
+    }
     let chain_spec = Arc::new(ChainSpec::from(prestate.genesis.clone()));
     let evm_config = EthEvmConfig::new(chain_spec.clone());
 

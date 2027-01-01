@@ -317,6 +317,10 @@ mod tests {
         eip2935::{HISTORY_STORAGE_ADDRESS, HISTORY_STORAGE_CODE},
         eip4788::{BEACON_ROOTS_ADDRESS, BEACON_ROOTS_CODE},
         eip7002::{WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS, WITHDRAWAL_REQUEST_PREDEPLOY_CODE},
+        eip8282::{
+            BUILDER_DEPOSIT_CONTRACT_ADDRESS, BUILDER_DEPOSIT_CONTRACT_CODE,
+            BUILDER_EXIT_CONTRACT_ADDRESS, BUILDER_EXIT_CONTRACT_CODE,
+        },
     };
     use alloy_primitives::{Bytes, TxKind, B256, U256};
     use evm2::evm::{CacheDB, EmptyDB};
@@ -374,6 +378,14 @@ mod tests {
             contract(WITHDRAWAL_REQUEST_PREDEPLOY_CODE.clone()),
         );
         db.insert_account_info(&HISTORY_STORAGE_ADDRESS, contract(HISTORY_STORAGE_CODE.clone()));
+        db.insert_account_info(
+            &BUILDER_DEPOSIT_CONTRACT_ADDRESS,
+            contract(BUILDER_DEPOSIT_CONTRACT_CODE.clone()),
+        );
+        db.insert_account_info(
+            &BUILDER_EXIT_CONTRACT_ADDRESS,
+            contract(BUILDER_EXIT_CONTRACT_CODE.clone()),
+        );
         db.insert_account_info(&COUNTER, contract(Bytes::from_static(COUNTER_CODE)));
         db.insert_account_info(&REVERTER, contract(Bytes::from_static(REVERTER_CODE)));
         db.insert_account_info(&CALLER, contract(caller_code()));
